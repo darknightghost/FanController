@@ -1,0 +1,4 @@
+{"type":"DOCHEAD","ticket":187894}||{"docType":"SCH","client":"394f180f91f2a39a","uuid":"fb747801ce9a1249","updateTime":1789487018179,"version":"1789487018179","editVersion":"3.2.175","user":{"uuid":"e043cb9c490c4679a0bb33c0d5bc34ae","nickname":"darknightghost","username":"darknightghost","avatar":""}}|
+{"type":"META","ticket":184466,"id":"META"}||{"title":"SchematicSensor","source":"","board":"b605b243156526d3","zIndex":null}|
+{"type":"RULE","ticket":187892,"id":"[\"RULE\",\"TRACK\",\"copperThickness1oz\"]"}||{"ruleState":"DEFAULT","ruleContext":{"unit":"mm","track":{"isOpen":true,"content":[{"layerId":1,"stroDef":0.254,"stroMax":2.54,"stroMin":0.127}]}}}|
+{"type":"RULE","ticket":187893,"id":"[\"RULE\",\"TRACK\",\"copperThickness2oz\"]"}||{"ruleState":"NORMAL","ruleContext":{"unit":"mm","track":{"isOpen":true,"content":[{"layerId":1,"stroDef":0.254,"stroMax":2.54,"stroMin":0.203}]}}}

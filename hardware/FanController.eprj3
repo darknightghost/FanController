@@ -1,0 +1,164 @@
+{
+  "name": "FanController",
+  "owner_uuid": "0be27f6931234f31b113cfe42b7bc7ce",
+  "creator_uuid": "0be27f6931234f31b113cfe42b7bc7ce",
+  "created_at": "2026-10-03 01:54:15",
+  "updated_at": "2026-10-03 01:54:15",
+  "modifier_uuid": "0be27f6931234f31b113cfe42b7bc7ce",
+  "content": "",
+  "archive": false,
+  "cbb_project": 0,
+  "thumb": "",
+  "ticket": 1,
+  "g_ticket": 1,
+  "boards": [],
+  "block_symbol_attrs_groups": {},
+  "default_sheet": "417594e407c229eb",
+  "branch_uuid": "",
+  "pcb_count": 0,
+  "format": "folder",
+  "config": {
+    "defaultSheet": "417594e407c229eb",
+    "settings": {
+      "UNIVERSAL": {
+        "dataType": "UNIVERSAL",
+        "data": {
+          "allowLibRename": true,
+          "defaultNetName": true,
+          "wireMultipleNet": true,
+          "netFlagCrossLayerConnection": true,
+          "netLabelCrossPageConnection": true,
+          "busGenerateNetClass": true,
+          "relevanceDisplayRow": "SINGLE",
+          "relevanceBelongSchPage": "NAME",
+          "relevanceLocation": "ZONE",
+          "multipartCrossLayer": true
+        }
+      }
+    }
+  },
+  "profile": {
+    "boards": {
+      "b605b243156526d3": {
+        "uuid": "b605b243156526d3",
+        "title": "BoardSensor",
+        "zIndex": 2
+      },
+      "780711072d678810": {
+        "uuid": "780711072d678810",
+        "title": "BoardController",
+        "zIndex": 1
+      }
+    },
+    "schematics": {
+      "fb747801ce9a1249": {
+        "uuid": "fb747801ce9a1249",
+        "name": "SchematicSensor",
+        "board": "b605b243156526d3",
+        "source": "",
+        "version": "1789487018179",
+        "updateTime": 1789487018179
+      },
+      "ff81871d3aad034f": {
+        "uuid": "ff81871d3aad034f",
+        "name": "SchematicController",
+        "board": "780711072d678810",
+        "source": "",
+        "version": "1789486861055",
+        "updateTime": 1789486861055
+      }
+    },
+    "sheets": {
+      "fb582f01c9e7cc53": {
+        "uuid": "fb582f01c9e7cc53",
+        "title": "PSensor",
+        "schematic_uuid": "fb747801ce9a1249",
+        "zIndex": 1,
+        "source": "",
+        "version": "1790012718207",
+        "updateTime": 1790012718207
+      },
+      "60c86c2f80984797": {
+        "uuid": "60c86c2f80984797",
+        "title": "PMCU1",
+        "schematic_uuid": "ff81871d3aad034f",
+        "zIndex": 2,
+        "source": "",
+        "version": "1790785272365",
+        "updateTime": 1790785272365
+      },
+      "44d26f1f647733e9": {
+        "uuid": "44d26f1f647733e9",
+        "title": "PDriver1",
+        "schematic_uuid": "ff81871d3aad034f",
+        "zIndex": 3.25,
+        "source": "",
+        "version": "1789826512188",
+        "updateTime": 1789826512188
+      },
+      "31b2e57855f39b3a": {
+        "uuid": "31b2e57855f39b3a",
+        "title": "PDriver2",
+        "schematic_uuid": "ff81871d3aad034f",
+        "zIndex": 4,
+        "source": "",
+        "version": "1789750368551",
+        "updateTime": 1789750368551
+      },
+      "6e7b556e43696c6d": {
+        "uuid": "6e7b556e43696c6d",
+        "title": "PDriver3",
+        "schematic_uuid": "ff81871d3aad034f",
+        "zIndex": 5,
+        "source": "",
+        "version": "1789750406043",
+        "updateTime": 1789750406043
+      },
+      "9bfb38163c4b2b9d": {
+        "uuid": "9bfb38163c4b2b9d",
+        "title": "PPower",
+        "schematic_uuid": "ff81871d3aad034f",
+        "zIndex": 1,
+        "source": "",
+        "version": "1789673278498",
+        "updateTime": 1789673278498
+      },
+      "6f4604f2696589bd": {
+        "uuid": "6f4604f2696589bd",
+        "title": "PMCU2",
+        "schematic_uuid": "ff81871d3aad034f",
+        "zIndex": 2.5,
+        "source": "",
+        "version": "1789652772728",
+        "updateTime": 1789652772728
+      }
+    },
+    "pcbs": {
+      "3b1f3d73610433ad": {
+        "uuid": "3b1f3d73610433ad",
+        "title": "PCBSensor",
+        "board": "b605b243156526d3",
+        "zIndex": null,
+        "parent_uuid": "",
+        "source": "",
+        "version": "1790308038744",
+        "updateTime": 1790308038744
+      },
+      "b9cd45f2264a6f1f": {
+        "uuid": "b9cd45f2264a6f1f",
+        "title": "PCBController",
+        "board": "780711072d678810",
+        "zIndex": null,
+        "parent_uuid": "",
+        "source": "",
+        "version": "1790785990335",
+        "updateTime": 1790785990335
+      }
+    },
+    "panels": {},
+    "blockSymbols": {},
+    "owner": {
+      "uuid": ""
+    }
+  }
+}
