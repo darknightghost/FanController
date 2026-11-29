@@ -88,9 +88,9 @@ area at the supply current limit.
   the intended fuse values when preparing BOM or assembly data. The common holder is rated
   10 A/125 V (JDT 01550900.J); the AFC build's 15 A main fuse requires the 15 A-rated holder
   (XFCN XF-154, same footprint). The 24 V input terminal is rated 32 A.
-- Hardware diffs are huge (thousands of changed records). Keep unrelated changes in separate
-  commits and use a subject that names the affected board/sheet, e.g.
-  `hardware: rework BoardController 3V3 rail`.
+- Hardware diffs are huge (thousands of changed records). Include every pending change of a batch
+  in one combined commit instead of splitting it by board or sheet; use a short subject that names
+  the main area, e.g. `hardware: rework BoardController 3V3 rail`.
 
 ## Firmware
 
@@ -148,7 +148,8 @@ Naming for C/C++ firmware code follows the same Rust-inspired conventions:
   commit messages, BOM/assembly notes and configuration files.
 - Chinese is only for local, untracked material (e.g. `AGENTS.local.md`, scratch notes) and for chat
   replies to the project owner.
-- Keep commits focused; short imperative subjects such as `hardware: ...` or `firmware: ...`.
+- Commit the whole working tree as one combined commit per batch, never as several split commits;
+  use short imperative subjects such as `hardware: ...` or `firmware: ...`.
 - Never commit generated artifacts: build trees, `*.bin`, `*.log`, editor backups, or anything in
   an ignored directory (do not force-add).
 - There is no CI and no test suite. Hardware changes must be verified in EasyEDA Pro; firmware
