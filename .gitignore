@@ -50,3 +50,5 @@ hardware/FanController_backup/*
 
 # Local agent instructions (machine-specific)
 AGENTS.local.md
+
+.note/*
