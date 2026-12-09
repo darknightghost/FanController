@@ -1,10 +1,10 @@
 # Fan Controller Firmware - Design
 
-**Status:** Draft v0.41 for review. This document does not approve implementation.
+**Status:** Draft v0.42 for review. This document does not approve implementation.
 **Date:** 2026-12-09
 **Target board:** `BoardController`, GD32F330CBT6
 **Scope:** controller firmware only. Hardware changes are out of scope.
-**Companion document:** [firmware-requirements.md](firmware-requirements.md) contains the requirements and system context.
+**Companion documents:** [requirements.md](requirements.md) contains the firmware requirements and system context; [hardware-design.md](hardware-design.md) describes the hardware.
 
 ## Decision tags
 
@@ -2599,6 +2599,7 @@ region. No dynamic allocation is allowed in the control path.
 | 0.39 | 2026-12-09 | Reorganize the platform split and task order as directed: merge `start` into `platform`; move the asynchronous wait framework (`IWatched`/`Watcher`/`WaitPort`), containers and ring buffers into `base`, with `schedule` implementing `WaitPort`; confine tinyalloc to `base`; replace the nine tasks with eight in the directed priority order (`fault`, `recorder`, `1wire`, `fan`, `led`, `control`, `console`, `idle`), where `recorder` owns both undervoltage and flash, `1wire` only moves bytes and `control` runs the DS18B20 protocol through 1-wire watcher callbacks, the temperature algorithm, self-test and factory sequencing; update the startup gate, watchdog feed owner, factory handover and remaining task references to the new owners |
 | 0.40 | 2026-12-09 | Define CPU execution faults: the configurable fault handlers are enabled and all fault vectors branch to one fatal routine; with a debugger attached (`DHCSR.C_DEBUGEN`) it halts in a `BKPT` loop and leaves the stacked frame and the fault status registers intact for the debugger, without a debugger it requests `SYSRESETREQ` and the MCU reboots with the fans off; the routine uses no driver, allocator, watcher or scheduler service, and the `fault` task handles runtime faults only; freeze FWDGT while the debugger halts the core (`DBG_CTL0.FWDGT_HOLD`, set at startup); add OI-40 for reporting a fault reset after boot |
 | 0.41 | 2026-12-09 | Split I/O by latency as directed: only operations that must wait for hardware (1-wire transactions, flash program/erase, UART DMA completion) use the `IWatched`/`Watcher` path; immediate register-level accesses (GPIO writes, timer compare updates, status reads) are synchronous driver calls and never take the watcher lock or switch tasks; update the scheduling rules, the wait-model section, the dependency rules, the UART console service and the interface summary |
+| 0.42 | 2026-12-09 | Follow the requirements merge: point the companion references at the merged `requirements.md` and the new `hardware-design.md` |
 
 ---
 

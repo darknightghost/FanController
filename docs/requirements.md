@@ -1,10 +1,10 @@
-# Fan Controller Firmware - Requirements
+# Fan Controller - Requirements
 
-**Status:** Draft v0.35 for review. This document does not approve implementation.
+**Status:** Draft v0.37 for review. This document does not approve implementation.
 **Date:** 2026-12-09
-**Target board:** `BoardController`, GD32F330CBT6
-**Scope:** controller firmware only. Hardware changes are out of scope.
-**Companion document:** [firmware-design.md](firmware-design.md) describes how the firmware meets these requirements.
+**Target boards:** `BoardController` (GD32F330CBT6), `BoardSensor`, `BoardPanel`
+**Scope:** hardware and firmware requirements of the fan controller.
+**Companion documents:** [hardware-design.md](hardware-design.md) describes the hardware; [firmware-design.md](firmware-design.md) describes the firmware.
 
 ## Decision tags
 
@@ -19,26 +19,33 @@ Descriptive text without a tag is context taken from the schematic, the MCU
 documentation or the project instructions.
 
 Section numbers refer to this document. A reference of the form
-"design Section N" points into the design document.
+"design Section N" points into the firmware design document.
 
 ## Contents
 
 - [1. Purpose and scope](#1-purpose-and-scope)
 - [2. System context](#2-system-context)
-- [3. Requirements](#3-requirements)
-- [4. Verification and acceptance](#4-verification-and-acceptance)
-- [5. Change log](#5-change-log)
+- [3. Hardware requirements](#3-hardware-requirements)
+- [4. Firmware requirements](#4-firmware-requirements)
+- [5. Verification and acceptance](#5-verification-and-acceptance)
+- [6. Change log](#6-change-log)
 
 ---
 
 ## 1. Purpose and scope
 
-The firmware runs on the `BoardController` main board. It reads two independent
-temperature-sensor groups, controls five 24 V four-wire fan channels, provides
-two identical serial consoles with the owner-specified command set, runs an
-interactive factory hardware test, reports state through the front-panel
-LEDs, persists its parameters in the internal flash, and protects the fans and
-the flash write path against input undervoltage.
+The fan controller is a three-board system. `BoardController` runs the
+firmware: it reads two independent temperature-sensor groups, controls five
+24 V four-wire fan channels, provides two identical serial consoles with the
+owner-specified command set, runs an interactive factory hardware test, reports
+state through the front-panel LEDs, persists its parameters in the internal
+flash, and protects the fans and the flash write path against input
+undervoltage. `BoardSensor` carries the DS18B20 sensors, and `BoardPanel` is
+the front-panel board with the LEDs, the reset key and the fan and sensor
+jacks.
+
+This document states the hardware requirements (Section 3) and the firmware
+requirements (Section 4) of that system.
 
 The fans under control are standard four-wire PC/server fans. The firmware
 targets the de facto four-wire fan interface rather than specific fan models;
@@ -50,9 +57,26 @@ or the host STL. The `base` module supplies the freestanding types, containers,
 memory management and smart pointers that the rest of the firmware uses.
 
 This document is the consolidated requirements baseline. The companion design
-document describes how the firmware meets these requirements. Several
-explicit proposals still need owner confirmation before any source file is
-written.
+documents describe how the hardware and the firmware meet these requirements.
+Several explicit proposals still need owner confirmation before any source
+file is written.
+
+### 1.1 Out of scope
+
+- Bootloader, firmware update and flash partitioning beyond the recorder region.
+- Persistent logging or telemetry history.
+- Fan model auto-detection.
+- Fans that do not implement the four-wire PC/server fan interface, including
+  non-standard tach pulse counts and non-PWM speed inputs.
+- Current sensing, fuse-state sensing or fan-voltage sensing.
+- Mass production: production-line fixtures, provisioning and factory
+  parameter-record writing. `test factory` formats the recorder and uses a
+  fixed output string confirmed on the control console instead of a loopback
+  fixture.
+- Hardware changes beyond the committed baseline: a different MCU, new
+  connectors, new sensors or a PCB rework require a requirements update first.
+- Safety certification and mains-related isolation arguments. The optocouplers
+  are ground-referenced level shifters, not a safety barrier.
 
 ---
 
@@ -175,8 +199,9 @@ Other firmware-relevant pins:
 | `MCU_NRST` | NRST | Reset |
 | `MCU_BOOT0` | BOOT0 | Boot strap, normally low |
 
-PA0, PA1 and PA6 are not 5 V tolerant. All signals on the MCU side of the
-optocouplers are 3.3 V; no 5 V signal is connected to those pins.
+The PA0-PA7 and PB0/PB1 pins are not 5 V tolerant. The MCU side of every
+optocoupler and both 1-wire buses run at 3.3 V, so no 5 V signal reaches a
+non-tolerant pin.
 
 ### 2.5 Power, undervoltage detection and hold-up
 
@@ -202,7 +227,9 @@ operating rail. Relevant capacitors:
   R4 10 ohm.
 - C5 100 uF / 50 V on the same regulator input path.
 - C2 100 uF / 50 V on the 24 V input.
-- Five 100 uF / 50 V fan-bus capacitors.
+- Five more 100 uF / 50 V capacitors (C22, C26, C30, C34, C38) distributed
+  along the 24 V rail near the channel switches. The switched fan outputs
+  themselves have no on-board capacitance.
 
 The R4/C4/C5 charge time constant is about 11 ms. The charge gate
 `T_charge` is 100 ms, longer than the 5 tau point (about 55 ms). After any
@@ -212,19 +239,44 @@ restarts the timer. The 500 ms is a deliberate recovery delay, not part of the
 capacitor charge time. The same 600 ms gate is proposed at power-on; a shorter
 cold-start confirmation may be preferred. [C for recovery, P for power-on]
 
-A rough hold-up budget is 0.33 J for C4 + C5 + C2, and about 0.47 J when the
-five fan-bus capacitors are included. At a 3.3 V load of 100 / 150 / 200 mA and
-80% regulator efficiency this is roughly 0.8 / 0.53 / 0.40 s without the fan-bus
-capacitors, and 1.14 / 0.76 / 0.57 s with them. The 5 V rail also draws from the
+A rough hold-up budget is 0.33 J for C4 + C5 + C2, and about 0.47 J when
+C22/C26/C30/C34/C38 are included. At a 3.3 V load of 100 / 150 / 200 mA and
+80% regulator efficiency this is roughly 0.8 / 0.53 / 0.40 s without the
+distributed 24 V capacitors, and 1.14 / 0.76 / 0.57 s with them. The 5 V rail also draws from the
 same input, so the real margin is lower. One 1 KB page erase plus program is
 budgeted at about 322 ms. The margin is adequate on paper but must be measured
 on the board. See design Section 6.
 
 ---
 
-## 3. Requirements
+## 3. Hardware requirements
 
-### 3.1 Functional requirements
+| ID | Requirement | Status |
+| --- | --- | --- |
+| HR-001 | The system comprises three boards: `BoardController` (main board, 150 x 90 mm, 4-layer), `BoardSensor` (three DS18B20Z on one 3-pin cable, 35 x 21 mm, 2-layer) and `BoardPanel` (front panel, 117 x 35 mm, 2-layer). The panel connects to the controller through four XH2.54-class crimp harnesses. | C |
+| HR-002 | 24 V DC single input at a 3-pin terminal rated 32 A (24 V, 0 V, PE). The inlet is mounted on the rear panel and wired to the terminal. No reverse-polarity protection is fitted. | C |
+| HR-003 | Input protection: Nano2 154-series holder FH1, SMBJ24A TVS and bulk capacitance on the 24 V rail. The main fuse is fast-acting and sized per build: 5 A for the AFB1224VHE build, 15 A for the AFC1524DG build in the 15 A-rated XF-154 holder. Fuse and supply values live in README.md. | C |
+| HR-004 | Five identical fan channels `FAN1`-`FAN5`, each with an isolated enable switch, a channel fuse and a 4-wire output with 25 kHz PWM and FG tach. The switched output has no on-board capacitance; bulk capacitance sits on the 24 V rail. The channel fuse is time-lag in a Nano2 154-series holder, sized per build: 1.5 A AFB, 3.15 A AFC. | C |
+| HR-005 | The enable P-FET (STP4441) is a power switch only and is never used as a PWM stage. It switches the 24 V side, is driven through a PC817B optocoupler, and is off while the MCU pin is high or high-impedance. SMBJ24A clamps protect the switched node, the FG pin and the PWM pin. | C |
+| HR-006 | Supported fans are standard four-wire 24 V PC/server fans; all five fans are one model per build. The Delta AFB1224VHE and AFC1524DG are the reference builds. Fan current, fan voltage and fuse state are not measured; fan damage is inferred from missing FG edges. | C |
+| HR-007 | The P-FET safe operating area at the supply current limit must be verified on the bench before the production fuse values are frozen. | O |
+| HR-008 | MCU GD32F330CBT6 (LQFP48, Cortex-M4F, 128 KB flash, 16 KB SRAM) with an 8 MHz HXTAL, a 5-pin SWD header and a BOOT0 pull-down with selector switch. The NRST network carries the board key, an RC, the SWD header and an ESD array. | C |
+| HR-009 | Two independent 1-wire temperature buses with 4.7 k pull-ups, each supporting one `BoardSensor` with exactly three DS18B20Z, externally powered, no parasite power. ESD arrays protect both bus pins. | C |
+| HR-010 | Two RS-232 consoles through one SP3232EEN powered from +3V3, brought out as 4-pin XH pigtails beside the front panel. Every external line passes a TBU and an SMBJ12CA clamp. A 3.3 V rail failure may destroy the controller but must never damage the host PC. | C |
+| HR-011 | Input undervoltage monitor: TL431 comparator with a 33 k / 4.7 k divider, nominal threshold 20.0 V, no hysteresis, opto-isolated active-low output `MCU_POWER_LOW` on PA15. | C |
+| HR-012 | +5 V and +3V3 rails from two LM2596S converters. The 3.3 V branch input is buffered by 1000 uF + 100 uF behind 10 ohm so that one flash page erase plus program (about 322 ms) completes after power loss. The MCU has no protection against a 3.3 V rail failure; this is an accepted failure mode. | C |
+| HR-013 | Front panel: five status LEDs (24 V, 5 V, 3V3, READY, FAULT) with series resistors on the controller, a reset key, five fan jacks in the standard four-wire pin order and two 3-pin sensor jacks. All external interfaces except power are at the front panel; the serial pigtails exit beside the panel through cut-outs. | C |
+| HR-014 | Panel harness: four crimp harnesses on 2.54 mm XH-class wafers (20P fan bus, 6P LED, 2P reset, 5P temperature) with discrete wires; AWG 22 (0.32 mm2) for the 24 V and GND conductors, AWG 26 (0.13 mm2) for signals, one pin per conductor. Each 24 V conductor is protected by its channel fuse. Specification in the hardware design document. | C |
+| HR-015 | Grounding: the PGND (PE) network is separate from 0 V and bonded to it at one point at the input (1 MOhm in parallel with 1 nF). PE arrives on the input terminal; sensor cable shields, console cable shields and the panel M4 pad (bare copper on the ground pour) return to PGND. | C |
+| HR-016 | Mechanical: the panel sits 15 mm above the controller; the controller and the sensor board have four mounting holes each; the panel has four M2 standoffs and one M4 protective-ground pad; connector cut-outs follow the connector positions. | C |
+
+Hardware verification is listed in Section 5.2.
+
+---
+
+## 4. Firmware requirements
+
+### 4.1 Functional requirements
 
 | ID | Requirement | Status |
 | --- | --- | --- |
@@ -270,7 +322,7 @@ on the board. See design Section 6.
 | FR-040 | Converge in steady state at the PWM level. With a constant target RPM, each fan's PWM duty must settle to a constant value and hold it. Measurement noise must not move the duty or produce a periodic reversal around the setpoint. | C |
 | FR-041 | Measure scheduler CPU usage and RAM usage. CPU usage is the busy fraction of the 1 ms ticks over the last second, reported as a percentage with one decimal place; a tick interrupted in thread mode while the idle task is current counts as idle, and time in interrupt handlers counts as busy. RAM usage reports used and total SRAM, and `status` also exposes the static (`.data` + `.bss`), heap used, heap total and stack high-water peak values. `get` and `status` expose `cpu_usage`, `ram_used` and `ram_total`, read live on request. | C |
 
-### 3.2 Non-functional requirements
+### 4.2 Non-functional requirements
 
 | ID | Requirement | Status |
 | --- | --- | --- |
@@ -289,7 +341,7 @@ on the board. See design Section 6.
 | NFR-013 | Runtime arithmetic must be integer or fixed point outside the control-algorithm code. The `control` task (temperature filter and adaptive outer loop) may use single-precision hardware floating point and is the only code that may contain floating-point instructions; float must never appear in interrupt handlers, the 1 ms paths, the safety path, any other task or any module interface. Runtime double precision is not permitted anywhere. The build must fail when an object outside the explicit source whitelist contains a floating-point instruction, when a whitelisted object contains a double-precision instruction, when any object references a soft single-precision helper, or when any object or the linked image references a double-precision helper. | C |
 | NFR-014 | A CPU execution fault must never continue silently: undefined instructions, memory access errors and any other HardFault, MemManage, BusFault or UsageFault must stop normal execution. With a debugger attached, the fault must stop the core at the fault point with the stacked exception frame and the fault status registers available to the debugger. Without a debugger, a fatal handler that uses no scheduler, task, driver or allocator service must request an immediate MCU reset; the reset restores the power-on pin state, so all fans turn off. | C |
 
-### 3.3 Parameter requirements
+### 4.3 Parameter requirements
 
 User-facing parameters:
 
@@ -337,27 +389,11 @@ Validation rules:
   `reset name` stages the empty default. The name identifies the device to the
   host and never affects control, health or fault decisions. [P]
 
-### 3.4 Out of scope
-
-- Bootloader, firmware update and flash partitioning beyond the recorder region.
-- Persistent logging or telemetry history.
-- Fan model auto-detection.
-- Fans that do not implement the four-wire PC/server fan interface, including
-  non-standard tach pulse counts and non-PWM speed inputs.
-- Current sensing, fuse-state sensing or fan-voltage sensing.
-- Mass production: production-line fixtures, provisioning and factory
-  parameter-record writing. `test factory` formats the recorder and uses a
-  fixed output string confirmed on the control console instead of a loopback
-  fixture.
-- Hardware changes, including new sensors, new connectors or a different MCU.
-- Safety certification and mains-related isolation arguments. The optocouplers
-  are ground-referenced level shifters, not a safety barrier.
-
 ---
 
-## 4. Verification and acceptance
+## 5. Verification and acceptance
 
-### 4.1 Build and static checks
+### 5.1 Build and static checks
 
 - CMake configure and build with the local `arm-none-eabi-g++` 16.2.0.
 - Link with `-nostdlib` and `-lgcc`; no undefined symbols.
@@ -368,7 +404,20 @@ Validation rules:
 - No host STL, no libstdc++, no newlib, no CMSIS/GD32 SDK.
 - No dynamic allocation in ISRs or the fan fast path (review and grep).
 
-### 4.2 Bench tests
+### 5.2 Hardware checks
+
+- EasyEDA Pro DRC reports no violations, including the netlist comparison,
+  on all three boards.
+- The fuse holder rating matches the selected fuse per build: the 10 A JDT
+  holder for the AFB build, the 15 A XF-154 holder for the AFC main fuse.
+- The built harness matches the hardware design: wire gauge, pin map, pin-1
+  orientation and continuity on all four harnesses.
+- The undervoltage threshold measures 19.5-20.5 V with no output chatter on a
+  slow input ramp.
+- The 3.3 V rail hold-up covers one page erase plus program at the worst-case
+  load (NFR-003).
+
+### 5.3 Bench tests
 
 | Test | Acceptance |
 | --- | --- |
@@ -428,7 +477,7 @@ Validation rules:
 | RAM usage | `status` reports `ram_total` 16384 and `ram_static` matching the map's `.data` + `.bss`; `ram_heap_used` and `ram_heap_total` track the heap arena; `ram_stack_peak` stays below the sum of the reserved stack sizes; `ram_used` equals `ram_static` + `ram_heap_used` |
 | Arithmetic gate | Adding a float operation to a non-whitelisted source fails the build with a clear message naming the object; a float operation in a whitelisted control source builds and runs in hardware with no soft-float helper; a double operation fails in every source; the disassembly check finds VFP instructions only in the whitelisted objects and only single-precision operands there, and no double helper appears in the image |
 
-### 4.3 Hardware-in-loop tests
+### 5.4 Hardware-in-loop tests
 
 - The actual build fan, a standard-compliant four-wire model, at 24 V.
 - Start behavior from stop at the learned `min_pwm`; verify no stall.
@@ -450,7 +499,7 @@ before being reported as done.
 
 ---
 
-## 5. Change log
+## 6. Change log
 
 | Version | Date | Change |
 | --- | --- | --- |
@@ -466,3 +515,5 @@ before being reported as done.
 | 0.33 | 2026-12-09 | Follow the owner architecture directive: large console, flash and 1-wire operations complete asynchronously and do not require a lower-priority worker (NFR-001); tinyalloc is confined to `base` and no other module may include or call it (NFR-010); the module and task split is in the design document |
 | 0.34 | 2026-12-09 | Add NFR-014 and its acceptance test for CPU execution faults: with a debugger attached the fatal handler halts at the fault point and leaves the stacked frame and fault status registers for the debugger; without a debugger it resets the MCU immediately, and the reset leaves the fans off |
 | 0.35 | 2026-12-09 | Revise NFR-012 as directed: asynchronous I/O applies only to operations with latency (1-wire transactions, flash program/erase, UART DMA completion); immediate register-level accesses such as GPIO writes, timer compare updates and status reads are synchronous calls and must not use the wait framework; restate the 1-wire busy-wait as bounded per-edge critical sections |
+| 0.36 | 2026-12-09 | Merge the hardware and firmware requirements into one document: add the hardware requirements (HR-001 to HR-016) as Section 3, move the out-of-scope list to Section 1.1, add hardware checks to the verification section, and add the hardware design document as a companion |
+| 0.37 | 2026-12-09 | Correct three statements against the netlist: the 100 uF hold-up capacitors sit on the 24 V rail and the fan outputs have no on-board capacitance (Section 2.5 and HR-004), and the 5 V tolerance restriction covers PA0-PA7 and PB0/PB1 (Section 2.4) |
