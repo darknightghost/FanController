@@ -1,13 +1,14 @@
-# Fan Controller Firmware - Requirements and Design
+# Fan Controller Firmware - Design
 
-**Status:** Draft v0.23 for review. This document does not approve implementation.
-**Date:** 2026-12-08
+**Status:** Draft v0.41 for review. This document does not approve implementation.
+**Date:** 2026-12-09
 **Target board:** `BoardController`, GD32F330CBT6
 **Scope:** controller firmware only. Hardware changes are out of scope.
+**Companion document:** [firmware-requirements.md](firmware-requirements.md) contains the requirements and system context.
 
 ## Decision tags
 
-This draft separates confirmed decisions from proposals and open items:
+This document separates confirmed decisions from proposals and open items:
 
 - **[C]** Confirmed in design review.
 - **[P]** Proposed baseline. It is written down so it can be reviewed, but it is
@@ -17,398 +18,212 @@ This draft separates confirmed decisions from proposals and open items:
 Descriptive text without a tag is context taken from the schematic, the MCU
 documentation or the project instructions.
 
+Section numbers refer to this document. A reference of the form
+"requirements Section N" points into the requirements document.
+
 ## Contents
 
-- [1. Purpose and scope](#1-purpose-and-scope)
-- [2. System context](#2-system-context)
-- [3. Requirements](#3-requirements)
-- [4. Architecture](#4-architecture)
-- [5. Detailed design](#5-detailed-design)
-- [6. State machines](#6-state-machines)
-- [7. Interfaces and data structures](#7-interfaces-and-data-structures)
-- [8. Resource and timing budget](#8-resource-and-timing-budget)
-- [9. Verification and acceptance](#9-verification-and-acceptance)
-- [10. Open issues](#10-open-issues)
-- [11. Change log](#11-change-log)
+- [1. Architecture](#1-architecture)
+- [2. Detailed design](#2-detailed-design)
+- [3. State machines](#3-state-machines)
+- [4. Interfaces and data structures](#4-interfaces-and-data-structures)
+- [5. Resource and timing budget](#5-resource-and-timing-budget)
+- [6. Open issues](#6-open-issues)
+- [7. Change log](#7-change-log)
+- [Appendix A. Console command reference](#appendix-a-console-command-reference)
 
 ---
 
-## 1. Purpose and scope
+## 1. Architecture
 
-The firmware runs on the `BoardController` main board. It reads two independent
-temperature-sensor groups, controls five 24 V four-wire fan channels, provides
-two identical serial consoles with the owner-specified command set, runs an
-interactive factory hardware test, reports state through the front-panel
-LEDs, persists its parameters in the internal flash, and protects the fans and
-the flash write path against input undervoltage.
-
-The fans under control are standard four-wire PC/server fans. The firmware
-targets the de facto four-wire fan interface rather than specific fan models;
-the interface properties it relies on are listed in Section 2.2.
-
-The firmware is a bare-metal C++26 application with GNU as ARM assembly for
-startup and low-level code. It does not use an MCU SDK, CMSIS, newlib, libstdc++
-or the host STL. The `base` module supplies the freestanding types, containers,
-memory management and smart pointers that the rest of the firmware uses.
-
-This document is the first consolidated requirements and design baseline. It
-contains several explicit proposals that still need owner confirmation before
-any source file is written.
-
----
-
-## 2. System context
-
-### 2.1 Hardware baseline
-
-| Item | Baseline |
-| --- | --- |
-| MCU | GD32F330CBT6, LQFP48, Cortex-M4F, 128 KB flash, 16 KB SRAM |
-| Clock | 8 MHz HXTAL; firmware target 80 MHz |
-| Flash | 128 pages x 1 KB; page erase is the cluster erase unit |
-| Fan channels | Five channels, `FAN1`-`FAN5`, 24 V, four-wire PWM + FG |
-| Fans | One model per build; any four-wire standard-compliant fan (Delta AFB1224VHE and AFC1524DG are examples) |
-| Temperature buses | Two independent 1-wire buses, ENV on PB6, CTRL on PB5 |
-| Sensors | Exactly three DS18B20Z per group; external powered, no parasite power |
-| Consoles | USART0 PA9/PA10 and USART1 PA2/PA3, RS232 through SP3232 |
-| LEDs | READY on PF7, FAULT on PF6, both active-low |
-| Undervoltage input | `MCU_POWER_LOW` on PA15, active-low, threshold about 20 V |
-| Debug | SWD on PA13/PA14; BOOT0 on pin 44 |
-
-The board has no ADC, no current sensing, no external EEPROM and no external
-watchdog. Fan current, fan voltage and fuse state are not measured directly.
-Fan damage is inferred from missing FG edges.
-
-### 2.2 Four-wire fan standard baseline
-
-The firmware targets fans that implement the de facto four-wire PC/server fan
-interface (the Intel 4-wire PWM fan specification). The design relies only on
-properties defined by that interface:
-
-| Property | Standard behavior | Firmware reliance |
-| --- | --- | --- |
-| PWM input | 25 kHz nominal, 21-28 kHz accepted; 3.3 V / 5 V logic; open input commands 100% | 25 kHz output; PWM pin pulled to 100% at reset, so duty is set before EN |
-| Tachometer output | Open-collector/open-drain, two pulses per revolution | Rising-edge capture; `RPM = 60 * f_FG / 2` |
-| Connector | GND, supply, tach, PWM control | The board's fan headers use the same order, with a 24 V supply |
-| Low duty | Minimum reliable duty varies by model; some fans stop at 0% | Self-test learns the minimum start duty; `Zero` is an explicit state |
-
-The standard defines the signal interface only; it does not define the supply
-voltage, fan size or rated current. This board supplies 24 V. Fans that do not
-follow the interface (different tach pulse count, non-PWM speed input or a
-non-compatible connector) are out of scope. The Delta AFB1224VHE and AFC1524DG
-models are examples of compliant fans, not a firmware dependency.
-
-### 2.3 Fan-channel electrical semantics
-
-All five channels have the same topology. The MCU-side signals behave as
-follows:
-
-| Signal | Pins | Active level | Reset default | Firmware rule |
-| --- | --- | --- | --- | --- |
-| `MCU_EN_F1` | PB11 | Low = fan VCC on | High-Z, 10 k pull-up = off | Drive high first, then low to enable |
-| `MCU_EN_F2` | PB10 | Low = fan VCC on | High-Z = off | Same |
-| `MCU_EN_F3` | PB9 | Low = fan VCC on | High-Z = off | Same |
-| `MCU_EN_F4` | PA12 | Low = fan VCC on | High-Z = off | Same |
-| `MCU_EN_F5` | PB8 | Low = fan VCC on | High-Z = off | Same |
-| `MCU_PWM_F1` | PA6 | High = fan PWM high | High-Z, 10 k pull-up = 100% | Set duty before enabling |
-| `MCU_PWM_F2` | PA0 | High = fan PWM high | High-Z = 100% | Same |
-| `MCU_PWM_F3` | PA1 | High = fan PWM high | High-Z = 100% | Same |
-| `MCU_PWM_F4` | PA11 | High = fan PWM high | High-Z = 100% | Same |
-| `MCU_PWM_F5` | PA8 | High = fan PWM high | High-Z = 100% | Same |
-| `MCU_FG_F1` | PA7 | High pulse = fan FG low | Input | Capture rising edges |
-| `MCU_FG_F2` | PA4 | High pulse = fan FG low | Input | Capture rising edges |
-| `MCU_FG_F3` | PB0 | High pulse = fan FG low | Input | Capture rising edges |
-| `MCU_FG_F4` | PB4 | High pulse = fan FG low | Input | Capture rising edges |
-| `MCU_FG_F5` | PB1 | High pulse = fan FG low | Input | Capture rising edges |
-
-Two consequences are safety-critical:
-
-1. After reset the P-FET enable path is off, so the fans do not spin, but the
-   PWM input is pulled to 100%. Firmware must drive the PWM pin to its intended
-   start duty before it pulls any EN pin low.
-2. The EN pins are power switches, not PWM stages. All speed control uses the
-   fan's four-wire PWM input.
-
-### 2.4 Pin and timer allocation
-
-PWM outputs:
-
-| Channel | Pin | Timer / channel | Notes |
-| --- | --- | --- | --- |
-| FAN1 | PA6 | TIMER15_CH0 | 25 kHz |
-| FAN2 | PA0 | TIMER1_CH0 | 25 kHz |
-| FAN3 | PA1 | TIMER1_CH1 | 25 kHz |
-| FAN4 | PA11 | TIMER0_CH3 | Advanced timer; main output must be enabled |
-| FAN5 | PA8 | TIMER0_CH0 | Advanced timer; main output must be enabled |
-
-FG inputs:
-
-| Channel | Pin | Timer / channel |
-| --- | --- | --- |
-| FAN1 | PA7 | TIMER2_CH1 |
-| FAN2 | PA4 | TIMER13_CH0 |
-| FAN3 | PB0 | TIMER2_CH2 |
-| FAN4 | PB4 | TIMER2_CH0 |
-| FAN5 | PB1 | TIMER2_CH3 |
-
-TIMER2 channels 0-3 share one counter. They must use the same prescaler and
-counting mode. TIMER13 is independent. TIMER0 is an advanced timer; its
-`POEN`/main-output enable must be set before CH0/CH3 can drive the pins.
-
-FAN1 PWM uses TIMER15 rather than TIMER2_CH0 because TIMER2_CH0 is needed for
-FG F4 on PB4. This avoids the PA6/PB4 alternate-function conflict.
-
-Other firmware-relevant pins:
-
-| Function | Pin | Direction / mode |
-| --- | --- | --- |
-| `MCU_POWER_LOW` | PA15 | Input, EXTI both edges |
-| `MCU_LED_READY` | PF7 | Output, active-low |
-| `MCU_LED_FAULT` | PF6 | Output, active-low |
-| `MCU_TEMP_SENSOR_CTRL` | PB5 | 1-wire, open-drain with 4.7 k pull-up |
-| `MCU_TEMP_SENSOR_ENV` | PB6 | 1-wire, open-drain with 4.7 k pull-up |
-| `MCU_UART0_TX` | PA9 | USART0 TX, alternate function |
-| `MCU_UART0_RX` | PA10 | USART0 RX, alternate function |
-| `MCU_UART1_TX` | PA2 | USART1 TX, alternate function |
-| `MCU_UART1_RX` | PA3 | USART1 RX, alternate function |
-| `MCU_SWDIO` | PA13 | Reserved for SWD |
-| `MCU_SWCLK` | PA14 | Reserved for SWD |
-| `MCU_NRST` | NRST | Reset |
-| `MCU_BOOT0` | BOOT0 | Boot strap, normally low |
-
-PA0, PA1 and PA6 are not 5 V tolerant. All signals on the MCU side of the
-optocouplers are 3.3 V; no 5 V signal is connected to those pins.
-
-### 2.5 Power, undervoltage detection and hold-up
-
-The 24 V input is protected by a main fuse holder, a SMBJ24A TVS and bulk
-capacitance. The 5 V and 3.3 V rails are generated by two LM2596S regulators.
-There is no ADC and no hardware undervoltage hysteresis.
-
-The `MCU_POWER_LOW` signal is generated by a TL431 comparator:
-
-- 24 V normal, above about 20.0 V: TL431 conducts, the TLP2362 output is low,
-  Q1 is off, PA15 is high.
-- 24 V low, below about 20.0 V: TL431 turns off, Q1 turns on, PA15 is low.
-
-The threshold is approximately `2.495 V * (33 k + 4.7 k) / 4.7 k = 20.0 V`.
-There is no hysteresis; firmware must debounce the signal.
-
-The hold-up energy is intended to keep the MCU and the flash controller alive
-long enough to finish the current write. It is not a fan ride-through: the fans
-are commanded off immediately, and the 24 V rail is not maintained as an
-operating rail. Relevant capacitors:
-
-- C4 1000 uF / 50 V on the 3.3 V regulator input path, charged through R4 10 ohm.
-- C5 100 uF / 50 V on the same regulator input path.
-- C2 100 uF / 50 V on the 24 V input.
-- Five 100 uF / 50 V fan-bus capacitors.
-
-The R4/C4/C5 charge time constant is about 11 ms. The charge gate
-`T_charge` is 100 ms, longer than the 5 tau point (about 55 ms). After any
-undervoltage release, the firmware requires `POWER_LOW` continuously high for
-`T_recover = T_charge + 500 ms = 600 ms` before it resumes. A low level
-restarts the timer. The 500 ms is a deliberate recovery delay, not part of the
-capacitor charge time. The same 600 ms gate is proposed at power-on; a shorter
-cold-start confirmation may be preferred. [C for recovery, P for power-on]
-
-A rough hold-up budget is 0.33 J for C4 + C5 + C2, and about 0.47 J when the
-five fan-bus capacitors are included. At a 3.3 V load of 100 / 150 / 200 mA and
-80% regulator efficiency this is roughly 0.8 / 0.53 / 0.40 s without the fan-bus
-capacitors, and 1.14 / 0.76 / 0.57 s with them. The 5 V rail also draws from the
-same input, so the real margin is lower. One 1 KB page erase plus program is
-budgeted at about 322 ms. The margin is adequate on paper but must be measured
-on the board. See Section 10.
-
----
-
-## 3. Requirements
-
-### 3.1 Functional requirements
-
-| ID | Requirement | Status |
-| --- | --- | --- |
-| FR-001 | Provide two functionally identical command consoles on USART0 and USART1. | C |
-| FR-002 | Serialize console write commands with a write lock; a second writer waits in FIFO order, except that writes are rejected with `E_BUSY` while the blocking `test fan` holds the lock or factory mode is active, and `reboot` bypasses the lock. Read commands take no lock and use immutable snapshots. | C |
-| FR-003 | READY LED: off before LED initialization; blinking when the power state is uncertain or the input is low; solid when the firmware is ready. Active-low. | C |
-| FR-004 | FAULT LED: off when normal; 1 Hz 50% blink for a warning; solid for a severe fault. Active-low. A severe fault forces all fans to `Full`. | C |
-| FR-005 | Read two independent temperature groups, ENV and CTRL. Each group contains exactly three DS18B20Z devices on one 1-wire bus. Enumerate ROM IDs every cycle, use CRC8 and 12-bit conversions. | C |
-| FR-006 | Apply the pairwise sensor consensus rules in Section 5.5 with exactly three devices per group and a 1 degC tolerance. All three pairs consistent: average. One consistent pair: warning, average that pair. Two consistent pairs: warning, use the common device. No consistent pair: severe. A missing device is immediately severe for the whole group; CRC/read failures are retried before the group is declared damaged. | C |
-| FR-007 | Drive five fan channels with 25 kHz PWM and FG tach feedback. The P-FET enable is on/off only and is never used as a PWM stage. | C |
-| FR-008 | Expose exactly three fan commands to the temperature layer: `Off`, `Percent(p)` and `Full`. `Percent(0)` is not `Off`; `Percent(100)` is not `Full`. | C |
-| FR-009 | Close the speed loop per fan from FG-derived RPM and adjust that fan's PWM. All fans share one target speed percentage, one `nominal_rpm` and one `max_rpm`. | C |
-| FR-010 | Limit inrush on upward changes by raising the five fans sequentially in small steps. Downward changes are applied immediately; no sequential down-ramp and no PWM slope limit on the way down. | C |
-| FR-011 | Provide a fan self-test triggered automatically at power-on and by the console command `test fan {1\|2\|3\|4\|5\|all}`. The power-on test always covers all five fans; a console test may select one channel or all. Tests run sequentially with the anti-inrush rules. A console-triggered test is blocking and cancelable with Ctrl-C; it emits one result row for each fan as that fan completes. | C |
-| FR-012 | Learn the minimum reliable start PWM during a five-fan self-test and persist it when it changes materially. A single-channel `test fan` updates only that channel's fault and does not update `min_pwm`. | P |
-| FR-013 | Regulate temperature with an adaptive outer loop. There is no fixed temperature-to-RPM curve; the controller learns from feedback. ENV temperature also influences how aggressive the loop is. | C |
-| FR-014 | `stop_temp` turns all fans off by opening the EN switches, not only by setting PWM to 0; `overheat_temp` bypasses the temperature loop and drives all fans to `Full`. Both use 2 degC hysteresis. Overtemperature does not light FAULT by itself. | C |
-| FR-015 | Arbitrate commands by priority: undervoltage, overtemperature or severe non-fan fault, self-test, fan-related fault, normal temperature command. A self-test overrides fan-related faults because it is the means to clear them; undervoltage overrides all. The factory test is a separate mode that suspends normal arbitration except undervoltage. | C |
-| FR-016 | Treat a fan with no valid FG edges while commanded to run as damaged. Any damaged fan forces all five fans to `Full`. A channel's fan fault is cleared only by a successful self-test that includes that channel: `test fan N` clears one channel, `test fan all` or the power-on test can clear all five. Other channels keep their faults. | C |
-| FR-017 | On undervoltage, cut all five fan VCCs immediately by driving all EN pins high and all PWM duties to 0, without waiting for the scheduler. Do not report FG faults while stopped. | C |
-| FR-018 | After undervoltage release, require `POWER_LOW` continuously high for `T_recover` = `T_charge` + 500 ms, about 600 ms; this wait satisfies the startup gate. Then rerun the automatic self-test and control. Do not restore the pre-undervoltage speed. | C |
-| FR-019 | At normal voltage, flash writes do not stop the fans. At undervoltage, cut fan power first, allow the current write to finish, then block new writes until release. | C |
-| FR-020 | Store parameters in a fixed-size record inside a block/cluster/superblock structure with a sequence number, a free/used bitmap and a block CRC. | C |
-| FR-021 | Recover the newest valid record after a power loss; fall back between blocks within the active cluster; recycle other clusters after the active cluster has valid data. | C |
-| FR-022 | Persist `name`, `nominal_rpm`, `max_rpm`, `target_temp`, `stop_temp` and `overheat_temp`. `min_pwm` is learned, not a user parameter. The tach pulse rate is fixed at two pulses per revolution by the four-wire fan standard and is not a parameter. | C |
-| FR-023 | Run an independent watchdog after startup completes. A watchdog reset must leave the fans off until the startup gate and self-test finish. | C |
-| FR-024 | Keep the fans off until the firmware has set a safe PWM duty and the startup gate has passed. Enable the watchdog only after initialization is complete. | C |
-| FR-025 | Keep the consoles unavailable until startup is complete. The power-on self-test is part of startup and is not cancelable from a console; a later console-triggered self-test is cancelable. Input received before the console service starts is discarded and produces no response; no banner or asynchronous output is sent. | C |
-| FR-026 | Report temperatures, fan RPM, PWM, fault state, undervoltage state, parameter values and test results through the consoles. `status`, `get`, `errors` and `version` are the telemetry read paths; `help` is the documentation read path. | C |
-| FR-027 | Store no logs. The recorder stores parameter records only. `errors` reports only current active warnings, protections and faults, never a history. | C |
-| FR-028 | Build with the local CMake and `arm-none-eabi-g++` toolchain; flash and debug with OpenOCD-GD and `arm-none-eabi-gdb -nx`. | C |
-| FR-029 | Do not report a firmware change as done until it has been built, flashed and checked on the board. | C |
-| FR-030 | Provide exactly the owner-specified console commands: `set`, `get`, `discard`, `reset`, `update`, `test fan`, `test factory`, `test led`, `reboot`, `version`, `status`, `errors`, `help` and `echo`. There is no other command. The factory prompt answers `yes`, `no` and `abort` are console input, not commands. | C |
-| FR-031 | `reset {all\|NAME}` replaces staged values with build defaults and has no effect until `update`. `reboot` turns all fans off, returns the pins to their power-on state and resets the MCU, discarding staged values. Its response header is sent and flushed before the reset. | C |
-| FR-032 | `test factory` starts the interactive factory hardware test in Section 5.14 and returns immediately. The host polls `status` for `factory_step` and `factory_prompt`, then answers the printed question with the bare tokens `yes`, `no` or `abort`, which are prompt answers and not commands. Only the factory test uses interactive question and answer; it leaves normal control disabled until reboot. It formats the recorder, but it does not write a parameter record and does not require a loopback fixture. | C |
-| FR-033 | Frame every console response with CRLF line endings. The first line is `OK,<port>,<echo>#<CRC32>` or `FAILED,<port>,<echo>#<CRC32>`, where `<port>` is `USART0` or `USART1`, `<echo>` is the original input line with the optional command checksum suffix removed and encoded as an RFC4180 field, and `<CRC32>` is eight uppercase hexadecimal digits with no prefix. Unescaping `<echo>` must reproduce that input byte for byte, including case and any leading or trailing whitespace. The CRC is CRC-32/ISO-HDLC over the exact header bytes through the end of the echo field, excluding the final `#` and the CRC field. Every line except the terminating blank line carries exactly one response checksum; a blank line terminates the response. | C |
-| FR-034 | CSV response bodies start with one column-name row that names the data fields; the checksum is not a CSV column. The column-name row and every data row end with `#<CRC32>`, and each CRC covers the exact bytes preceding the final `#`. Fields use RFC4180 quoting. A `FAILED` body is one `code,message#<CRC32>` row without a column-name row. A `help` body is plain text with one `#<CRC32>` suffix per line. | C |
-| FR-035 | Outside the factory-test questions, send no prompt, boot banner, unsolicited line or broadcast. The host polls `status` for progress. `test fan` blocks only the issuing console and streams one result row per fan; `test factory` returns after starting and is polled, its questions are printed on the control console, and its UART step prints a fixed string on the other console. | C |
-| FR-036 | `help [COMMAND]` prints the command overview, or the syntax for one command. `echo {on\|off}` controls local echo separately on each console and is never persisted; the default is on [P]. | C |
-| FR-037 | Provide `test led {ready\|fault} {on\|off\|blink\|untest}` to force one front-panel LED for bench testing and return it to automatic control. The override lasts until `untest`, reboot, or entry into self-test, factory mode or undervoltage. | C |
-| FR-038 | Accept an optional trailing `#<CRC32>` on every command and factory prompt answer with the same CRC-32/ISO-HDLC rule as responses: after the line terminator is removed as framing, the CRC input is the exact content before the final `#`, byte for byte, with no trimming, case folding or other modification; the eight hex digits are accepted in either case. A mismatch rejects the input with `E_CHECKSUM`; the command is not executed and the prompt answer is not applied. A `#` followed by a different number of hex digits is not a checksum and the line fails normal parsing. A line without a suffix remains valid; the plain form is the human form for terminal use, the checksummed form is the machine form for host software. | C |
-
-### 3.2 Non-functional requirements
-
-| ID | Requirement | Status |
-| --- | --- | --- |
-| NFR-001 | The control path must not block on console output, flash or 1-wire transactions. Long operations run in lower-priority tasks. | C |
-| NFR-002 | The undervoltage reaction must be immediate and independent of the scheduler. The design target is all EN pins high within 1 ms of the PA15 falling edge, subject to the flash-fetch behavior in Section 10. | C |
-| NFR-003 | The hold-up path must cover one page erase plus program (about 322 ms) with margin at the worst-case 3.3 V load. | P |
-| NFR-004 | The watchdog must reset a hung firmware and leave the fans off. | C |
-| NFR-005 | The firmware must fit in 128 KB flash and 16 KB SRAM. Stack sizes and the heap budget must be measured, not guessed. | C |
-| NFR-006 | Follow the repository `.clang-format`, `.clang-tidy`, naming and Doxygen rules. | C |
-| NFR-007 | All tracked text is English: comments, identifiers, documentation and commit messages. | C |
-| NFR-008 | Keep hardware access behind the `platform`, `gpio`, `timer`, `uart`, `1wire` and `flashrom` modules so the control code is testable and reviewable. | C |
-| NFR-009 | Provide deterministic, reviewable state machines for startup, fans, self-test, sensors and fault handling. | C |
-| NFR-010 | No dynamic allocation in ISRs, timer callbacks or the fan control fast path. Prefer static objects; tinyalloc is allowed only through the `base` allocator. | C |
-
-### 3.3 Parameter requirements
-
-User-facing parameters:
-
-| Parameter | Type / unit | Range | Default | Notes |
-| --- | --- | --- | --- | --- |
-| `name` | string | 0-16 chars, `0x21`-`0x7E`, no `#` [P] | empty, unnamed | Host-assigned device name; case-sensitive; never affects control |
-| `nominal_rpm` | u16, RPM | 500-20000 [P] | Fan nameplate, per build [O] | Nameplate rated speed; health and aging reference |
-| `max_rpm` | u16, RPM | 500 to `nominal_rpm` [P] | `nominal_rpm` [P] | User-set maximum speed in normal, non-overheat operation; the 100% target of normal control; `Full` bypasses it |
-| `target_temp` | i16, 1/16 degC | -20 to 100 degC [P] | 27 degC [C] | Control target; first-build server-intake profile |
-| `stop_temp` | i16, 1/16 degC | -20 to `target_temp` [P] | 10 degC [C] | Fans turn off at or below this value |
-| `overheat_temp` | i16, 1/16 degC | `target_temp` to 125 degC [P] | 35 degC [C] | Fans go to `Full` at or above this value; FAULT stays off |
-
-Learned values:
-
-| Parameter | Type / unit | Range | Source | Notes |
-| --- | --- | --- | --- | --- |
-| `min_pwm` | u8, percent | 0-100 | Self-test | Minimum reliable start PWM with margin |
-
-The tach pulse rate is not stored. The four-wire fan standard defines two
-tachometer pulses per revolution, so the firmware uses a compile-time constant
-`FAN_FG_PULSES_PER_REV = 2`.
-
-Validation rules:
-
-- `stop_temp < target_temp < overheat_temp`.
-- The 2 degC hysteresis bands occupy `stop_temp + 2 degC` (restart) and
-  `overheat_temp - 2 degC` (overheat release). Keep `target_temp` at least
-  2 degC above `stop_temp` and at least 2 degC below `overheat_temp` so the
-  target does not sit inside either band. A larger gap is fine and is expected
-  for a slow thermal load. [C]
-- A server-intake profile of `stop_temp` 10 degC, `target_temp` 27 degC and
-  `overheat_temp` 35 degC is the first-build default. [C]
-- `max_rpm <= nominal_rpm`. `max_rpm` defaults to `nominal_rpm` unless the
-  build deliberately derates normal operation. [P]
-- `max_rpm` is the normal-operation 100% target, not a physical speed limit.
-  `Full` drives 100% PWM and may exceed `max_rpm`. A fan that exceeds
-  `nominal_rpm` at 100% PWM is acceptable; the control target is temperature.
-- `nominal_rpm` is the health reference. The self-test and the aging
-  classification compare the measured 100% PWM speed against `nominal_rpm`,
-  not against `max_rpm`.
-- All five fans must be the same standard-compliant model. One `nominal_rpm`
-  and one `max_rpm` apply to all channels.
-- `name` is a case-sensitive token of 0-16 visible ASCII characters
-  (`0x21`-`0x7E`) excluding `#`; `set name` requires 1-16 characters, and
-  `reset name` stages the empty default. The name identifies the device to the
-  host and never affects control, health or fault decisions. [P]
-
-### 3.4 Out of scope
-
-- Bootloader, firmware update and flash partitioning beyond the recorder region.
-- Persistent logging or telemetry history.
-- Fan model auto-detection.
-- Fans that do not implement the four-wire PC/server fan interface, including
-  non-standard tach pulse counts and non-PWM speed inputs.
-- Current sensing, fuse-state sensing or fan-voltage sensing.
-- Mass production: production-line fixtures, provisioning and factory
-  parameter-record writing. `test factory` formats the recorder and uses a
-  fixed output string confirmed on the control console instead of a loopback
-  fixture.
-- Hardware changes, including new sensors, new connectors or a different MCU.
-- Safety certification and mains-related isolation arguments. The optocouplers
-  are ground-referenced level shifters, not a safety barrier.
-
----
-
-## 4. Architecture
-
-### 4.1 Layer model
+### 1.1 Layer model
 
 ```text
 +--------------------------- application ----------------------------+
 | controller: system state, temperature control, fault arbitration   |
 | console | led | sensors | fan_control | recorder                   |
 +---------------------------- services ------------------------------+
-| schedule: tasks, WaitSet reactor, time base                        |
-| base: types, containers, memory, smart pointers                    |
+| schedule: tasks, time base, critical sections, CPU/stack stats     |
+| base: containers, ring buffers, async wait, memory, RAM statistics |
 +---------------------------- drivers -------------------------------+
-| uart | 1wire | timer | gpio | flashrom | clock                    |
+| uart | 1wire | timer | gpio | flashrom | clock                     |
 +---------------------------- platform ------------------------------+
-| GD32F330 register definitions, startup, vector table, linker      |
+| GD32F330 register definitions, startup, vector table, linker       |
 +--------------------------------------------------------------------+
 ```
 
 Dependency rules:
 
-- Drivers do not call application code directly. They post events.
+- Drivers do not call application code directly. Operations with latency post
+  an event when they complete; immediate register accesses are synchronous
+  calls.
 - `fan_control` owns the fan-channel state and the per-fan speed loops.
 - `controller` owns the temperature loop and the global fault/command
   arbitration.
-- `recorder` owns the flash layout and write sequencing; `flashrom` only
-  performs FMC operations.
+- `recorder` owns the flash layout, the write sequencing and the undervoltage
+  supervisor; `flashrom` only performs FMC operations.
 - `console` reads published snapshots and submits write requests; it never
   touches hardware directly.
-- `base` has no hardware dependencies.
+- `base` owns the asynchronous wait framework (`IWatched`/`Watcher`),
+  containers and ring buffers. `dispatch()` parks the calling task through a
+  `WaitPort` interface declared in `base` and implemented by `schedule`, so a
+  driver that raises events includes only `base`, never `schedule`.
+- `schedule` keeps the CPU statistics and `base` keeps the RAM statistics;
+  the consoles read both live instead of through a published snapshot.
+- `base` has no hardware dependencies; the `WaitPort` implementation in
+  `schedule` is its only path to the scheduler and the hardware.
 
-### 4.2 Build and runtime environment
+### 1.2 Build and runtime environment
 
 | Item | Decision |
 | --- | --- |
 | Language | C++26 for firmware; GNU as ARMv7E-M Thumb-2 for startup and low-level code; C only for third-party code such as tinyalloc |
 | Compiler | `arm-none-eabi-g++` / `arm-none-eabi-gcc` 16.2.0 |
 | CMake | CMake 4.5.1, cross-compiling with `CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY` |
+| Board constants | `configure_file` generates `board_config.h` in the build tree; the crystal frequency and the pin, peripheral and count settings are the only inputs |
 | C++ flags | `-std=c++26 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -fno-unwind-tables -fno-asynchronous-unwind-tables -fdata-sections -ffunction-sections` |
 | Link | `-nostdlib`, own linker script, `-Wl,--gc-sections`, `-lgcc` |
 | Libraries | No newlib, no libstdc++, no libsupc++, no host STL |
 | SDK | No CMSIS and no GD32 firmware library; pure register definitions in C++26 |
-| FPU | Hard-float: `-mfpu=fpv4-sp-d16 -mfloat-abi=hard` for all code; startup enables CP10/CP11 in `SCB->CPACR`. [C] |
+| Floating point | Hard-float ABI for the whole program: `-mfpu=fpv4-sp-d16 -mfloat-abi=hard`. The FPU is enabled at startup with lazy stacking, and only the `control` task's sources listed in `FLOAT_ALLOWED_SOURCES` may execute floating-point instructions; every other object stays integer (Section 1.2.1). [C] |
 
 `firmware/CMakeLists.txt` is currently empty. The build system is part of the
 implementation phase and requires owner approval, because the project rules
 forbid adding a build system without confirmation. This document does not add
-one.
+one. When it is added, `configure_file` substitutes the board variables
+(`BOARD_HXTAL_HZ` and the pin, peripheral and count settings) into
+`board_config.h` in the build tree, and the header is included as
+`<board_config.h>`; the generated file is a build artifact and is never
+committed.
+
+The generated header is the single source of truth for the board: crystal
+frequency, the pin of every signal, the peripheral instance and channel used
+for each function, the fan and sensor counts, and the active polarity of the
+discrete signals. The pin names used in this document (PA9, PB5, PF6 and so
+on) describe the default build; source files read the generated names and do
+not repeat a board fact.
+
+Everything that follows from those inputs is computed at compile time, in the
+same layered way as the clock tree:
+
+| Generated input | Derived at compile time |
+| --- | --- |
+| Crystal frequency | PLL fields, bus and timer clocks, reloads, divisors, wait states (Section 2.1) |
+| Pin per signal | GPIO port address, pin bit mask, pin number |
+| Peripheral instance per function | Register base address, interrupt number |
+| Timer channel per PWM or FG | Compare or capture register, alternate-function number |
+| Fan and sensor counts | Array sizes, loop bounds, compile-time count checks |
+| Active polarity per discrete signal | Driver on/off constants |
+
+```cpp
+#include <board_config.h>
+
+inline constexpr Pin     Fan1En  = pin(BOARD_FAN1_EN);
+inline constexpr Pwm     Fan1Pwm = pwm_channel(BOARD_FAN1_PWM);
+inline constexpr Capture Fan1Fg  = capture_channel(BOARD_FAN1_FG);
+
+static_assert(board::FAN_COUNT == 5);
+```
+
+A source file includes `<board_config.h>` and builds on the derived
+constants; a wrong, contradictory or missing board fact fails the build
+instead of misconfiguring a pin at runtime.
 
 tinyalloc is the only third-party allocator. It is compiled as C11, keeps its
-upstream license notice, and is wrapped by `base`. The wrapper must guard
-against the known edge cases (zero heap blocks, multiplication overflow in
-`ta_calloc`) and serialize access. The control path must not allocate.
+upstream license notice, and is used only inside `base`: no other module
+includes or calls it. The `base` wrapper must guard against the known edge
+cases (zero heap blocks, multiplication overflow in `ta_calloc`) and
+serialize access. Every other module allocates through `base` only, and the
+control path must not allocate.
 
-### 4.3 Scheduling and concurrency
+#### 1.2.1 Numeric formats and floating-point policy
 
-- Fully preemptive, pure-priority scheduler.
+Records, telemetry and every interface between modules use integers; every
+calculation in this document fits the formats below. Only the `control`
+task's private state may hold single-precision `float`.
+
+| Quantity | Representation |
+| --- | --- |
+| Temperatures, thresholds, hysteresis | `int16_t`, 1/16 degC (LSB 0.0625 degC) |
+| Fan target, measured and filtered RPM | `int32_t` RPM; tach period in 100 kHz counts |
+| PWM duty | integer compare 0-3359; commands in whole percent |
+| Temperature loop output `u`, aggressiveness | Q8, 1/256 percent and 1/256 of 1.0-2.0 in integer code; single-precision `float` in the whitelisted control code; the published command is an integer percent |
+| Filter states, PI(D) gains | Q16 signed 32-bit with a 32x32 to 64-bit product and rounding shift in integer code; the whitelisted control sources may keep them as single-precision `float` |
+| CPU usage | per-mille integer; the console prints one decimal from it |
+| RAM statistics | bytes |
+| Console text | integer formatting; a 1/16 degC value prints four decimals exactly |
+
+Floating-point rules: [C]
+
+- Integer by default. Every source outside the whitelist uses integer
+  arithmetic only; the temperature-algorithm sources of the `control` task
+  (filter and adaptive outer loop) are the only code that may use floating
+  point.
+- The whitelist is the CMake variable `FLOAT_ALLOWED_SOURCES`, a list of
+  translation units, initially the `firmware/source/controller/` files that
+  implement that algorithm. It is per file, not per module, because the
+  `controller` module also contains the `fault` task and the fault
+  arbitration.
+- The whole program uses the hard-float ABI: `-mfpu=fpv4-sp-d16
+  -mfloat-abi=hard` for every C and C++ object; soft-float and hard-float
+  objects must not be mixed. Single-precision arithmetic becomes inline VFP
+  instructions and `float` arguments pass in `s0`-`s15`.
+- Startup enables the FPU before it calls `main`: `SCB->CPACR` gives full
+  access to CP10/CP11, and `FPCCR.ASPEN` plus `FPCCR.LSPEN` are set. Hardware
+  lazy stacking preserves the FPU state across exceptions. Code that never
+  executes a VFP instruction never sets `FPCA`, so its exception frame stays
+  32 bytes.
+- Only `float` is allowed. Runtime `double` is banned everywhere: FPv4-SP has
+  no double-precision hardware, and the soft-double runtime would also pull
+  in a second calling convention.
+- Whitelisted code must keep floating point out of interrupt handlers, the
+  1 ms paths, the safety path (PA15 handling, EN/PWM cutoff, watchdog) and
+  every other task. Values cross task and module interfaces as integers
+  (1/16 degC, RPM, percent, Q8/Q16). The consoles never format float
+  (Section 2.3.4).
+- Compile-time float that folds to integers (`constexpr`/`consteval`) is
+  unrestricted because it emits no code, also outside the whitelist.
+- Enforcement: a post-build check disassembles every object with
+  `arm-none-eabi-objdump -d`. An object not listed in
+  `FLOAT_ALLOWED_SOURCES` fails on any VFP mnemonic; a whitelisted object
+  fails on a `.f64` mnemonic or a `d`-register operand, which indicates the
+  banned double type. The same check runs `arm-none-eabi-nm -u` and fails on
+  a soft single-precision helper anywhere (a source compiled with the wrong
+  ABI) and on a double-precision helper (`__aeabi_d*`) in any object or in
+  the linked image. LTO, which would hide the per-object attribution, is not
+  used.
+- Stack cost: interrupting a thread that has `FPCA` set reserves the 104-byte
+  extended frame on that thread's stack. With lazy stacking and integer-only
+  handlers the reserved 72-byte FP area is not written, so stack painting can
+  under-report by up to 72 bytes; the `control` task's stack budget adds that
+  margin (Section 1.3.3).
+
+### 1.3 Scheduling and concurrency
+
+- Scheduling is strictly preemptive priority-based: the highest-priority ready
+  task always runs, and a running task is preempted as soon as a
+  higher-priority task becomes ready. There is no time slicing. [C]
 - SysTick runs at 1 ms and is used for sleep deadlines and timekeeping.
 - Each task has its own PSP stack; exceptions use MSP. PendSV performs the
   context switch.
-- A task waits on a `WaitSet`: a set of event flags, timers and queue
-  notifications. There are no callbacks, no coroutines and no `std::function`.
+- I/O with latency is asynchronous: the driver starts the operation and posts
+  an event through `IWatched` when it completes, from its interrupt or its
+  worker task; the consuming task sleeps in its `Watcher` until the event
+  arrives. Operations that complete in the caller's context, such as a GPIO
+  write, a timer compare update or a status read, are plain synchronous calls
+  and do not use the watcher. Tasks do not poll peripherals. [C]
+- When no task is ready the scheduler runs the idle task, whose loop executes
+  WFI and nothing else. No check is needed around it: an interrupt that is
+  already pending completes the WFI immediately, and an interrupt taken before
+  the WFI returns through the scheduler, which selects the woken task instead
+  of resuming idle. [C]
+- WFI enters Cortex-M4 Sleep mode; `SLEEPDEEP` stays 0. HCLK, the peripheral
+  clocks and SysTick keep running, so the 1 ms time base and the PWM/FG timers
+  stay live. The SysTick exception is enabled and unmasked in the idle path, so
+  the 1 ms tick wakes the core from WFI; any other enabled interrupt can wake
+  it too. Deep-sleep and standby are never entered: they stop the clocks and
+  the time base, deep-sleep wakes only through EXTI, and their wakeup latency
+  breaks the 1 ms undervoltage target. [C]
 - ISRs acknowledge hardware and post events. Deferred work runs in tasks.
 - Critical sections are short and disable interrupts. They must not call flash,
   UART, 1-wire or the allocator.
@@ -417,18 +232,152 @@ against the known edge cases (zero heap blocks, multiplication overflow in
   On a single core the old snapshot can be reused immediately after the
   read-side section ends.
 - Static allocation is the default. tinyalloc may back the `base` allocator for
-  objects that cannot be statically sized. It is never used in ISRs or the fan
-  fast path.
+  objects that cannot be statically sized, but only code inside `base` touches
+  it. It is never used in ISRs or the fan fast path.
 - Global dynamic constructors are avoided. Startup code copies `.data`, zeroes
   `.bss` and calls `main`; the firmware uses constant initialization or
   `consteval` where possible. If `.init_array` is used, startup must walk it
   explicitly.
 
-### 4.4 Interrupt model
+#### 1.3.1 Asynchronous wait model
+
+The wait model covers only I/O with latency: 1-wire transactions, flash
+program and erase, UART DMA transfers and similar operations that must wait
+for hardware. Register-level accesses that complete immediately — a GPIO
+write, a timer compare update, a peripheral status read — are ordinary
+synchronous driver calls; they never take the watcher lock, allocate an entry
+or cause a context switch. [C]
+
+The wait side has a provider half and a consumer half:
+
+| Half | Type | Role |
+| --- | --- | --- |
+| Provider | `IWatched<Event>` on `IWatchedImpl` | A service posts one of its event values |
+| Consumer | `Watcher` | A task waits for any of its services, events and callbacks |
+
+Both halves live in `base`. `Watcher::dispatch()` crosses into the scheduler
+through the `WaitPort` interface, which `schedule` implements; this is the
+only route from the wait framework to task switching.
+
+The event type is a 16-bit `enum class`, so every service owns a distinct,
+type-checked set of events. `IWatchedImpl` is the non-template implementation:
+it keeps the service's registrations and exposes a plain `uint16_t` post
+function. `IWatched<Event>` is a thin wrapper template that adds the type
+check: a service can only post its own enum, and `Watcher::add` only accepts a
+service declared with the matching event type. A service inherits
+`IWatched<MyEvent>` and posts from its interrupt or worker path:
+
+```cpp
+void Uart0::on_rx_idle()
+{
+    this->IWatched<UartEvent>::set_event(UartEvent::RxIdle);
+}
+```
+
+A task owns one `Watcher`, registers any number of watched services, events and
+callbacks, and dispatches them in its own context:
+
+```cpp
+WatchHandle rx  = watcher.add(uart0, UartEvent::RxIdle, on_rx_idle);
+WatchHandle tx  = watcher.add(uart0, UartEvent::TxComplete, on_tx_complete);
+WatchHandle fmc = watcher.add(flash, FlashEvent::Done, on_fmc_done);
+
+while (running)
+{
+    watcher.dispatch(); // run at most one callback, then return
+}
+```
+
+`add()` returns a move-only RAII `WatchHandle`; destroying it removes the
+registration. `dispatch()` runs at most one callback per call, in the task that
+owns the watcher, and returns; the callback runs with the watcher lock
+released, so it may post events, take other locks or register and remove
+watches. Callbacks are small non-allocating callables from `base`; there is no
+`std::function` and no dynamic allocation on this path. [P]
+
+The same service may be registered by more than one watcher, and every watcher
+that registered the fired event is woken. In the normal design a service is
+watched by one task, so posting costs one index lookup and one list append.
+
+#### 1.3.2 Watcher internals
+
+A `Watcher` keeps two structures:
+
+- A pending list of watch entries that are ready to run. A watch entry is one
+  callback registration; it holds the callback, its event node and the pending
+  link.
+- A two-level index: watched service → event → the watch entries registered
+  for that pair. Each `(service, event)` node carries a trigger flag and the
+  count of its entries that are currently pending. `IWatchedImpl` keeps the
+  service side of the index in an intrusive list, so posting needs no global
+  search.
+
+`set_event(event)` takes the watcher lock, finds the service's node for the
+event and returns while the node's trigger flag is set: a repeated event
+coalesces into the notification that is already pending. Otherwise it sets the
+flag, appends every watch entry of the node to the pending list, wakes the
+owning task through `WaitPort` and releases the lock. When the same service is
+registered by more than one watcher, these steps run once per watcher.
+
+`dispatch()` takes the lock. If the pending list is empty, it marks the task
+blocked and calls `WaitPort::park()` in the same critical section, so a post
+from an interrupt between the check and the park cannot be lost. The port
+implementation in `schedule` runs the next ready task or switches to the idle
+task and its WFI loop. Otherwise `dispatch()` takes the head entry, clears its
+pending flag, unlinks it, clears the node's trigger flag when that was its last
+pending entry, releases the lock, invokes the callback and returns.
+
+The watcher lock is a short interrupt-disable critical section supplied by
+`WaitPort`, because providers post from ISRs. The watcher never calls a
+callback under the lock. Registrations are made during startup or from the
+owning task, and a handle is destroyed in the owning task, where no callback
+can be running. The entry pool is sized at compile time; running out is a
+startup configuration error. [P]
+
+#### 1.3.3 CPU and RAM statistics
+
+CPU usage is sampled by the scheduler from the 1 ms SysTick interrupt. A tick
+counts as idle only when it interrupts thread mode while the idle task is the
+current task; the exception return value tells thread mode from a nested
+handler, so time spent in interrupt handlers counts as busy. The scheduler
+keeps a sliding window of 1000 ticks and publishes `cpu_usage` in per-mille,
+one tenth of a percent, for the consoles. [P]
+
+RAM usage comes from link-time and runtime sources:
+
+- `ram_static` is the `.data` plus `.bss` size from linker symbols. The heap
+  arena is its own section and is excluded.
+- `ram_heap_used` and `ram_heap_total` are the allocated bytes and the arena
+  size tracked by the `base` allocator wrapper around tinyalloc.
+- `ram_stack_peak` is the sum of the stack high-water marks of all task stacks
+  and the MSP stack. Each stack is filled with a pattern when its task is
+  created and the deepest untouched word is found by scanning on read; the sum
+  is an upper bound because the peaks occur at different times. For a task
+  that can use the FPU, the lazy-stacking reservation can hide up to 72 bytes
+  from the scan; the `control` task's budget adds that margin
+  (Section 1.2.1).
+- `ram_used` is `ram_static + ram_heap_used`. The reserved stack area is part
+  of `.bss` and is already counted there, so the peak is reported separately
+  and is not added again.
+- `ram_total` is the SRAM size from the linker, 16384 bytes on this part.
+
+`schedule` owns the CPU sample and publishes it as
+`schedule::cpu_usage_permille()`. `schedule` also paints each task stack when
+the task is created and registers every stack range, including the MSP range,
+with `base`; `base::ram_stats()` scans the registered ranges and returns all
+RAM fields as one `RamStats`. Neither value is part of the published
+`SystemStatus` snapshot.
+
+The console reads the statistics without a lock. The CPU value is a single
+aligned word; the RAM values are recomputed from current counters and linker
+constants when a read command formats its response, and a scan may be slightly
+stale while an ISR is using the MSP stack. [P]
+
+### 1.4 Interrupt model
 
 | Source | ISR action | Deferred action |
 | --- | --- | --- |
-| PA15 EXTI, both edges | On low: force all EN high and PWM duty 0; set an atomic undervoltage flag; post event | Confirm debounce, stop control and self-test, block recorder writes |
+| PA15 EXTI, both edges | On low: force all EN high and PWM duty 0; set an atomic undervoltage flag; post event | Recorder debounces, owns the gate and blocks writes; fan and control stop |
 | SysTick | Increment time base; wake expired sleepers | Scheduler decides |
 | PWM timers | Update/compare events if needed | Fan task handles ramps |
 | FG capture timers | Capture period; on overflow/timeout mark stale | Fan task computes RPM and runs the speed loop |
@@ -439,13 +388,50 @@ against the known edge cases (zero heap blocks, multiplication overflow in
 DMA is used only for the two USART consoles. PWM, FG capture and all other
 timers/counters use interrupts. No timer uses DMA.
 
-The PA15 ISR is the one exception to the "ISR only posts" rule because fan
-power must be cut before any task can run. If board testing shows that flash
-erase/program stalls instruction fetch long enough to delay the ISR, the vector
-table and the PA15 ISR plus its EN/PWM register writes must be relocated to
-SRAM. This is an open verification item. [O]
+Every device interrupt in the table posts its deferral through the owning
+service's `IWatched` part; the task runs the work in a `Watcher` callback.
+There is no second notification path from device interrupts to tasks. SysTick
+feeds the scheduler time base, which wakes sleepers.
 
-### 4.5 Task decomposition
+The PA15 ISR is the one exception among the maskable interrupts to the "ISR
+only posts" rule because fan power must be cut before any task can run. If
+board testing shows that flash erase/program stalls instruction fetch long
+enough to delay the ISR, the vector table and the PA15 ISR plus its EN/PWM
+register writes must be relocated to SRAM. This is an open verification
+item. [O]
+
+#### 1.4.1 CPU execution faults
+
+CPU execution faults are fatal and never return to the interrupted code. They
+do not post an event, and the `fault` task cannot recover them.
+
+- The configurable fault handlers are enabled (`SCB->SHCSR` MEMFAULTENA,
+  BUSFAULTENA and USGFAULTENA), so undefined instructions, memory access
+  errors and similar synchronous faults trap to the precise UsageFault,
+  MemManage or BusFault vector. Faults that cannot be attributed, and faults
+  taken while a configurable handler is disabled, escalate to HardFault. [P]
+- All four vectors branch to one fatal routine. It masks interrupts
+  (`CPSID i`), then reads `DHCSR.C_DEBUGEN`:
+  - Debugger attached: execute `BKPT #0` in a loop. The debugger halts at the
+    fault point. The handler does not modify the stacked exception frame or
+    the write-1-to-clear status registers (`CFSR`, `HFSR`, `MMFAR`, `BFAR`),
+    so the debugger can read the faulting PC, LR, xPSR and the exact cause.
+    If the debugger resumes, the next `BKPT` stops it again; execution never
+    continues past the fault.
+  - No debugger: write `AIRCR` with `VECTKEY` and `SYSRESETREQ`, then spin.
+    The MCU resets immediately; the EN pins return to high-Z at reset, so all
+    fans turn off. This is a direct reset request, not a watchdog timeout. A
+    fault that persists repeats this reset loop with the fans off after every
+    reset.
+- The fatal routine uses only core registers. It calls no driver, allocator,
+  watcher, lock or console code and does not depend on the scheduler.
+- `DBG_CTL0.FWDGT_HOLD` (bit 8) is set during early startup so FWDGT freezes
+  while a debugger has the core halted; otherwise a debug session would be
+  reset after the watchdog timeout. The bit resets only on power-on. [P]
+- A fault reset is reported as a software reset by the reset-cause flags. A
+  retained-RAM marker to report it after boot is open (OI-40). [O]
+
+### 1.5 Task decomposition
 
 This is a proposed baseline, not a frozen task list. Priorities are lower
 number = higher priority. Stack sizes are deliberately omitted until the map
@@ -453,46 +439,66 @@ and stack-usage reports are available.
 
 | Task | Priority | Wake sources | Responsibilities |
 | --- | --- | --- | --- |
-| `system` | 1 | Undervoltage events, startup timer, fault events | Startup gate, system state machine, fault aggregation, watchdog monitor |
-| `fan` | 2 | 100 ms timer, FG events, command changes | Fan channel state machines, per-fan speed loops, sequential ramps, self-test ramp/measure |
-| `control` | 3 | 30 s timer, sensor results, fault events | Temperature filter, adaptive outer loop, `Off`/`Percent`/`Full` request |
-| `sensor` | 4 | 1 s timer, 1-wire completion | ROM enumeration, convert/read cycles, consensus, group status |
-| `factory` | 5 | `test factory` request, console input, step timers, prompt answers | Polled factory sequence; owns the fan outputs while factory mode is active |
-| `console` | 6 | USART DMA/IDLE events | Line parsing, command execution, status formatting |
-| `recorder` | 7 | Write requests, FMC completion | Block/cluster writes, recovery, parameter persistence |
-| `led` | 8 | 100 ms timer | READY/FAULT blink patterns |
-| `idle` | 9 | Always ready | Sleep/WFI when no task is ready |
+| `fault` | 1 | Runtime fault events, startup state changes | Runtime fault aggregation, system state machine, watchdog monitoring |
+| `recorder` | 2 | Write requests, FMC completion, undervoltage events | Undervoltage supervisor (debounce, recovery gate, write blocking), block/cluster writes, recovery, parameter persistence |
+| `1wire` | 3 | Bus operation requests | Reset/presence and bit/byte timing on both buses; posts results as events; no DS18B20 protocol |
+| `fan` | 4 | 100 ms timer, FG events, command changes | FG capture processing, fan channel state machines, per-fan speed loops, sequential ramps, self-test ramp/measure |
+| `led` | 5 | 100 ms timer | READY/FAULT blink patterns |
+| `control` | 6 | 1 s sensor timer, 30 s control timer, sensor results, fault events, `test factory` request, console input, step timers | Temperature filter, adaptive outer loop, `Off`/`Percent`/`Full` request; DS18B20 protocol over `1wire` watcher callbacks, consensus; self-test and factory test sequencing |
+| `console` | 7 | USART DMA/IDLE events | Line parsing, command execution, status formatting |
+| `idle` | 8 | Always ready | Loop executing WFI only |
+
+The CPU fault vectors are fatal and never post: with a debugger attached they
+halt at the fault point, otherwise they reset the MCU (Section 1.4.1). All
+other exceptions and interrupt events post to their owning task; the `fault`
+task aggregates runtime faults and owns the system state machine. The PA15
+EXTI is the exception among the interrupt sources: it cuts the fan enables
+directly and posts to `recorder`, whose supervisor owns the recovery
+gate. [C]
+
+`control` is the core task: it runs the temperature algorithm and the test
+sequences, and it is the only task allowed to execute floating-point
+instructions (Section 1.2.1). The DS18B20 protocol runs there as well; the
+`1wire` task only moves bytes and reports completion, and the gaps between
+bytes have no timing limit, so reusing the caller's watcher costs nothing.
 
 The scheduler must handle equal-priority tasks deterministically. The exact
 policy (FIFO or round-robin within a priority) is open. [O]
 
 While factory mode is active, the `fan` task hands the fan outputs to the
-`factory` task and does not drive them. [P]
+`control` task and does not drive them. [P]
 
-### 4.6 Module map
+### 1.6 Module map
 
 | Module | Responsibility | Depends on |
 | --- | --- | --- |
-| `start` | Startup assembly, vector table, `.data`/`.bss`, FPU enable, `main` call | platform, linker script |
-| `platform` | Register definitions, MCU initialization, reset-cause decoding | none |
+| `platform` | Startup assembly, vector table, `.data`/`.bss`, FPU enable, `main` call; register definitions, MCU initialization, reset-cause decoding, CPU fault trapping (Section 1.4.1) | linker script |
 | `clock` | HXTAL, PLL, AHB/APB prescalers, peripheral clocks | platform |
 | `gpio` | Pin mode, output latch, EXTI configuration | platform |
 | `timer` | PWM, capture, timeouts, SysTick support | platform, clock |
-| `uart` | USART0/1, DMA TX/RX, ring buffers | platform, clock, gpio |
-| `1wire` | Bit-banged 1-wire master, reset/presence, read/write bits | gpio, timer |
-| `sensors` | DS18B20 enumeration, conversion, CRC8, consensus, filtering | 1wire, timer, base |
+| `uart` | USART0/1, DMA TX/RX; store buffers come from `base` | platform, clock, gpio, base |
+| `1wire` | Bit-banged 1-wire master, reset/presence, read/write bits, event posting | gpio, timer, base |
+| `sensors` | DS18B20 protocol: enumeration, conversion, CRC8, consensus, filtering; runs in the `control` task | 1wire, base |
 | `fan_control` | EN/PWM/FG channel driver, per-fan speed loop, ramps, self-test support | gpio, timer, base |
 | `led` | READY/FAULT patterns | gpio, timer |
 | `console` | Command parser, status formatting, write-lock client | uart, controller, recorder, base |
-| `recorder` | Record/block/cluster/superblock layout, write and recovery | flashrom, base |
+| `recorder` | Undervoltage supervisor; record/block/cluster/superblock layout, write and recovery | flashrom, base |
 | `flashrom` | FMC page erase/program, `ENDIE` interrupt, status | platform |
-| `controller` | System state, temperature control, fault arbitration, parameter snapshot | sensors, fan_control, recorder, led, base |
-| `schedule` | Tasks, WaitSet reactor, sleep, critical sections | platform, base |
-| `base` | Freestanding types, containers, allocator, smart pointers, utility code | none |
-| `3rdparty/tinyalloc` | C11 heap allocator, wrapped by `base` | none |
+| `controller` | System state, fault arbitration, temperature control, self-test and factory sequencing, parameter manager (staging, validation, published snapshot) | sensors, fan_control, recorder, led, base |
+| `schedule` | Tasks, time base, critical sections, `WaitPort` implementation, stack painting and CPU usage statistics | platform, base |
+| `base` | Async wait framework (`IWatched`/`Watcher`/`WaitPort`), containers, ring buffers, allocator wrapper, smart pointers, utility code, RAM statistics | 3rdparty/tinyalloc |
+| `3rdparty/tinyalloc` | C11 heap allocator, used only inside `base` | none |
 
-The existing placeholder directory is named `shedule`; it should be renamed to
-`schedule` before implementation. [P]
+The wait framework lives in `base`: a service inherits `IWatched` and posts
+from its interrupt or worker path, while its buffers, control blocks and
+other state stay in the owning module. A task waits through
+`Watcher::dispatch()`, which reaches `schedule` only through the `WaitPort`
+interface (Section 1.3.2), so a driver that raises events includes `base`
+and never `schedule`. Only services with latency raise events; a
+register-level driver returns its result directly.
+
+The existing placeholder directories `shedule` and `start` should be
+renamed to `schedule` and merged into `platform` before implementation. [P]
 
 Header and source layout: [C]
 
@@ -502,8 +508,8 @@ Header and source layout: [C]
 - `firmware/source/<module>/*.hpp` contains private declarations and the
   inline/template implementations that must be visible in a translation unit.
 - `firmware/source/<module>/*.cpp` contains out-of-line implementations.
-- Startup and low-level assembly lives in `.S` files under `source/start` and
-  the relevant low-level module.
+- Startup and low-level assembly lives in `.S` files under `source/platform`
+  and the relevant low-level module.
 - `base` and the third-party wrapper follow the same split.
 
 This matches the project rule that declarations go in `.h` and implementations
@@ -516,33 +522,37 @@ follows `AGENTS.md`: `snake_case` functions/variables, `UpperCamelCase` types,
 `@brief`, `@param`, `@return` and `@note` where caller requirements (locking,
 call order, pointer lifetime) or units need to be stated.
 
-### 4.7 Startup sequence
+### 1.7 Startup sequence
 
 1. Reset. All EN pins are high-Z and all PWM pins are high-Z. The P-FETs are
    off, but the fan PWM inputs are pulled to 100%.
 2. Startup assembly configures the main stack, copies `.data`, zeroes `.bss`,
-   enables the FPU if hard-float is selected, and calls `main`.
+   enables the FPU (`SCB->CPACR` CP10/CP11 full access, `FPCCR.ASPEN|LSPEN`,
+   then `DSB`/`ISB`) and calls `main`. Whitelisted code may then execute VFP
+   instructions; the check in Section 1.2.1 keeps every other source integer.
 3. Early platform initialization: clock tree, then GPIO. Before any pin is
    switched to output mode, set the EN output latches high and the PWM output
    latches low. Then configure the pins as outputs. This prevents a glitch that
-   could enable a fan at 100%.
+   could enable a fan at 100%. Also set `DBG_CTL0.FWDGT_HOLD` so the watchdog
+   freezes when a debugger halts the core (Section 1.4.1). [P]
 4. Initialize the LEDs. READY starts blinking because the power state is not
    confirmed yet.
-5. Initialize the undervoltage EXTI and the system timer.
-6. Startup gate: treat the board as undervoltage until `POWER_LOW` has been
-   continuously high for the gate period. The undervoltage-recovery gate is
-   `T_recover = T_charge + 500 ms`, about 600 ms [C]; the cold power-on gate is
-   600 ms proposed [P]. If it is low, keep all fans off and keep READY blinking.
-   Any low level restarts the timer. This is a blocking startup step: do not
-   initialize the remaining peripherals or start the self-test before it
-   passes.
+5. Initialize the undervoltage EXTI and the system timer; the `recorder`
+   supervisor takes over the gate.
+6. Startup gate: the `recorder` supervisor treats the board as undervoltage
+   until `POWER_LOW` has been continuously high for the gate period. The
+   undervoltage-recovery gate is `T_recover = T_charge + 500 ms`, about
+   600 ms [C]; the cold power-on gate is 600 ms proposed [P]. If it is low,
+   keep all fans off and keep READY blinking. Any low level restarts the
+   timer. This is a blocking startup step: do not initialize the remaining
+   peripherals or start the self-test before it passes.
 7. Initialize the timers, UARTs, 1-wire buses and flash recorder. The consoles
    are initialized at the driver level but the command service remains
    disabled.
 8. Load the newest valid parameter record. If none is valid, use build
    defaults and raise a warning.
 9. Run the automatic self-test. All fans are off at this point. The test follows
-   the sequential procedure in Section 5.8.
+   the sequential procedure in Section 2.8.
 10. If the self-test passes or only warns, mark the system ready, make the
     consoles available, enable the watchdog and enter the control loop. If it
     fails severely, keep the fans at `Full`, light FAULT solid, make the
@@ -552,7 +562,7 @@ call order, pointer lifetime) or units need to be stated.
     satisfies the gate; do not wait twice. Do not resume the previous speed or
     the interrupted self-test.
 
-### 4.8 Fault model and priority
+### 1.8 Fault model and priority
 
 | Priority | Condition | Fan command | READY | FAULT | Recovery |
 | --- | --- | --- | --- | --- | --- |
@@ -583,39 +593,92 @@ Fault details:
   fault and keeps the system in factory mode with fans off until reset. A
   `no` at the confirmation prompt changes nothing and raises no fault. [P]
 - A sensor warning is not a severe fault. A sensor group is severe only after
-  the consensus or missing-device rules in Section 5.5.
+  the consensus or missing-device rules in Section 2.5.
+- A CPU execution fault is not a runtime fault state: the fatal handler halts
+  for a debugger or resets the MCU before any task can run (Section 1.4.1).
 
 ---
 
-## 5. Detailed design
+## 2. Detailed design
 
-### 5.1 Clock and time base
+### 2.1 Clock and time base
 
 | Item | Value |
 | --- | --- |
-| HXTAL | 8 MHz |
-| PLL | 8 MHz x 10 = 80 MHz |
-| AHB | 80 MHz |
-| APB1 | 40 MHz maximum |
-| APB2 | 80 MHz |
-| Timer clock | 80 MHz when the APB prescaler is greater than 1 and the timer clock doubler is active |
-| SysTick | 1 ms = 80,000 core clocks |
-| PWM | 25 kHz = 80 MHz / 3200; `PSC = 0`, `ARR = 3199` |
-| FG capture | 100 kHz = 80 MHz / 800; `PSC = 799`; 10 us resolution; 16-bit period up to 655 ms |
+| HXTAL | 8 MHz, supplied by CMake through `configure_file` |
+| PLL | 8 MHz / 2 x 21 = 84 MHz, chosen by `make_clocks` |
+| AHB | 84 MHz |
+| APB1 | 42 MHz maximum |
+| APB2 | 84 MHz |
+| Timer clock | 84 MHz when the APB prescaler is greater than 1 and the timer clock doubler is active |
+| SysTick | 1 ms = 84,000 core clocks |
+| PWM | 25 kHz = 84 MHz / 3360; `PSC = 0`, `ARR = 3359` |
+| FG capture | 100 kHz = 84 MHz / 840; `PSC = 839`; 10 us resolution; 16-bit period up to 655 ms |
 | Console | 115200 8N1 [C] |
 
-The 80 MHz core clock is the 8 MHz HXTAL multiplied by the PLL, so its relative
-frequency error is the crystal's; the PLL adds no static frequency error. The
-board crystal is X1, YXC `X32258MOB4SI` (YSX321SL series): +/-10 ppm at 25 degC
-and +/-20 ppm over -40 to +85 degC. At 80 MHz this is +/-800 Hz and +/-1.6 kHz,
-or 0.6-1.2 ns over a 60 us 1-wire slot. The internal IRC8M is not used as the
-system clock, so the time base has no RC drift. [C]
+The crystal frequency is a build input, not a source literal. CMake substitutes
+`BOARD_HXTAL_HZ` (cache variable, default `8000000`) through `configure_file`
+into the generated header `board_config.h`, which lives in the build tree, is
+included as `<board_config.h>` and is never committed. Changing the crystal is
+a CMake cache change and a rebuild; no source file is edited.
 
-Flash wait states at 80 MHz must be set according to the datasheet and verified
-on the board. The local notes state that the datasheet claims zero wait at
-84 MHz; do not rely on that without checking the actual device. [O]
+From that single input the clock tree is derived in layers, each layer a
+compile-time constant computed from the layer above:
 
-### 5.2 GPIO and safe states
+| Layer | Derived values |
+| --- | --- |
+| Crystal | `HXTAL_HZ` from the generated header |
+| PLL and core | PLL divider, multiplier and register encoding; `CPU_HZ` |
+| Bus clocks | AHB, APB1, APB2 and the timer clocks, within the 84/42 MHz limits |
+| Peripherals | SysTick reload, PWM `ARR`, FG capture `PSC`, USART divisors, DWT cycle counts, FMC wait states |
+
+```cpp
+#include <board_config.h> // generated by CMake; defines HXTAL_HZ
+
+inline constexpr uint32_t CPU_TARGET_HZ = 84'000'000;
+inline constexpr Clocks   Clk = make_clocks(HXTAL_HZ, CPU_TARGET_HZ);
+
+inline constexpr uint32_t SYSTICK_RELOAD = Clk.ahb_hz / SYSTICK_HZ - 1;
+inline constexpr uint32_t PWM_ARR        = Clk.timer0_hz / PWM_HZ - 1;
+inline constexpr uint32_t FG_PSC         = Clk.timer2_hz / FG_SAMPLE_HZ - 1;
+inline constexpr uint32_t FMC_WAIT_STATES = flash_wait_states(Clk.ahb_hz);
+
+static_assert(Clk.cpu_hz == CPU_TARGET_HZ);
+static_assert(Clk.apb1_hz <= 42'000'000);
+static_assert(Clk.ahb_hz % SYSTICK_HZ == 0);
+static_assert(Clk.timer0_hz % PWM_HZ == 0);
+static_assert(Clk.timer2_hz % FG_SAMPLE_HZ == 0);
+static_assert(SYSTICK_RELOAD <= 0xFFFFFF);
+static_assert(PWM_ARR <= 0xFFFF);
+static_assert(FG_PSC <= 0xFFFF);
+```
+
+`HXTAL_HZ` comes from the generated header and `CPU_TARGET_HZ` is the only
+core-clock literal in the source; the peripheral rates (`SYSTICK_HZ`,
+`PWM_HZ`, `FG_SAMPLE_HZ`, `CONSOLE_BAUD`) are named constants. `make_clocks`
+selects the PLL fields and the bus prescalers, computes the timer clocks and
+rejects an inexact or unsupported combination at compile time. Every later
+value follows from `Clk`: timer reloads, USART baud divisors, DWT delay
+counts and the FMC wait-state table lookup. No wait-state, divider or reload
+literal appears at the point of use.
+
+The 84 MHz core clock is the 8 MHz HXTAL divided by 2 and multiplied by 21, so
+its relative frequency error is the crystal's; the PLL adds no static
+frequency error. The board crystal is X1, YXC `X32258MOB4SI` (YSX321SL series):
++/-10 ppm at 25 degC and +/-20 ppm over -40 to +85 degC. At 84 MHz this is
++/-840 Hz and +/-1.68 kHz; over a 60 us 1-wire slot the relative error is still
+0.6-1.2 ns. The internal IRC8M is not used as the system clock, so the time
+base has no RC drift. [C]
+
+Flash wait states are verified on the board: the datasheet claims zero wait at
+84 MHz, but do not rely on that without checking the actual device. If the
+device needs a wait state, only the table inside `flash_wait_states` changes;
+no call site is touched. [O]
+
+### 2.2 GPIO and safe states
+
+The concrete ports and pins are board facts from `board_config.h`
+(Section 1.2); the steps below name the default build's signals.
 
 Initialization order is safety-critical:
 
@@ -632,14 +695,18 @@ Initialization order is safety-critical:
 The firmware must never write EN low before the corresponding PWM channel is
 configured and its compare value is set to the intended start duty.
 
-### 5.3 UART console
+### 2.3 UART console
 
-#### 5.3.1 Physical layer and service
+#### 2.3.1 Physical layer and service
 
 - Two identical consoles: USART0 on PA9/PA10 and USART1 on PA2/PA3.
 - 115200 8N1, no flow control. [C]
-- DMA for TX and RX. The DMA completion/IDLE interrupt posts an event; the
-  console task drains the ring buffer.
+- DMA for TX and RX. The DMA completion/IDLE interrupt posts a `UartEvent`
+  through the service's `IWatched` part; the console task's watcher wakes the
+  task, which drains the ring buffer supplied by `base`.
+- Enqueuing bytes for transmission and taking a received byte are plain
+  synchronous calls; only an operation that must wait for the DMA to finish
+  uses the watcher.
 - Input is line-based. A line ends with CRLF; a lone LF is also accepted for
   bench terminals. Lines are at most 96 characters excluding the terminator.
   Empty and whitespace-only lines are ignored and produce no response.
@@ -647,7 +714,7 @@ configured and its compare value is set to the intended start duty.
   cancels a running test. There is no command history and no line editing
   beyond backspace. [P]
 - A command may optionally end with `#<CRC32>`, using the same checksum rule
-  as responses; Section 5.3.2 defines the coverage and the rejection
+  as responses; Section 2.3.2 defines the coverage and the rejection
   behavior. The plain command is the human form for terminal use; host
   software appends the checksum so corrupted input is rejected instead of
   executed. [C]
@@ -657,7 +724,7 @@ configured and its compare value is set to the intended start duty.
   line or broadcast; the host polls `status` for progress. In factory mode only,
   it prints one plain-text question on the control console for each active
   `factory_prompt` and, during the UART step, a fixed test string on the other
-  console. Section 5.14 defines these lines. [C]
+  console. Section 2.14 defines these lines. [C]
 - The console service is unavailable until startup completes. The power-on
   self-test is part of startup and is not cancelable from a console. Input
   received before the console service starts is discarded and produces no
@@ -666,7 +733,7 @@ configured and its compare value is set to the intended start duty.
 - Write commands acquire one global write lock. A second writer waits in FIFO
   order, except during `test fan` or factory mode, where another writer is
   rejected with `E_BUSY`. The factory prompt answers `yes`, `no` and `abort` in
-  Section 5.3.6 are the only writes accepted in factory mode. Read commands and
+  Section 2.3.6 are the only writes accepted in factory mode. Read commands and
   console-local settings take no lock; they read an RCU snapshot or local
   state. [C]
 - Fault handling and undervoltage status bypass the lock. A low-voltage event
@@ -680,7 +747,7 @@ configured and its compare value is set to the intended start duty.
   `echo off` first and ignores the echoed command before the first response
   header.
 
-#### 5.3.2 Response framing
+#### 2.3.2 Response framing
 
 Every response uses CRLF line endings. Except for the terminating blank line,
 every line ends with `#<CRC32>`, the CRC-32/ISO-HDLC of the exact bytes before
@@ -812,21 +879,21 @@ E_CHECKSUM,checksum mismatch#4D846279
 <empty line>
 ```
 
-#### 5.3.3 Command set
+#### 2.3.3 Command set
 
 | Command | Syntax | Lock | Action |
 | --- | --- | --- | --- |
 | `set` | `set NAME VALUE` | W | Stage one parameter value; no effect on running control until `update` |
-| `get` | `get {NAME...\|all}` | R | Print the named readable values, or the whole set listed in Section 5.3.4 |
+| `get` | `get {NAME...\|all}` | R | Print the named readable values or statistics, or the whole set listed in Section 2.3.4 |
 | `discard` | `discard {NAME\|all}` | W | Drop the staged value of one parameter, or the whole staged set |
 | `reset` | `reset {all\|NAME}` | W | Stage build defaults for all parameters or one parameter; `update` is required |
 | `update` | `update` | W | Validate the staged set, write and verify a record, publish it and clear the staged set |
 | `test fan` | `test fan {1\|2\|3\|4\|5\|all}` | W | Run the blocking self-test; `all` updates `min_pwm` and all fan faults, a single channel updates only that channel's fan fault |
-| `test factory` | `test factory` | W | Start the interactive factory hardware test; its printed questions are answered with `yes`, `no` or `abort`, which are not commands; Section 5.14 |
-| `test led` | `test led {ready\|fault} {on\|off\|blink\|untest}` | W | Force one front-panel LED for bench testing, or return it to automatic control; Section 5.10 |
+| `test factory` | `test factory` | W | Start the interactive factory hardware test; its printed questions are answered with `yes`, `no` or `abort`, which are not commands; Section 2.14 |
+| `test led` | `test led {ready\|fault} {on\|off\|blink\|untest}` | W | Force one front-panel LED for bench testing, or return it to automatic control; Section 2.10 |
 | `reboot` | `reboot` | none | Turn all fans off, return the pins to their power-on state and reset the MCU |
 | `version` | `version` | R | Print firmware version and build information |
-| `status` | `status` | R | Print the system, settings, temperature, fan, fault, test, factory and recorder state |
+| `status` | `status` | R | Print the system, settings, CPU and RAM statistics, temperature, fan, fault, test, factory and recorder state |
 | `errors` | `errors` | R | Print current active warnings, protections and faults only |
 | `help` | `help [COMMAND]` | R | Print the command overview, or the syntax of one command |
 | `echo` | `echo {on\|off}` | local | Enable or disable local echo on this console |
@@ -836,11 +903,12 @@ It cancels a running test, waits for an in-flight FMC operation to finish,
 flushes the response and resets. [C]
 
 Every command in this table may carry the optional `#<CRC32>` suffix defined
-in Section 5.3.2; the syntaxes above omit it. [C]
+in Section 2.3.2; the syntaxes above omit it. [C]
 
 The user parameter names are `name`, `nominal_rpm`, `max_rpm`, `target_temp`,
 `stop_temp` and `overheat_temp`. The read-only names accepted only by `get`
-are `min_pwm`, `ctrl_temp`, `env_temp` and `fan1_rpm` to `fan5_rpm`. RPM
+are `min_pwm`, `ctrl_temp`, `env_temp`, `fan1_rpm` to `fan5_rpm`, `cpu_usage`,
+`ram_used` and `ram_total`. RPM
 values are decimal integers. Temperature values are decimal degrees
 Celsius, rounded to the nearest 1/16 degC; `get` prints four decimal places.
 `name` is a single case-sensitive token of 1-16 visible ASCII characters
@@ -855,9 +923,9 @@ The command is rejected with `E_BUSY` while a self-test is running or in
 factory mode, and with `E_STATE` during undervoltage. [P]
 
 Appendix A consolidates the usage, success body and a CRC-valid example for
-every command. Section 5.3 remains normative.
+every command. Section 2.3 remains normative.
 
-#### 5.3.4 Parameter commands
+#### 2.3.4 Parameter commands
 
 `get` returns a `name,value,staged` body. Each row holds the active value and
 the staged value, or an empty staged field when none exists; live values never
@@ -865,7 +933,7 @@ have a staged field.
 `get all` prints the six user parameters in the order `name`, `nominal_rpm`,
 `max_rpm`, `target_temp`, `stop_temp`, `overheat_temp`, then the learned
 `min_pwm`, then `ctrl_temp`, `env_temp` and `fan1_rpm` to `fan5_rpm` in
-channel order.
+channel order, and finally `cpu_usage`, `ram_used` and `ram_total`.
 `get NAME...` prints the named values in the order given; user parameters,
 `min_pwm` and live values may be mixed. `all` cannot be combined with names,
 duplicate or unknown names are rejected, and `get` without an argument is an
@@ -886,12 +954,16 @@ The parameter names and the commands that accept them:
 | `ctrl_temp` | `no` | `yes` | `no` | `no` | CTRL average, degC, four decimal places, empty when invalid |
 | `env_temp` | `no` | `yes` | `no` | `no` | ENV average, degC, four decimal places, empty when invalid |
 | `fan1_rpm` to `fan5_rpm` | `no` | `yes` | `no` | `no` | Measured RPM, decimal |
+| `cpu_usage` | `no` | `yes` | `no` | `no` | CPU busy percentage over the last 1 s, one decimal place |
+| `ram_used` | `no` | `yes` | `no` | `no` | Used SRAM, bytes (Section 1.3.3) |
+| `ram_total` | `no` | `yes` | `no` | `no` | SRAM size, bytes |
 | `all` | `no` | `yes` | `yes` | `yes` | Keyword, not a parameter |
 
 `set` takes exactly one user parameter and one value. `get` takes `all` or one
 or more readable names. `reset` and `discard` take `all` or exactly one user
-parameter. The read-only names `min_pwm`, `ctrl_temp`, `env_temp` and
-`fan1_rpm` to `fan5_rpm` are rejected by `set`, `reset` and `discard`; `all`
+parameter. The read-only names `min_pwm`, `ctrl_temp`, `env_temp`,
+`fan1_rpm` to `fan5_rpm`, `cpu_usage`, `ram_used` and `ram_total` are rejected
+by `set`, `reset` and `discard`; `all`
 is rejected by `set`. Live rows always have an empty `staged` field. [P]
 
 Parameter changes use this staged transaction:
@@ -912,20 +984,20 @@ Parameter changes use this staged transaction:
 - `discard all` drops the whole staged set; `discard NAME` drops only that
   parameter's staged value. Neither changes the active set or running control.
   A named discard with no staged value returns `OK` with a `message` body row
-  `no staged value#<CRC32>`. `discard` without an
-  argument, a read-only name such as `min_pwm`, and multiple names are errors. [P]
+  `no staged value#<CRC32>`. `discard` without an argument, a read-only name
+  such as `min_pwm`, and multiple names are errors. [P]
 - Cross-parameter rules are checked at `update`, not at `set` or `reset`, so
   values can be staged in any order. The rules are `max_rpm <= nominal_rpm`,
-  `stop_temp < target_temp < overheat_temp` and the 2 degC gaps in Section
-  3.3. [C]
+  `stop_temp < target_temp < overheat_temp` and the 2 degC gaps in
+  requirements Section 3.3. [C]
 - The staged set is global to the controller, not per console. The write lock
   serializes access, and each stage, reset or discard publishes a new snapshot
   for lock-free `get`. [P]
 
-#### 5.3.5 Self-test command
+#### 2.3.5 Self-test command
 
-`test fan {1|2|3|4|5|all}` blocks the issuing console until the selected fans have
-been tested or the test is aborted. The response is:
+`test fan {1|2|3|4|5|all}` blocks the issuing console until the selected fans
+have been tested or the test is aborted. The response is:
 
 1. The `OK` header.
 2. The `fan,result,detail,rpm,start_pwm` column-name row, sent immediately.
@@ -960,14 +1032,14 @@ read the new value with `get min_pwm` as soon as the response ends. The
 power-on test is not a console command and does not produce a response body.
 [P]
 
-#### 5.3.6 Factory-test command
+#### 2.3.6 Factory-test command
 
 `test factory` starts the interactive factory hardware test and returns
 immediately with an `OK` header and no body. The start command changes nothing;
 after confirmation the test formats the recorder as described in Section
-5.12.9. It is rejected with `E_BUSY` while a console
-`test fan` or another factory test is active, and with `E_STATE` outside
-`Run` or `FaultFull` or during undervoltage. The factory task then enters
+2.12.9. It is rejected with `E_BUSY` while a console `test fan` or another
+factory test is active, and with `E_STATE` outside
+`Run` or `FaultFull` or during undervoltage. The `control` task then enters
 `Confirm` and sets `factory_step` to `confirm` and `factory_prompt` to
 `confirm` in `status`.
 
@@ -991,14 +1063,15 @@ may read `status` and `errors` but its answers are rejected with
 input is parsed as a normal command and follows the factory-mode rules. This is
 the only interactive question-and-answer sequence in the console. [P]
 
-The factory prompt tokens and their answers are defined in Section 5.14. Each
+The factory prompt tokens and their answers are defined in Section 2.14. Each
 prompt is printed as a plain-text line on the control console, and is also
 published in `status` for polling.
 
-#### 5.3.7 Read commands
+#### 2.3.7 Read commands
 
 `status` returns a `key,value` body. It is a complete snapshot: every active
-setting, both sensor temperatures and the speed of all five fans are included.
+setting, both sensor temperatures, the speed of all five fans, and the CPU and
+RAM statistics are included.
 All keys below are always present. A comma-separated key list or a `fanN` range
 in the table produces one row per key, in the order shown. Values are decimal
 unless stated otherwise.
@@ -1009,6 +1082,13 @@ unless stated otherwise.
 | `state` | `SafeInit`, `PowerGate`, `Init`, `SelfTest`, `Run`, `FaultFull`, `Undervoltage` or `FactoryTest` |
 | `uptime_ms` | Milliseconds since reset, 64-bit decimal |
 | `reset_cause` | `power_on`, `software`, `watchdog` or `other` |
+| `cpu_usage` | CPU busy percentage over the last 1 s, one decimal place |
+| `ram_used` | Used SRAM, bytes |
+| `ram_total` | SRAM size, bytes |
+| `ram_static` | `.data` + `.bss` bytes; heap arena excluded |
+| `ram_heap_used` | Allocated heap bytes |
+| `ram_heap_total` | Heap arena bytes |
+| `ram_stack_peak` | Sum of stack high-water marks, bytes |
 | `power_low` | `0` or `1`; 1 means the 24 V input is below the board threshold |
 | `undervoltage` | `0` or `1`; the debounced undervoltage state |
 | `staged` | `0` or `1`; a staged parameter set exists |
@@ -1024,7 +1104,7 @@ unless stated otherwise.
 | `test_state` | `idle`, `prepare`, `search`, `ramp`, `settle`, `measure`, `restore`, `done` or `canceled` |
 | `test_current_fan` | `0` for none, otherwise `1` to `5` |
 | `factory_step` | `idle`, `confirm`, `format`, `led`, `uart`, `fan`, `sensor`, `summary` or `aborted` |
-| `factory_prompt` | `none` or the token from Section 5.14 |
+| `factory_prompt` | `none` or the token from Section 2.14 |
 | `factory_result` | `none`, `pass`, `fail` or `canceled` |
 | `led_ready_test` | `auto`, `on`, `off` or `blink`; READY bench override |
 | `led_fault_test` | `auto`, `on`, `off` or `blink`; FAULT bench override |
@@ -1084,14 +1164,15 @@ It is available during a self-test or factory test and cancels them. [P]
 The command set has no manual fan override. `test fan` and `test factory` are
 the only commands that drive fans directly.
 
-### 5.4 1-wire and DS18B20
+### 2.4 1-wire and DS18B20
 
 - Two independent buses: CTRL on PB5, ENV on PB6. Each has a 4.7 k pull-up to
   3.3 V on the main board.
 - Bit-banged 1-wire master. Timing is generated from the DWT cycle counter at
-  80 MHz (12.5 ns per cycle); the time-base accuracy is the HXTAL's, see
-  Section 5.1. Do not use a TIMER2 capture channel for 1-wire delays; TIMER2 is
-  fully occupied by FG capture.
+  `Clk.cpu_hz` (11.9 ns per cycle at 84 MHz), and each delay is a compile-time
+  cycle count; the time-base accuracy is the HXTAL's, see Section 2.1. Do not
+  use a TIMER2 capture channel for 1-wire delays; TIMER2 is fully occupied by
+  FG capture.
 - Do not run a whole transaction with interrupts disabled. Protect only each
   timing-critical edge with a bounded critical section of at most 100 us: the
   write-0 low phase, the write-1 low phase, the read-slot low phase plus its
@@ -1104,11 +1185,16 @@ the only commands that drive fans directly.
   which stays inside the 1 ms undervoltage budget, or raises BASEPRI to leave
   the PA15 undervoltage EXTI unmasked. The choice and the measured PA15 latency
   are verified with a logic analyzer. [O]
+- The `1wire` task performs only the bus timing: reset/presence, bit and byte
+  transfer, and posting completion events. ROM search, `Convert T`, `Read
+  Scratchpad` and CRC8 are DS18B20 protocol steps that run in the `control`
+  task through `Watcher` callbacks. The bus has no maximum inter-byte time, so
+  the extra wakeup per transaction costs nothing. [C]
 - Standard 1-wire sequence: reset/presence, ROM search, match ROM, skip ROM,
   convert T, read scratchpad, CRC8.
 - DS18B20Z devices are externally powered from 3.3 V. No parasite power and no
   strong pull-up are required.
-- 12-bit conversion takes up to 750 ms. The sensor task starts a conversion,
+- 12-bit conversion takes up to 750 ms. The `control` task starts a conversion,
   waits, then reads all enumerated devices.
 - Enumerate ROM IDs at every sensor cycle, not only at startup, so a sensor
   can be replaced while the controller runs. Exactly three devices are used per
@@ -1121,7 +1207,7 @@ the only commands that drive fans directly.
   The group reports severe while fewer than three devices respond and recovers
   on the next complete valid read. [C]
 
-### 5.5 Sensor group consensus
+### 2.5 Sensor group consensus
 
 Each group produces a result with a status (`Ok`, `Warning`, `Severe`), the
 average temperature and the valid/total device counts.
@@ -1160,7 +1246,7 @@ The overtemperature and stop thresholds use the CTRL group only. ENV high
 increases the adaptive aggressiveness and can trigger its own severe fault, but
 does not directly change `stop_temp` or `overheat_temp`. [C]
 
-### 5.6 Fan channel driver
+### 2.6 Fan channel driver
 
 Low-level channel driver responsibilities:
 
@@ -1172,7 +1258,8 @@ Low-level channel driver responsibilities:
 PWM:
 
 - 25 kHz, edge-aligned, 0-100% duty.
-- `duty = compare / (ARR + 1)`; `ARR = 3199` at 80 MHz.
+- `duty = compare / (ARR + 1)`; `ARR = Clk.timer0_hz / PWM_HZ - 1` (3359 at
+  84 MHz).
 - Use the timer's shadow/preload register so a duty update takes effect at the
   next period boundary.
 - TIMER0 CH0/CH3 require the advanced-timer main output enable (`POEN`).
@@ -1195,9 +1282,9 @@ Safe state:
 - On disable, set PWM to 0 and EN high. The order is not critical because the
   P-FET is off, but PWM 0 first avoids a latent 100% command.
 
-### 5.7 Fan control layer
+### 2.7 Fan control layer
 
-#### 5.7.1 Interface
+#### 2.7.1 Interface
 
 The temperature layer sees only:
 
@@ -1233,7 +1320,7 @@ Semantics:
 controlled, but the PWM is 0. `Percent(100)` is not `Full`: the closed loop may
 settle below or at 100% PWM, while `Full` always drives 100%.
 
-#### 5.7.2 Target and per-fan loop
+#### 2.7.2 Target and per-fan loop
 
 The global target percentage is the same for all fans. Each fan has its own
 measured RPM and its own PWM, because fan-to-fan variation and aging are real.
@@ -1260,11 +1347,26 @@ pwm         = feedforward + Kp * error + Ki * integral
 - Clamp `pwm` to `[min_pwm, 100]` while running.
 - Freeze the integrator when the output is saturated in the direction of the
   error (anti-windup).
+- Filter `measured_rpm` before the loop uses it, for example a moving average
+  over the last four periods, so capture jitter and PWM quantization do not
+  drive the loop. [P]
+- Deadband hold: while `abs(error)` is at most 0.5% of `target_rpm` or 5 RPM,
+  whichever is larger, keep the current duty unchanged and freeze the
+  integrator; the proportional term is not applied inside the deadband.
+  Leave the hold when the error exceeds 1.0% of `target_rpm` or 10 RPM,
+  whichever is larger, so the deadband has hysteresis. [P]
+- Update the duty in whole-percent steps; a computed change smaller than one
+  percentage point is not applied.
+- At a constant target the loop converges to a fixed duty. The deadband stops
+  noise-driven updates, and the integrator holds the difference between the
+  feedforward estimate and the duty the fan actually needs. A periodic duty
+  reversal is a tuning defect, not a normal limit. [C]
 - If the measured RPM is stale during startup, use the open-loop start ramp
   until valid FG edges are available.
-- The exact `Kp`/`Ki` values and the loop period are tuning parameters. [P]
+- The exact `Kp`/`Ki` values, the deadband values and the loop period are
+  tuning parameters. [P]
 
-#### 5.7.3 Start, stop and restart
+#### 2.7.3 Start, stop and restart
 
 1. `Off` -> `Percent(p > 0)`:
    - Set PWM to the learned `min_pwm` (or a conservative default on first boot
@@ -1288,7 +1390,7 @@ pwm         = feedforward + Kp * error + Ki * integral
    - Ramp upward with the same sequential rules.
    - FG is monitored only for damage.
 
-#### 5.7.4 Anti-inrush sequential ramp
+#### 2.7.4 Anti-inrush sequential ramp
 
 The requirement is to avoid a simultaneous current step across all five fans.
 
@@ -1317,7 +1419,7 @@ The 5%/2 s profile is a starting point. It can make a large upward change slow.
 The emergency profile, the FG-based step adaptation and the exact settle
 criterion need bench tuning. [O]
 
-#### 5.7.5 FG loss and fan damage
+#### 2.7.5 FG loss and fan damage
 
 - While a channel is commanded to run (`Percent > 0` or `Full`), a missing FG
   for `max(1 s, 5 * last period)` means the channel is damaged. [P]
@@ -1339,14 +1441,14 @@ criterion need bench tuning. [O]
 - A channel's fan-damage fault clears after a successful self-test that
   includes that channel, such as `test fan N` after replacement. [C]
 
-### 5.8 Self-test
+### 2.8 Self-test
 
-#### 5.8.1 Trigger and scope
+#### 2.8.1 Trigger and scope
 
 - Automatic at power-on, after the startup gate; it tests all five fans. [C]
-- Console command `test fan {1|2|3|4|5|all}` during normal operation. `all` tests
-  all five; a single number tests that channel. The command blocks the issuing
-  console and emits one result row per fan as that fan completes. [C]
+- Console command `test fan {1|2|3|4|5|all}` during normal operation. `all`
+  tests all five; a single number tests that channel. The command blocks the
+  issuing console and emits one result row per fan as that fan completes. [C]
 - A single-channel console test updates only that channel's fan fault and never
   updates `min_pwm`. Its one result row reports the measured speed and
   classification. The power-on test and `test fan all` update all five
@@ -1359,7 +1461,7 @@ criterion need bench tuning. [O]
 - Undervoltage aborts the test immediately. [C]
 - Starting a self-test clears both `test led` overrides, so the LEDs show the
   automatic patterns while the test runs. [C]
-- `test factory` is a separate factory mode (Section 5.14). It does not run
+- `test factory` is a separate factory mode (Section 2.14). It does not run
   this self-test and the two cannot run at the same time. [C]
 - A self-test has priority over fan-related faults because it is the means to
   clear them. Fan-related faults do not force `Full` during the test; the test
@@ -1367,7 +1469,7 @@ criterion need bench tuning. [O]
   above the test. A channel's fan fault is retained unless that channel is
   tested and passes; a passing five-fan test can clear all five. [C]
 
-#### 5.8.2 Per-fan procedure
+#### 2.8.2 Per-fan procedure
 
 For each fan, the other channels keep the command they had before the test or
 the command from a non-fan fault. They are not stopped during the test, because
@@ -1399,7 +1501,7 @@ stopping all five would remove cooling. [C]
      settle time of a large fan. [C]
 9. Restore the fan's prior command and move to the next fan.
 
-#### 5.8.3 Learning `min_pwm`
+#### 2.8.3 Learning `min_pwm`
 
 After all five fans:
 
@@ -1421,7 +1523,7 @@ min_pwm_new = max(first_start_pwm[1..5]) + 5
   lets a healthy fan reduce the learned value instead of forcing it upward by
   the margin on every test. [C]
 
-#### 5.8.4 Result mapping
+#### 2.8.4 Result mapping
 
 - These mappings apply to every self-test. A single-channel test updates only
   the tested channel's fault and never `min_pwm`; the power-on test and
@@ -1446,9 +1548,9 @@ min_pwm_new = max(first_start_pwm[1..5]) + 5
   not tested. A fan in progress emits a `canceled,canceled` row; an
   undervoltage abort emits a `canceled,undervoltage` row. [P]
 
-### 5.9 Temperature control
+### 2.9 Temperature control
 
-#### 5.9.1 Inputs and outputs
+#### 2.9.1 Inputs and outputs
 
 Inputs:
 
@@ -1461,7 +1563,7 @@ Output: one `FanCommand` for the fan control layer.
 
 There is no temperature-to-RPM table and no fixed curve. [C]
 
-#### 5.9.2 Baseline state machine
+#### 2.9.2 Baseline state machine
 
 The temperature layer runs every 30 s. The thermal load has a large lag, so a
 slower loop is preferred over a fast loop chasing sensor noise. The period is
@@ -1504,6 +1606,8 @@ fans do not stop cleanly at 0% duty. [C]
 error = T_ctrl - target_temp
 trend = T_ctrl - T_ctrl_previous
 if abs(error) <= 0.5:
+    error_previous = error
+    trend_previous = trend
     hold u
 else:
     aggressiveness = clamp(1 + max(0, T_env - target_temp) / 10, 1.0, 2.0)
@@ -1517,6 +1621,12 @@ output Percent(round(u))
 
 - `dt` is the 30 s control period.
 - The deadband is +/-0.5 degC. [C]
+- While holding, `u` and the published percentage stay unchanged, and the
+  previous values are refreshed so that leaving the deadband does not apply a
+  stale derivative kick. Constant conditions therefore produce a constant
+  command; the loop must not limit-cycle. [C]
+- The published value is `round(u)`. Because `u` does not move inside the
+  deadband, rounding cannot toggle between two adjacent percentages.
 - `stop_temp` and `overheat_temp` hysteresis is 2 degC. [C]
 - `min_pwm` is the learned lower clamp. The fan control layer also clamps.
 - Anti-windup: if `u` is at 0 or 100 and the error pushes further, freeze the
@@ -1527,7 +1637,7 @@ output Percent(round(u))
   reference, not the normal 100% target.
 - `Full` bypasses `u` and drives 100% PWM.
 
-#### 5.9.3 Adaptation
+#### 2.9.3 Adaptation
 
 The baseline is deliberately simple and model-free:
 
@@ -1541,6 +1651,9 @@ The baseline is deliberately simple and model-free:
     `Ki`/`Kp` by 10%.
   - Large error with a very slow trend for a long time: increase `Ki` by 10%.
   - The exact window, thresholds and step are open. [O]
+- The monitor ignores held periods: sign changes are counted only while the
+  loop is outside the deadband, so a settled loop neither reduces nor
+  increases its gains.
 - `Full` due to overtemperature bypasses adaptation and sets `u = 100`.
   After the overheat hysteresis clears, modulation resumes from the current
   `u` (100% or the last value), then adapts down.
@@ -1548,9 +1661,12 @@ The baseline is deliberately simple and model-free:
   `min_pwm` and adapts up.
 
 The adaptation must be validated against step responses and sustained-load
-tests. There is no acceptance metric yet. [O]
+tests. The steady-state acceptance metric is requirements Section 4.2: with a
+constant target and ENV temperature and a constant load, the command settles
+and holds and CTRL stays inside the deadband. The gains, the settling time and
+the deadband width remain open. [O]
 
-#### 5.9.4 ENV role
+#### 2.9.4 ENV role
 
 - ENV is not only a display value. It increases the aggressiveness factor when
   it is above `target_temp`. [C]
@@ -1560,7 +1676,7 @@ tests. There is no acceptance metric yet. [O]
 - The aggressiveness formula is accepted provisionally and will be tuned
   during bench tests. [P]
 
-### 5.10 LEDs
+### 2.10 LEDs
 
 - READY on PF7, active-low:
   - Off until the LED module is initialized.
@@ -1590,9 +1706,10 @@ tests. There is no acceptance metric yet. [O]
   It must not be left active in an equipment cabinet. [C]
 - Set both output latches high before configuring the pins as outputs.
 
-### 5.11 Undervoltage supervisor
+### 2.11 Undervoltage supervisor
 
-Undervoltage is the highest-priority event.
+Undervoltage is the highest-priority event. The ISR cuts the fans directly;
+the `recorder` task owns the supervisor state and the recovery gate.
 
 ISR path:
 
@@ -1600,25 +1717,26 @@ ISR path:
 2. On a low level: force all five EN pins high, force all five PWM compare
    values to 0, set an atomic undervoltage flag and post the undervoltage
    event.
-3. On a high level: post a release-observation event; the system task measures
-   the continuous high time.
+3. On a high level: post a release-observation event; the `recorder` task
+   measures the continuous high time.
 
 The ISR does not wait for the scheduler, the console or the recorder. The only
 bounded delay it can see from firmware is the 1-wire bit critical section of at
-most 100 us (Section 5.4); the 1 ms budget includes it. [P]
+most 100 us (Section 2.4); the 1 ms budget includes it. [P]
 
 During early startup, before the timers are configured, the PWM pins are still
 GPIO outputs latched low. In that window the ISR only needs to force EN high;
 the timer compare writes take effect once the timers are running. Event posting
 is skipped until the scheduler is running, but the atomic flag is always set.
 
-Task path:
+Recorder task path:
 
 1. Confirm the low level with a short debounce (1 ms proposed). The ISR has
    already cut the fans on the edge; the debounce only affects the task-level
    state and the flash write policy. [P]
-2. Stop the temperature control and any self-test. Clear both `test led`
-   overrides, so READY can blink and FAULT can show the other faults.
+2. Post a stop event to the `fan` and `control` tasks; stop the temperature
+   control and any self-test. Clear both `test led` overrides, so READY can
+   blink and FAULT can show the other faults.
 3. If a flash write is in progress, let the FMC operation finish. Do not start
    a new write.
 4. Keep all fans off. Do not report FG faults while stopped.
@@ -1640,11 +1758,11 @@ Normal-voltage flash writes do not stop the fans. Only an undervoltage event
 cuts the fans first. [C]
 
 The 1 ms reaction target is confirmed. The flash-fetch stall risk and the
-on-board verification are open. See Section 10.
+on-board verification are open. See Section 6.
 
-### 5.12 Recorder
+### 2.12 Recorder
 
-#### 5.12.1 Geometry
+#### 2.12.1 Geometry
 
 The geometry follows from the frozen record layout: the record is the parameter
 data plus schema and reserved fields; the block is at least record + CRC; the
@@ -1668,7 +1786,7 @@ The last 16 pages are proposed as `0x0801C000`-`0x0801FFFF`. This leaves 112 KB
 for code and constants. If the firmware outgrows that, the region must move or
 shrink. [P]
 
-#### 5.12.2 Record layout
+#### 2.12.2 Record layout
 
 | Offset | Size | Field |
 | --- | --- | --- |
@@ -1689,7 +1807,7 @@ because no firmware has shipped without it. The record has no separate CRC;
 the block CRC covers it. The user requirement is that CRC is a property of the
 block, not of the record. [C]
 
-#### 5.12.3 Block layout
+#### 2.12.3 Block layout
 
 | Offset | Size | Field |
 | --- | --- | --- |
@@ -1719,7 +1837,7 @@ same record to the next free block and verify again. Repeat until a block
 verifies, or until the cluster has no free block; in that case open a new
 cluster. A retired block is never reused. [C]
 
-#### 5.12.4 Superblock layout
+#### 2.12.4 Superblock layout
 
 | Offset | Size | Field |
 | --- | --- | --- |
@@ -1754,7 +1872,7 @@ cluster. A retired block is never reused. [C]
   sequence and the two bitmap copies being consistent with the CRC-valid data
   blocks. A superblock CRC would conflict with in-place bitmap updates. [C]
 
-#### 5.12.5 Write sequence
+#### 2.12.5 Write sequence
 
 1. Acquire the recorder write lock.
 2. If undervoltage is active, refuse the write and wait for release.
@@ -1789,7 +1907,7 @@ and reformatted as soon as the active cluster has a valid committed block.
 The FMC operation uses `ENDIE` and `ENDF`; the recorder task sleeps while the
 erase/program runs. It does not busy-wait. [C]
 
-#### 5.12.6 Read and recovery
+#### 2.12.6 Read and recovery
 
 1. Scan all clusters.
 2. Resolve each superblock's two bitmap copies into an effective bitmap: a data
@@ -1816,7 +1934,7 @@ erase/program runs. It does not busy-wait. [C]
 The previous cluster is not retained once the new active cluster has a valid
 record. Rollback is only between blocks inside the active cluster. [C]
 
-#### 5.12.7 Power-loss cases
+#### 2.12.7 Power-loss cases
 
 | Power lost during | Result on next boot |
 | --- | --- |
@@ -1828,7 +1946,7 @@ record. Rollback is only between blocks inside the active cluster. [C]
 | After new cluster commit, before old cluster erase | Two valid clusters; circular-newest sequence wins |
 | Old cluster erase/format | New cluster is valid and active |
 
-#### 5.12.8 Write triggers and locking
+#### 2.12.8 Write triggers and locking
 
 - A `set`, `reset` or `discard` command only changes the staged set. The
   `update` command writes a record, verifies the read-back and then publishes
@@ -1845,7 +1963,7 @@ record. Rollback is only between blocks inside the active cluster. [C]
 - Undervoltage does not wait for the lock. It cuts the fans first, then lets the
   current FMC operation finish and blocks new writes.
 
-#### 5.12.9 Factory format
+#### 2.12.9 Factory format
 
 A confirmed `test factory` formats the recorder before the hardware tests. [P]
 
@@ -1866,7 +1984,7 @@ The factory test does not write a parameter record on pass or fail. The
 recorder is left empty; the next normal boot uses build defaults until the user
 runs `update`. [P]
 
-### 5.13 Parameter manager
+### 2.13 Parameter manager
 
 - Holds the current parameter set, a staged set and a published immutable
   snapshot.
@@ -1884,8 +2002,8 @@ runs `update`. [P]
   - The value parses and is inside the absolute range for that parameter
     (`nominal_rpm` and `max_rpm` 500-20000; temperatures -20 to 100 degC, or
     125 degC for `overheat_temp`; `name` 1-16 visible ASCII characters as in
-    Section 3.3). The tighter ordering and `max_rpm <= nominal_rpm` rules are
-    applied at persist, not here.
+    requirements Section 3.3). The tighter ordering and
+    `max_rpm <= nominal_rpm` rules are applied at persist, not here.
   - Cross-parameter constraints are not checked here, because a later stage
     operation may complete the change (for example, raising `target_temp`
     before raising `overheat_temp`).
@@ -1919,7 +2037,7 @@ runs `update`. [P]
   temperature defaults are fixed at 10/27/35 degC; the `nominal_rpm` default
   (the nameplate value for the build) is still open. [O]
 
-### 5.14 Factory test
+### 2.14 Factory test
 
 `test factory` is an interactive factory hardware test. It is available only
 from `Run` or `FaultFull`, not during startup, self-test or undervoltage. It
@@ -1948,10 +2066,10 @@ other console. These lines are the only unsolicited output. [C]
    the staged set; load build defaults with `min_pwm = 0`; publish. Normal
    command arbitration and temperature protection are suspended except
    undervoltage. The console that issued the start command is the control
-   console; each prompt is answered on the console defined in Section 5.3.6,
+   console; each prompt is answered on the console defined in Section 2.3.6,
    and any other console's answer is rejected with `FAILED,E_BUSY`. [P]
 3. Format: set `factory_step = format` and `factory_prompt = none`; format the
-   recorder as in Section 5.12.9. A format failure is recorded and the hardware
+   recorder as in Section 2.12.9. A format failure is recorded and the hardware
    tests continue. [P]
 4. LED test, READY and FAULT separately: set `factory_step = led` and
    `factory_prompt = none`; drive the LED on for 2 s, off for 2 s and blink at
@@ -2009,42 +2127,46 @@ Prompt tokens:
 - Undervoltage aborts immediately. After release, the normal gate and self-test
   run. This is the only abort that restores normal control without a reboot. A
   partially formatted recorder has no valid record, so defaults load.
-- The watchdog stays enabled. The factory task checks in while it waits for the
-  host's answer, so a long operator pause does not reset the board; a hung task
-  does. [P]
+- The watchdog stays enabled. The `control` task checks in while it waits for
+  the host's answer, so a long operator pause does not reset the board; a hung
+  task does. [P]
 - The factory test is a bench procedure. Temperature protection and normal fan
   fault handling are suspended; do not run it in a hot cabinet without
   external cooling. [P]
 
-### 5.15 Watchdog
+### 2.15 Watchdog
 
 - Use the independent watchdog (`FWDGT`), not the SysTick or a general timer.
 - The timeout is estimated during implementation from the task periods and the
   322 ms FMC operation; 2 s is a starting estimate. [O]
 - Disabled during startup until the gate and initialization are complete. [C]
-- After startup, a monitor task feeds the watchdog only when every critical task
-  has checked in within its window. A hung task causes a reset. The exact
+- After startup, the `fault` task feeds the watchdog only when every critical
+  task has checked in within its window. A hung task causes a reset. The exact
   check-in protocol is open. [O]
 - On a watchdog reset, the EN pins return to high-Z and the fans turn off. The
   startup gate and self-test run again.
 - The 322 ms page erase/program fits inside a 2 s timeout, but the feed policy
-  must account for a busy recorder task. Since the recorder runs at low
-  priority, the other tasks still run. [P]
-- During a factory test, the factory task checks in while it waits for the
+  must account for a busy recorder task. The recorder sleeps while the FMC
+  operation runs, so the lower-priority tasks still run during the erase. [P]
+- During a factory test, the `control` task checks in while it waits for the
   host's prompt answer, so a long operator pause does not trip the watchdog; a
   hung task does. [P]
+- `DBG_CTL0.FWDGT_HOLD` freezes FWDGT while a debugger has the core halted, so
+  a debug session and the CPU fault halt in Section 1.4.1 are not reset by the
+  watchdog. It has no effect while the core runs. [P]
 - Reading and reporting the reset cause is proposed. A software `reboot` is
-  reported as a software reset cause. [P]
+  reported as a software reset cause, and so is a CPU fault reset
+  (Section 1.4.1, OI-40). [P]
 
 ---
 
-## 6. State machines
+## 3. State machines
 
-### 6.1 System state
+### 3.1 System state
 
 | State | Entry | Exit | Actions |
 | --- | --- | --- | --- |
-| `Reset` | Power-on or watchdog reset | Startup assembly completes | EN high-Z, PWM high-Z; fans off |
+| `Reset` | Power-on, watchdog reset or software reset (including the CPU fault reset of Section 1.4.1) | Startup assembly completes | EN high-Z, PWM high-Z; fans off |
 | `SafeInit` | `main` starts | Clock, GPIO, LEDs, EXTI and system timer initialized | Set EN high and PWM low latches; configure outputs; READY blink |
 | `PowerGate` | `SafeInit` done | Gate period passes | Keep fans off; READY blink; wait; no remaining peripheral init; 600 ms proposed for cold start |
 | `Init` | Gate passes | Remaining peripherals and parameters loaded | Timers, UART, 1-wire, recorder init; load parameters; console service still disabled |
@@ -2059,6 +2181,9 @@ still serve consoles and run self-test in this state.
 
 State notes:
 
+- The `fault` task owns the system state machine. The `recorder` supervisor
+  reports its gate transitions (`PowerGate`/`Undervoltage`) to it; the PA15
+  ISR still cuts the fans directly, before any state update.
 - Undervoltage can be entered from any state. The ISR cuts the fans before the
   state machine updates.
 - After undervoltage release, the system returns to `PowerGate`; the 600 ms
@@ -2070,7 +2195,7 @@ State notes:
   confirmation prompt leaves the prior `Run`/`FaultFull` state unchanged. [P]
 - A watchdog reset always starts at `Reset`.
 
-### 6.2 Fan channel state
+### 3.2 Fan channel state
 
 | State | Meaning | EN | PWM | FG supervision |
 | --- | --- | --- | --- | --- |
@@ -2101,7 +2226,7 @@ Transitions:
 - `Damaged` -> `Starting`: self-test after replacement, or a new start
   attempt. The latched fault remains until a successful test of that channel.
 
-### 6.3 Self-test state
+### 3.3 Self-test state
 
 | State | Actions | Exit |
 | --- | --- | --- |
@@ -2118,7 +2243,7 @@ Transitions:
 A single-channel test uses the same states but updates only that channel's fan
 fault and skips the `min_pwm` update in `Done`. [P]
 
-### 6.4 Command arbitration
+### 3.4 Command arbitration
 
 The fan control layer receives requests from several sources. The effective
 command is selected in this order:
@@ -2142,7 +2267,7 @@ only case where a lower-priority source may temporarily change the fan command
 while a higher-priority fan-related fault remains active. Undervoltage,
 overtemperature and sensor faults still win.
 
-### 6.5 Factory test state
+### 3.5 Factory test state
 
 | State | Actions | Exit |
 | --- | --- | --- |
@@ -2161,7 +2286,7 @@ parameter record. [P]
 
 ---
 
-## 7. Interfaces and data structures
+## 4. Interfaces and data structures
 
 These are design-level definitions. Names and layout are not final until the
 implementation review.
@@ -2317,6 +2442,16 @@ struct SystemStatus
     bool               staged;
     uint64_t           uptime_ms;
 };
+
+struct RamStats
+{
+    uint32_t used;
+    uint32_t total;
+    uint32_t static_size;
+    uint32_t heap_used;
+    uint32_t heap_total;
+    uint32_t stack_peak;
+};
 ```
 
 Interfaces:
@@ -2328,20 +2463,31 @@ Interfaces:
 - `recorder::load(Parameters&)` and `recorder::save(const Parameters&)`
   perform the persistent operations. `recorder::is_busy()` reports an active
   FMC operation.
-- `sensors::read_group(...)` returns the latest group result; the sensor task
-  owns the bus transactions.
-- `schedule::WaitSet` is the only waiting primitive. There are no callbacks.
+- `sensors::read_group(...)` returns the latest group result; the `control`
+  task owns the DS18B20 transactions, which run over `1wire` watcher callbacks.
+- `base::Watcher` is the only task-wait primitive; services post through
+  `IWatched<Event>` and tasks dispatch callbacks one per call. `dispatch()`
+  parks the task through the `WaitPort` implementation in `schedule`
+  (Section 1.3.2). Only I/O with latency participates; register-level calls
+  return their result immediately. There are no coroutines and no
+  `std::function`.
+- `schedule::cpu_usage_permille()` returns the last completed 1 s statistic
+  (Section 1.3.3), in per-mille of busy ticks. `base::ram_stats()` recomputes
+  a `RamStats` from the linker symbols, the heap wrapper and the stack ranges
+  registered by the scheduler. The consoles read both live on every
+  `get`/`status` request; neither is part of the `SystemStatus` snapshot.
 
 ---
 
-## 8. Resource and timing budget
+## 5. Resource and timing budget
 
 | Resource / timing | Value | Status |
 | --- | --- | --- |
-| Core clock | 80 MHz | C |
+| Core clock | 84 MHz | C |
+| Arithmetic | Integer and Q16 fixed point outside the `control` task; the whitelisted `control` sources use single-precision hardware float under a hard-float ABI with lazy stacking; no `double` anywhere | C |
 | PWM period | 40 us (25 kHz) | C |
 | FG capture resolution | 10 us | C |
-| 1-wire time base | DWT at 80 MHz, 12.5 ns per cycle; HXTAL accuracy | C |
+| 1-wire time base | DWT at 84 MHz, 11.9 ns per cycle; HXTAL accuracy | C |
 | 1-wire bit critical section | at most 100 us; reset low may stretch | P |
 | SysTick | 1 ms | C |
 | Fan speed loop | 100 ms | P |
@@ -2368,6 +2514,7 @@ Interfaces:
 | Factory per-fan EN/PWM/FG | up to 10 s at 100%, 5 s at 50%, 1 s stop check | P |
 | Factory recorder format | 16 pages, about 5 s | P |
 | Factory total | bench-dependent; about 2 min plus the UART confirmation and host polling | P |
+| CPU fault reaction | `BKPT` halt with a debugger attached; immediate `SYSRESETREQ` reset otherwise; no task involvement | C |
 | Watchdog | estimated during implementation | O |
 | Recorder region | last 16 KB | P |
 
@@ -2377,92 +2524,7 @@ region. No dynamic allocation is allowed in the control path.
 
 ---
 
-## 9. Verification and acceptance
-
-### 9.1 Build and static checks
-
-- CMake configure and build with the local `arm-none-eabi-g++` 16.2.0.
-- Link with `-nostdlib` and `-lgcc`; no undefined symbols.
-- `arm-none-eabi-size` reports flash and SRAM usage.
-- Map file reviewed; recorder region does not overlap code or data.
-- `-fstack-usage` reviewed for every task and ISR.
-- `clang-format` and `clang-tidy` clean for new sources.
-- No host STL, no libstdc++, no newlib, no CMSIS/GD32 SDK.
-- No dynamic allocation in ISRs or the fan fast path (review and grep).
-
-### 9.2 Bench tests
-
-| Test | Acceptance |
-| --- | --- |
-| Reset safe state | All EN high, all PWM 0 after firmware configures outputs; no fan starts before PWM is set |
-| PWM frequency | 25 kHz +/-1% on all five channels |
-| PWM duty | 0% and 100% verified at the fan connector |
-| EN polarity | Low enables, high disables; no glitch at reset |
-| FG capture | Known fan RPM matches within +/-2% using two tach pulses per revolution |
-| UART consoles | Both consoles work simultaneously at 115200 8N1; every response ends with CRLF and a blank line |
-| Console locking | Two writers serialize; writes are rejected while `test fan` or factory mode holds the lock; reads do not block; `echo on/off` is local and lock-free |
-| Command set | Exactly the fourteen listed commands are accepted; unknown commands and invalid argument forms are rejected; keywords are case-insensitive |
-| Response framing | Header is `OK` or `FAILED`, port, echoed original command and 8-digit uppercase CRC-32; every line except the terminating blank line ends with its own CRC; the header CRC covers the header through the echo, excluding the final `#` and CRC; the blank line terminates the response |
-| Echo field | The echo is the input minus the optional checksum, encoded as an RFC4180 field; unescaping it reproduces the input byte for byte, including case, internal spacing and leading/trailing whitespace; a line with a comma, a double quote or edge whitespace is quoted |
-| Command checksum | A matching trailing `#CRC` is accepted and the echo omits the suffix, so the response equals the plain command's; a wrong checksum returns `E_CHECKSUM` and the command does not run; a command without a suffix still works; `#` with a different digit count fails normal parsing |
-| CRC-32 | ISO-HDLC check value for `123456789` is `0xCBF43926`; header and body rows match a host-side implementation |
-| CSV body | The column-name row names the data fields and carries no `checksum` column, but ends with `#` + CRC like every data row; each row CRC covers its preceding bytes; RFC4180 quoting round-trips; `FAILED` is one `code,message#CRC` row; `help` is plain text with a per-line `#CRC` |
-| No unsolicited output | No banner, prompt, broadcast or asynchronous line outside factory mode; progress is obtained only by polling `status`; factory questions are printed on the control console and the UART test string on the other console |
-| Parameter staging | `set` changes no running control; `get all` and `get NAME...` print active and staged values; `discard all` drops the whole staged set and `discard NAME` drops one staged value |
-| Device name | `set name cabinet-01` stages the value; `update` persists it and a reboot returns the same string from `get name`; 17 characters, whitespace, `#` and non-printable bytes are rejected at `set`; `reset name` stages the empty default; the factory format leaves the name empty |
-| Get grammar | `get` without an argument, `get all NAME`, duplicate names and unknown names are rejected; multiple names print in the order given |
-| Get live values | `get ctrl_temp env_temp fan1_rpm` prints the current values in the order given with an empty `staged` field; an invalid sensor average is empty; `set`, `reset` and `discard` reject the read-only names; `get all` ends with `min_pwm` followed by the live values |
-| Discard grammar | `discard` without an argument or with multiple names is rejected; `discard min_pwm` is rejected; a named discard with no staged value returns the `message` body |
-| Reset staging | `reset all` and `reset NAME` only stage build defaults until `update`; `update` validates, writes, verifies and publishes |
-| Reboot | Header is sent and flushed; all fans stop, pins return to the power-on state, staged values are discarded and the MCU restarts |
-| `test fan` selection | `test fan 1` to `test fan 5` update only that channel's fan fault and never `min_pwm`; `test fan all` updates all five channels and `min_pwm`; Ctrl-C cancels |
-| `test fan` response | Header and column-name row arrive immediately; one row per fan arrives as that fan completes; the body ends with a blank line; a canceled in-progress fan gets a `canceled` row; the other console can still read |
-| Single-fan fault clearing | A channel with a latched fault passes `test fan N`; only that channel's fault clears, other channels keep theirs; a warning or severe single-channel result sets that channel's fault |
-| `test factory` | Start returns immediately; `status` exposes `factory_step` and `factory_prompt`; each question is printed on the control console; the bare `yes`/`no` answers apply to the current prompt; `abort` aborts; the recorder is formatted and verified empty; both LEDs on/off/blink; the other UART prints a fixed string confirmed on the control console without a loopback; EN/PWM/FG on all five fans; both sensor buses; `factory_result` PASS/FAIL; control disabled until `reboot` |
-| `test factory` failure | Failed or canceled test leaves the recorder empty or partially formatted, lights FAULT solid, raises the `factory_test` fault and rejects writes and `test fan` until `reboot` |
-| `test led` | `test led ready on/off/blink` and `test led fault on/off/blink` force only the named LED; `untest` returns it to automatic control; `status` reports `led_ready_test` and `led_fault_test`; entry into self-test, factory mode or undervoltage clears the override; unknown names and actions, self-test or factory use and undervoltage are rejected |
-| Read commands | `status`, `get`, `errors`, `version` and `help` answer without taking the console write lock; `errors` lists only current active conditions, one `type,level,device,message` row each |
-| `help` and `echo` | `help` lists all commands; `help COMMAND` prints one syntax; unknown topics fail; `echo on/off` affects only the issuing console and returns to on after reset |
-| 1-wire enumeration | Exactly three sensors used per bus, correct ROM IDs and CRC; extras warned and ignored |
-| 1-wire timing | With all tasks and interrupts running, reset/presence, write and read slots meet the DS18B20 timing limits; the PA15 undervoltage latency stays below 1 ms |
-| Sensor replacement | Runtime replacement is picked up by the next scan and the fault clears |
-| Sensor consensus | All-agree, one-outlier, two-outlier and missing-device cases |
-| Self-test pass | All fans >=95% `nominal_rpm`, pass reported |
-| Self-test warning | 90% to <95% reports early aging; 70% to <90% reports replace; FAULT blinks |
-| Self-test severe | <70% `nominal_rpm` or no FG produces severe and `Full` |
-| RPM parameter split | Normal 100% target is `max_rpm`; `Full` and self-test can exceed it; health uses `nominal_rpm` |
-| Parameter validation | `max_rpm <= nominal_rpm`; out-of-range values rejected |
-| `min_pwm` learning | Stored value changes only when the learned value changes by >=5 points |
-| Self-test cancel | Console-triggered test cancels, emits a canceled row for the in-progress fan, restores commands and ends the response |
-| Overtemperature | `Full` at threshold, clears at threshold -2 degC, FAULT stays off |
-| Stop temperature | `Off` at threshold, restarts at threshold +2 degC |
-| Undervoltage cutoff | All EN high and PWM 0; target <1 ms after PA15 low |
-| Undervoltage gate | Release only after `T_charge` + 500 ms, about 600 ms, continuous high; any low resets |
-| Undervoltage restart | Gate + self-test rerun; previous speed not restored |
-| Writes at normal voltage | Fans keep running during recorder write |
-| Recorder power loss | Latest valid record recovered at every interruption point |
-| Watchdog | Hung task causes reset; fans off after reset |
-
-### 9.3 Hardware-in-loop tests
-
-- The actual build fan, a standard-compliant four-wire model, at 24 V.
-- Start behavior from stop at the learned `min_pwm`; verify no stall.
-- Tach frequency at a known RPM matches the two-pulses-per-revolution standard
-  within +/-2%; a non-compliant fan is out of scope.
-- Low-voltage threshold and hold-up measured with a variable supply.
-- Flash erase/program current and fetch-stall behavior measured; decide whether
-  the vector table and PA15 ISR must move to SRAM.
-- 1-wire bus with exactly three sensors, with a sensor replaced at runtime and
-  with more than three devices.
-- Thermal response of the adaptive loop in the actual cabinet.
-- SWD flash and GDB connection with GDLink V3.
-
-No test suite or CI exists. Firmware changes must be built and flashed locally
-before being reported as done.
-
----
-
-## 10. Open issues
+## 6. Open issues
 
 | ID | Issue | Proposed resolution | Needed |
 | --- | --- | --- | --- |
@@ -2470,11 +2532,11 @@ before being reported as done.
 | OI-04 | All clusters invalid after corruption | Use build defaults and report a storage warning | Decide warning vs severe |
 | OI-07 | First-build RPM values | 10/27/35 degC accepted; `nominal_rpm` comes from the fan nameplate; `max_rpm` defaults to `nominal_rpm`; both ranges are 500-20000 RPM | Confirm the nameplate RPM for the build |
 | OI-13 | Self-test tolerances and ramp tune | Pass >=95% of `nominal_rpm`; 90% to <95% early aging, 70% to <90% replace, <70% severe; 30 s no-stability limit; search back-off and ramp intervals need bench data | Bench tuning |
-| OI-14 | Adaptive loop gains and acceptance | 30 s control period; gain scheduling + oscillation detector | Tune and define acceptance metrics |
+| OI-14 | Adaptive loop gains and acceptance | 30 s control period; gain scheduling + oscillation detector; the steady-state acceptance metric is requirements Section 4.2 | Tune the gains and the settling time |
 | OI-15 | ENV aggressiveness formula | `clamp(1 + max(0, T_env - target)/10, 1, 2)` | Bench tuning |
 | OI-16 | Runtime under-speed window | 2% of `max_rpm` peak-to-peak over 10 s, no fixed timeout; warning <95% of target, severe <70% of target (`Full` uses `nominal_rpm`); with `max_rpm` up to 20000 the absolute window reaches 400 RPM, so a low target may need a tighter or target-relative window; consider a long safety cap if a fan never stabilizes | Bench tuning |
-| OI-17 | Watchdog timeout and feed policy | Estimate during implementation; monitor task with check-ins | Implementation estimate |
-| OI-19 | Stack sizes and heap budget | Measure from map and stack usage | After first build |
+| OI-17 | Watchdog timeout and feed policy | Estimate during implementation; `fault` task with check-ins | Implementation estimate |
+| OI-19 | Stack sizes and heap budget | Measure from map, `ram_stack_peak` and stack usage | After first build |
 | OI-20 | Flash fetch stall during erase/program | Measure; move vector table and PA15 ISR to SRAM if needed | Board test |
 | OI-21 | Low-voltage response target | 1 ms from PA15 edge to EN high | Verify on board |
 | OI-22 | AFC1524DG current rating | Verify the current rating on the actual fan label/datasheet | Hardware check |
@@ -2482,15 +2544,17 @@ before being reported as done.
 | OI-30 | Cold power-on gate | 600 ms is proposed at power-on; confirm whether a cold start should use the same gate or a shorter confirmation | Confirm |
 | OI-32 | Factory fan test thresholds and timing | 100% PWM for up to 10 s until FG and stable RPM; 50% step; EN-off FG stop within 1 s; pass needs >=70% of `nominal_rpm` and a measurable RPM drop at 50% | Bench tuning |
 | OI-33 | Factory recorder end state | The test formats the recorder and writes no parameter record; a completed format leaves it empty, while an abort during format may leave it partially formatted. The next boot uses build defaults | Confirm |
-| OI-34 | Factory prompt and abort behavior | `test factory` starts and returns; `status` exposes `factory_step` and `factory_prompt`; each question is printed on the control console; the UART test string goes to the other console; the bare `yes`/`no` tokens answer the current prompt; `abort` or Ctrl-C aborts; the factory task checks in with the watchdog while waiting for the host | Confirm |
+| OI-34 | Factory prompt and abort behavior | `test factory` starts and returns; `status` exposes `factory_step` and `factory_prompt`; each question is printed on the control console; the UART test string goes to the other console; the bare `yes`/`no` tokens answer the current prompt; `abort` or Ctrl-C aborts; the `control` task checks in with the watchdog while waiting for the host | Confirm |
 | OI-35 | Single-channel `test fan` side effects | Updates only the tested channel's fan fault (clears on pass, sets on warning/severe) and never `min_pwm`; other channels keep their faults | Confirm |
 | OI-36 | Blocking `test fan` lock scope | The issuing console blocks and holds the write lock for the whole test; the other console may only read and may cancel with Ctrl-C; one row is emitted per completed fan | Confirm |
 | OI-37 | Console protocol schema stability | Protocol version starts at 1; adding `status` keys or CSV columns is backward compatible; removing or renaming a key or changing a CRC rule requires a version bump | Confirm |
 | OI-38 | 1-wire bit timing under preemption | DWT bit-banging with critical sections of at most 100 us; the PA15 EXTI is either left unmasked with BASEPRI or delayed by at most 100 us; verify all slots and the PA15 latency with a logic analyzer | Bench test |
+| OI-39 | Per-fan PWM loop gains and deadband | PI with feedforward; hold inside 0.5% of the target or 5 RPM with exit at 1.0% or 10 RPM; whole-percent duty steps | Bench tuning |
+| OI-40 | Reporting a CPU fault reset after reboot | A `SYSRESETREQ` fault reset reads as a software reset. A retained-RAM marker could let startup report it through `errors`, but the current policy only requires the halt-or-reset behavior | Optional |
 
 ---
 
-## 11. Change log
+## 7. Change log
 
 | Version | Date | Change |
 | --- | --- | --- |
@@ -2517,19 +2581,37 @@ before being reported as done.
 | 0.21 | 2026-12-08 | Extend `get` with the read-only live values `ctrl_temp_c`, `env_temp_c` and `fan1_rpm` to `fan5_rpm`, formatted as in `status` with an empty `staged` field; `get all` ends with these values, and `set`, `reset` and `discard` reject them |
 | 0.22 | 2026-12-08 | Make `test factory` the only factory command: its printed questions are answered with the bare, case-insensitive tokens `yes`, `no` or `abort`, which are prompt answers recognized before command parsing, optionally checksummed, and acknowledged with a header-only frame; rename the live temperature names to `ctrl_temp` and `env_temp`; list the active settings in `status`; write every usage column in Linux synopsis style |
 | 0.23 | 2026-12-08 | Redefine the `errors` body as `type,level,device,message`: the kind of condition, the level, the affected device or subsystem and an operator description; the fields are operator-facing text, not firmware identifiers or a way to locate source code |
+| 0.24 | 2026-12-09 | Split from the combined requirements-and-design draft: this document keeps the architecture, detailed design, state machines, interfaces, budget, open issues and console reference; section numbers renumbered |
+| 0.25 | 2026-12-09 | Define steady-state convergence for both loops: the temperature loop holds `u` and refreshes the previous values inside the 0.5 degC deadband so constant conditions produce a constant command; the per-fan loop filters RPM, holds a deadband with hysteresis and freezes the integrator so a constant target yields a constant duty; the adaptation monitor ignores held periods; add OI-39 and point the acceptance metric at requirements Section 4.2 |
+| 0.26 | 2026-12-09 | Raise the core clock to 84 MHz, the datasheet maximum, as directed: PLL 8 MHz / 2 x 21; AHB/APB2 84 MHz, APB1 42 MHz; SysTick 84,000 clocks; PWM `ARR = 3359`, FG capture `PSC = 839`; update the DWT time base and the flash wait-state note |
+| 0.27 | 2026-12-09 | Derive every clock-dependent value at compile time: `CPU_HZ` is the only frequency literal; PLL fields, prescalers, SysTick reload, PWM `ARR`, FG capture `PSC`, USART divisors, DWT delays and FMC wait states come from `constexpr`/`consteval` code with `static_assert` checks; wait states are a datasheet table lookup, not a literal |
+| 0.28 | 2026-12-09 | Take the crystal frequency from CMake: `BOARD_HXTAL_HZ` is substituted by `configure_file` into the generated `board_config.h`; `make_clocks` derives the PLL fields and the bus and timer clocks from it, and the reloads, divisors, DWT delays and FMC wait states follow layer by layer; the generated header is a build artifact |
+| 0.29 | 2026-12-09 | Carry all board hardware facts in the same generated `board_config.h`: pins, peripheral instances and channels, fan and sensor counts and active polarities; pin names in the document describe the default build only; every dependent constant is derived at compile time from the generated inputs, and a contradictory board fact fails the build |
+| 0.30 | 2026-12-09 | Replace the `WaitSet` wait model with asynchronous I/O: strictly preemptive priority scheduling; provider-side `IWatchedImpl` plus a type-checking `IWatched<Event>` template over a 16-bit event enum; task-side `Watcher` with a pending list, a watched-event index, trigger-flag coalescing, RAII watch handles and one callback per `dispatch()`; update the module map, the console DMA wording and the interface summary |
+| 0.31 | 2026-12-09 | Apply the atomic check-and-park discipline to the interrupt wait: the scheduler disables interrupts, re-checks the ready list and executes WFI only if it is still empty; every device interrupt posts its deferral through the owning service's `IWatched` part, with no second notification path |
+| 0.32 | 2026-12-09 | State that the idle WFI uses Cortex-M4 Sleep mode only: `SLEEPDEEP` stays 0, HCLK, the peripheral clocks and SysTick keep running, and any enabled interrupt, including SysTick, wakes the core; deep-sleep and standby are never entered because they stop the clocks and break the 1 ms time base and the undervoltage latency |
+| 0.33 | 2026-12-09 | Simplify the idle path: the idle task is a loop executing WFI only, with no ready-list check around it; a pending interrupt completes the WFI immediately, and an interrupt taken before it returns through the scheduler to the woken task |
+| 0.34 | 2026-12-09 | State that SysTick stays enabled and unmasked in the idle path and is the 1 ms wake source for the WFI; the time base and the PWM/FG timers continue through Sleep mode |
+| 0.35 | 2026-12-09 | Add scheduler CPU usage sampling (per-mille over a sliding 1000-tick window, idle counted only in thread mode with the idle task current) and RAM statistics (`ram_static`, heap used/total, stack high-water peak, `ram_used`, `ram_total`); expose `cpu_usage`, `ram_used` and `ram_total` through `get`, and the full breakdown through `status` |
+| 0.36 | 2026-12-09 | Align the module split with the wait model and the statistics: `IWatched`/`Watcher` and the CPU sample live in `schedule`, RAM statistics in `base`, task stack ranges are registered by the scheduler and scanned by `base::ram_stats()`; the event-post half is the only `schedule` interface a driver includes; controller also owns the watchdog monitor and the parameter manager; update the layer box and the module map |
+| 0.37 | 2026-12-09 | Decide the arithmetic model: software ABI (`-mfloat-abi=soft`, no `-mfpu`), the FPU never enabled and no FP state in the exception model; runtime arithmetic is integer/Q16 fixed point; a module listed in `FLOAT_ALLOWED_MODULES` may use single-precision float (list empty by default, never in interrupt handlers, the 1 ms paths or the safety path); runtime `double` is banned; a post-build `nm` gate rejects soft-float helper references outside the whitelist and double helpers everywhere; add the numeric-format table, remove the FPU-enable startup step, and supersede the earlier hard-float decision |
+| 0.38 | 2026-12-09 | Allow hardware floating point in the control task: the whole program uses the hard-float ABI (`-mfpu=fpv4-sp-d16 -mfloat-abi=hard`); startup enables the FPU (`SCB->CPACR` CP10/CP11, `FPCCR` ASPEN/LSPEN) and hardware lazy stacking preserves the FPU state; replace the module whitelist with the per-source `FLOAT_ALLOWED_SOURCES`, initially the `control` task's temperature-algorithm sources, because `controller` also hosts the safety `system` task; the post-build gate scans object disassembly for VFP instructions and rejects soft single-precision helpers anywhere and double helpers everywhere; add the extended-frame stack margin; `double` remains banned; supersede the v0.37 soft-float policy |
+| 0.39 | 2026-12-09 | Reorganize the platform split and task order as directed: merge `start` into `platform`; move the asynchronous wait framework (`IWatched`/`Watcher`/`WaitPort`), containers and ring buffers into `base`, with `schedule` implementing `WaitPort`; confine tinyalloc to `base`; replace the nine tasks with eight in the directed priority order (`fault`, `recorder`, `1wire`, `fan`, `led`, `control`, `console`, `idle`), where `recorder` owns both undervoltage and flash, `1wire` only moves bytes and `control` runs the DS18B20 protocol through 1-wire watcher callbacks, the temperature algorithm, self-test and factory sequencing; update the startup gate, watchdog feed owner, factory handover and remaining task references to the new owners |
+| 0.40 | 2026-12-09 | Define CPU execution faults: the configurable fault handlers are enabled and all fault vectors branch to one fatal routine; with a debugger attached (`DHCSR.C_DEBUGEN`) it halts in a `BKPT` loop and leaves the stacked frame and the fault status registers intact for the debugger, without a debugger it requests `SYSRESETREQ` and the MCU reboots with the fans off; the routine uses no driver, allocator, watcher or scheduler service, and the `fault` task handles runtime faults only; freeze FWDGT while the debugger halts the core (`DBG_CTL0.FWDGT_HOLD`, set at startup); add OI-40 for reporting a fault reset after boot |
+| 0.41 | 2026-12-09 | Split I/O by latency as directed: only operations that must wait for hardware (1-wire transactions, flash program/erase, UART DMA completion) use the `IWatched`/`Watcher` path; immediate register-level accesses (GPIO writes, timer compare updates, status reads) are synchronous driver calls and never take the watcher lock or switch tasks; update the scheduling rules, the wait-model section, the dependency rules, the UART console service and the interface summary |
 
 ---
 
 ## Appendix A. Console command reference
 
-Section 5.3 is the normative definition. The table lists the fourteen
+Section 2.3 is the normative definition. The table lists the fourteen
 commands, their usage and the success body shape; the fenced blocks after it
 are complete framed exchanges. Every response uses CRLF and a terminating
 blank line; every other line, the column-name row included, ends with
 `#<CRC32>`. Examples use USART0, omit the terminating blank line, and
 abbreviate bodies that hold one row per item. A `#` always separates the
 payload text from its CRC-32; a command may append the same `#<CRC32>` suffix
-as an optional checksum, defined in Section 5.3.2. The plain command is the
+as an optional checksum, defined in Section 2.3.2. The plain command is the
 human form for terminal use; host software uses the checksummed form.
 
 | Command | Usage | Success body |
@@ -2544,7 +2626,7 @@ human form for terminal use; host software uses the checksummed form.
 | `test led` | `test led {ready\|fault} {on\|off\|blink\|untest}` | Header only |
 | `reboot` | `reboot` | Header only; flushed, then all fans off, pins reset and MCU restarts |
 | `version` | `version` | `key,value` column-name row and the `fw_version`, `build_date`, `build_id`, `protocol` rows |
-| `status` | `status` | `key,value` column-name row and every key in Section 5.3.7 |
+| `status` | `status` | `key,value` column-name row and every key in Section 2.3.7 |
 | `errors` | `errors` | `type,level,device,message` column-name row and one row per active condition; only the column-name row when none is active |
 | `help` | `help [COMMAND]` | Plain text, one `<text>#<CRC32>` line per entry, no column-name row |
 | `echo` | `echo {on\|off}` | Header only; per console and not persisted |
@@ -2553,7 +2635,7 @@ human form for terminal use; host software uses the checksummed form.
 `target_temp`, `stop_temp` and `overheat_temp`; `get` also accepts `min_pwm`,
 `ctrl_temp`, `env_temp`, `fan1_rpm` to `fan5_rpm` and `all`; `reset` and
 `discard` accept `all` or one user parameter and reject every read-only name.
-Section 5.3.4 has the full matrix.
+Section 2.3.4 has the full matrix.
 
 Parameter commands:
 
@@ -2677,5 +2759,5 @@ authoritative.
 
 `set`, `get`, `discard`, `reset` and `update` use `E_ARGUMENT` and `E_RANGE`,
 and `update` can also return `E_STORAGE`. `test fan`, `test factory` and
-`test led` use `E_BUSY` and `E_STATE` as described in Sections 5.3.5, 5.3.6
-and 5.10. `help <unknown>` returns `E_UNKNOWN_COMMAND`.
+`test led` use `E_BUSY` and `E_STATE` as described in Sections 2.3.5, 2.3.6
+and 2.10. `help <unknown>` returns `E_UNKNOWN_COMMAND`.
