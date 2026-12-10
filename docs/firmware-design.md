@@ -1,7 +1,7 @@
 # Fan Controller Firmware - Design
 
-**Status:** Draft v0.42 for review. This document does not approve implementation.
-**Date:** 2026-12-09
+**Status:** Draft v0.59 for review. This document does not approve implementation.
+**Date:** 2026-12-10
 **Target board:** `BoardController`, GD32F330CBT6
 **Scope:** controller firmware only. Hardware changes are out of scope.
 **Companion documents:** [requirements.md](requirements.md) contains the firmware requirements and system context; [hardware-design.md](hardware-design.md) describes the hardware.
@@ -43,7 +43,8 @@ Section numbers refer to this document. A reference of the form
 | controller: system state, temperature control, fault arbitration   |
 | console | led | sensors | fan_control | recorder                   |
 +---------------------------- services ------------------------------+
-| schedule: tasks, time base, critical sections, CPU/stack stats     |
+| schedule: tasks, tick entry, critical sections, CPU/stack stats    |
+| log: leveled RAM log ring, snapshot for console read-out           |
 | base: containers, ring buffers, async wait, memory, RAM statistics |
 +---------------------------- drivers -------------------------------+
 | uart | 1wire | timer | gpio | flashrom | clock                     |
@@ -64,14 +65,29 @@ Dependency rules:
   supervisor; `flashrom` only performs FMC operations.
 - `console` reads published snapshots and submits write requests; it never
   touches hardware directly.
-- `base` owns the asynchronous wait framework (`IWatched`/`Watcher`),
-  containers and ring buffers. `dispatch()` parks the calling task through a
-  `WaitPort` interface declared in `base` and implemented by `schedule`, so a
-  driver that raises events includes only `base`, never `schedule`.
+- `base` owns the asynchronous wait framework (`IWatched`/`Watcher`), the
+  minimal freestanding chrono (`Duration` and `TimePoint` templates with
+  the `Seconds`, `Milliseconds` and `Microseconds` aliases), containers
+  and ring buffers. `dispatch()` parks the calling task through a `WaitPort`
+  interface declared in `base` and implemented by `schedule`, so a driver
+  that raises events includes only `base`, never `schedule`.
 - `schedule` keeps the CPU statistics and `base` keeps the RAM statistics;
   the consoles read both live instead of through a published snapshot.
 - `base` has no hardware dependencies; the `WaitPort` implementation in
   `schedule` is its only path to the scheduler and the hardware.
+- `clock` owns SysTick, the 64-bit tick counter and the tick-entry
+  registration point, and publishes the time as `clock::SteadyClock`;
+  `schedule` registers its entry during its `init` and reads
+  `clock::SteadyClock::now()`, so the dependency stays one-way
+  `schedule -> clock`. The wait and sleep interfaces take the minimal
+  `base::chrono` value types, which own the wrapped-difference comparison,
+  so `base` carries time values without knowing where they come from.
+- Every module enables its own peripheral clock gates in its `init`; the clock
+  plan and the frequency switch stay in `platform::init`, which opens no
+  peripheral gate.
+- `log` keeps a bounded volatile history. Tasks log through it in their own
+  context; drivers return status to the caller, which logs the event. Nothing
+  in `log` is persisted.
 
 ### 1.2 Build and runtime environment
 
@@ -138,17 +154,37 @@ control path must not allocate.
 
 #### 1.2.1 Numeric formats and floating-point policy
 
+The firmware does not spell the C standard integer and floating types.
+`base` defines the short aliases `U8`, `U16`, `U32` and `U64` (unsigned),
+`S8`, `S16`, `S32` and `S64` (signed), and `F32` and `F64` (IEEE binary32
+and binary64), all in `namespace base`; every source uses these names. The
+aliases are built from compiler types, not from library headers, as glibc
+builds its typedefs: the integer aliases name GCC's exact-width predefined
+types (`__UINT8_TYPE__` through `__INT64_TYPE__`), and `F32`/`F64` are the
+builtin `float`/`double`. The image has no standard library, so there is no
+`std::byte`; `base` defines its equivalent from the same builtin,
+`enum class Byte : unsigned char {};`, with the standard byte operations (the
+bitwise and shift operators, conversion in with `static_cast<Byte>(value)`
+and out with `base::to_integer<To>(value)`). `Byte` is therefore not an
+`unsigned char` alias: it is a distinct type without arithmetic or implicit
+conversions, so raw byte buffers use `Byte` and numeric fields use the
+integer aliases, and the two mix only through an explicit conversion. A
+defined enumeration does not receive `std::byte`'s permission to alias any
+object; the design never views an object through `Byte`, it serializes
+fields one by one. `bool` and the character types keep their standard
+spelling. [C]
+
 Records, telemetry and every interface between modules use integers; every
 calculation in this document fits the formats below. Only the `control`
-task's private state may hold single-precision `float`.
+task's private state may hold `F32` values.
 
 | Quantity | Representation |
 | --- | --- |
-| Temperatures, thresholds, hysteresis | `int16_t`, 1/16 degC (LSB 0.0625 degC) |
-| Fan target, measured and filtered RPM | `int32_t` RPM; tach period in 100 kHz counts |
+| Temperatures, thresholds, hysteresis | `S16`, 1/16 degC (LSB 0.0625 degC) |
+| Fan target, measured and filtered RPM | `S32` RPM; tach period in 100 kHz counts |
 | PWM duty | integer compare 0-3359; commands in whole percent |
-| Temperature loop output `u`, aggressiveness | Q8, 1/256 percent and 1/256 of 1.0-2.0 in integer code; single-precision `float` in the whitelisted control code; the published command is an integer percent |
-| Filter states, PI(D) gains | Q16 signed 32-bit with a 32x32 to 64-bit product and rounding shift in integer code; the whitelisted control sources may keep them as single-precision `float` |
+| Temperature loop output `u`, aggressiveness | Q8, 1/256 percent and 1/256 of 1.0-2.0 in integer code; `F32` in the whitelisted control code; the published command is an integer percent |
+| Filter states, PI(D) gains | Q16 signed 32-bit with a 32x32 to 64-bit product and rounding shift in integer code; the whitelisted control sources may keep them as `F32` |
 | CPU usage | per-mille integer; the console prints one decimal from it |
 | RAM statistics | bytes |
 | Console text | integer formatting; a 1/16 degC value prints four decimals exactly |
@@ -167,27 +203,28 @@ Floating-point rules: [C]
 - The whole program uses the hard-float ABI: `-mfpu=fpv4-sp-d16
   -mfloat-abi=hard` for every C and C++ object; soft-float and hard-float
   objects must not be mixed. Single-precision arithmetic becomes inline VFP
-  instructions and `float` arguments pass in `s0`-`s15`.
+  instructions and `F32` arguments pass in `s0`-`s15`.
 - Startup enables the FPU before it calls `main`: `SCB->CPACR` gives full
   access to CP10/CP11, and `FPCCR.ASPEN` plus `FPCCR.LSPEN` are set. Hardware
   lazy stacking preserves the FPU state across exceptions. Code that never
   executes a VFP instruction never sets `FPCA`, so its exception frame stays
   32 bytes.
-- Only `float` is allowed. Runtime `double` is banned everywhere: FPv4-SP has
+- Only `F32` is allowed. The `F64` type is banned everywhere: FPv4-SP has
   no double-precision hardware, and the soft-double runtime would also pull
   in a second calling convention.
 - Whitelisted code must keep floating point out of interrupt handlers, the
   1 ms paths, the safety path (PA15 handling, EN/PWM cutoff, watchdog) and
   every other task. Values cross task and module interfaces as integers
-  (1/16 degC, RPM, percent, Q8/Q16). The consoles never format float
+  (1/16 degC, RPM, percent, Q8/Q16). The consoles never format `F32` values
   (Section 2.3.4).
-- Compile-time float that folds to integers (`constexpr`/`consteval`) is
-  unrestricted because it emits no code, also outside the whitelist.
+- Compile-time `F32` arithmetic that folds to integers
+  (`constexpr`/`consteval`) is unrestricted because it emits no code, also
+  outside the whitelist.
 - Enforcement: a post-build check disassembles every object with
   `arm-none-eabi-objdump -d`. An object not listed in
   `FLOAT_ALLOWED_SOURCES` fails on any VFP mnemonic; a whitelisted object
   fails on a `.f64` mnemonic or a `d`-register operand, which indicates the
-  banned double type. The same check runs `arm-none-eabi-nm -u` and fails on
+  banned `F64` type. The same check runs `arm-none-eabi-nm -u` and fails on
   a soft single-precision helper anywhere (a source compiled with the wrong
   ABI) and on a double-precision helper (`__aeabi_d*`) in any object or in
   the linked image. LTO, which would hide the per-object attribution, is not
@@ -203,27 +240,42 @@ Floating-point rules: [C]
 - Scheduling is strictly preemptive priority-based: the highest-priority ready
   task always runs, and a running task is preempted as soon as a
   higher-priority task becomes ready. There is no time slicing. [C]
-- SysTick runs at 1 ms and is used for sleep deadlines and timekeeping.
+- SysTick runs at 1 ms and is the time base: the SysTick ISR increments the
+  64-bit tick counter behind `clock::SteadyClock` and calls the scheduler's
+  tick entry. Sleep loses nothing; an FMC stall pauses the count by
+  decision, so deadlines expire late, never early (Section 2.1). [C]
 - Each task has its own PSP stack; exceptions use MSP. PendSV performs the
-  context switch.
+  context switch; it is pended by the scheduler's tick entry and by every
+  blocking path, and its priority 15 defers it until all handlers have
+  drained.
 - I/O with latency is asynchronous: the driver starts the operation and posts
   an event through `IWatched` when it completes, from its interrupt or its
   worker task; the consuming task sleeps in its `Watcher` until the event
   arrives. Operations that complete in the caller's context, such as a GPIO
   write, a timer compare update or a status read, are plain synchronous calls
   and do not use the watcher. Tasks do not poll peripherals. [C]
-- When no task is ready the scheduler runs the idle task, whose loop executes
-  WFI and nothing else. No check is needed around it: an interrupt that is
-  already pending completes the WFI immediately, and an interrupt taken before
-  the WFI returns through the scheduler, which selects the woken task instead
-  of resuming idle. [C]
+- When no task is ready the scheduler runs the idle task. The idle task is
+  the boot context: the orchestration in `main` continues in it, every module
+  registers its worker task in its own `init`, and `schedule::start_tasks()`,
+  called with interrupts masked, marks the registered set ready and pends the
+  first switch; the unmask performs the atomic hand-over to the tasks.
+  `main` then enters `schedule::idle_task()`, the WFI loop: each wake checks
+  whether a normal shutdown has retired every task, and only then does the
+  loop mask interrupts and return (Section 1.7). No check is needed around
+  the WFI for task wake-ups: an interrupt that is already pending completes
+  it immediately, and an interrupt taken before the WFI returns through the
+  scheduler, which selects the woken task instead of resuming idle. [C]
 - WFI enters Cortex-M4 Sleep mode; `SLEEPDEEP` stays 0. HCLK, the peripheral
-  clocks and SysTick keep running, so the 1 ms time base and the PWM/FG timers
+  clocks and SysTick keep running, so the 1 ms tick and the PWM/FG timers
   stay live. The SysTick exception is enabled and unmasked in the idle path, so
   the 1 ms tick wakes the core from WFI; any other enabled interrupt can wake
   it too. Deep-sleep and standby are never entered: they stop the clocks and
   the time base, deep-sleep wakes only through EXTI, and their wakeup latency
-  breaks the 1 ms undervoltage target. [C]
+  would delay every interrupt, including the undervoltage ISR. [C]
+- The flash is not assumed readable while the FMC is busy. No interrupt can
+  run during an FMC operation: a pending PA15 edge is serviced when the
+  operation completes, and the 322 ms worst case stays inside the 2 s
+  watchdog timeout and inside the 3.3 V hold-up (Section 2.11). [C]
 - ISRs acknowledge hardware and post events. Deferred work runs in tasks.
 - Critical sections are short and disable interrupts. They must not call flash,
   UART, 1-wire or the allocator.
@@ -234,10 +286,15 @@ Floating-point rules: [C]
 - Static allocation is the default. tinyalloc may back the `base` allocator for
   objects that cannot be statically sized, but only code inside `base` touches
   it. It is never used in ISRs or the fan fast path.
-- Global dynamic constructors are avoided. Startup code copies `.data`, zeroes
-  `.bss` and calls `main`; the firmware uses constant initialization or
-  `consteval` where possible. If `.init_array` is used, startup must walk it
-  explicitly.
+- Global dynamic constructors are allowed where an object needs them, for
+  example a global smart pointer; the firmware still prefers constant
+  initialization or `consteval`. The startup assembly copies `.data`, zeroes
+  `.bss`, enables the FPU and calls `main` on the idle stack from the reset
+  entry `start` (Section 1.7); `main` itself walks `.init_array` before any
+  `init` call, so the table may be non-empty. Constructors run before every
+  `init` and therefore use no peripheral driver and no scheduler service. On
+  a normal shutdown `main` walks `.fini_array` in reverse order; the linker
+  script keeps both tables.
 
 #### 1.3.1 Asynchronous wait model
 
@@ -261,7 +318,7 @@ only route from the wait framework to task switching.
 
 The event type is a 16-bit `enum class`, so every service owns a distinct,
 type-checked set of events. `IWatchedImpl` is the non-template implementation:
-it keeps the service's registrations and exposes a plain `uint16_t` post
+it keeps the service's registrations and exposes a plain `U16` post
 function. `IWatched<Event>` is a thin wrapper template that adds the type
 check: a service can only post its own enum, and `Watcher::add` only accepts a
 service declared with the matching event type. A service inherits
@@ -327,6 +384,34 @@ task and its WFI loop. Otherwise `dispatch()` takes the head entry, clears its
 pending flag, unlinks it, clears the node's trigger flag when that was its last
 pending entry, releases the lock, invokes the callback and returns.
 
+`wait_for(base::chrono::Milliseconds)` and
+`wait_until(base::chrono::TimePoint<base::chrono::Milliseconds>)` are the
+bounded forms: they block until an entry is pending or until the deadline
+in the `SteadyClock` domain passes, then return `WaitResult::Event` or
+`WaitResult::Timeout`. `Milliseconds` is a signed 64-bit count of 1 ms
+ticks and `TimePoint<Milliseconds>` a count since the epoch; the wait and
+sleep interfaces accept the duration and point of that unit only, because
+the scheduler's granularity is the 1 ms tick and `base::chrono` provides no
+lossy conversion, so a microsecond quantity cannot silently become an early
+deadline. `base::chrono` orders points and tests expiry by the wrapped
+difference, which stays correct across the counter wrap for any pair less
+than 2^63 ms (about 3 x 10^8 years) apart, so no special case exists. The
+relative form passes the duration and the absolute form the time point
+through `WaitPort`; `schedule` computes `now() + duration` with the same
+modular addition, and a zero duration means an immediate poll. A deadline
+is not a sentinel: there is no `forever` value, and an unbounded wait is
+`dispatch()`. A timed-out wait leaves any later event pending for the next
+`dispatch()`, and a pending entry never disappears before its callback
+runs, so the two steps cannot lose an event. [P]
+
+`schedule::sleep_for(clock::SteadyClock::Duration)` and
+`schedule::sleep_until(clock::SteadyClock::TimePoint)` park the calling
+task for time only: no watcher, no callback, and an already-expired deadline
+returns immediately. Both bounded waits and sleeps join the scheduler's
+deadline-ordered sleeper list; an unbounded `dispatch()` park does not. An
+event post wakes a watcher wait immediately and unlinks its deadline;
+expiry is detected in the scheduler's switch path, not in the tick ISR. [P]
+
 The watcher lock is a short interrupt-disable critical section supplied by
 `WaitPort`, because providers post from ISRs. The watcher never calls a
 callback under the lock. Registrations are made during startup or from the
@@ -336,12 +421,15 @@ startup configuration error. [P]
 
 #### 1.3.3 CPU and RAM statistics
 
-CPU usage is sampled by the scheduler from the 1 ms SysTick interrupt. A tick
+CPU usage is sampled by the scheduler in the tick entry that the SysTick ISR
+calls every 1 ms with the raw `EXC_RETURN` captured at handler entry. A tick
 counts as idle only when it interrupts thread mode while the idle task is the
-current task; the exception return value tells thread mode from a nested
-handler, so time spent in interrupt handlers counts as busy. The scheduler
-keeps a sliding window of 1000 ticks and publishes `cpu_usage` in per-mille,
-one tenth of a percent, for the consoles. [P]
+current task and the idle loop has started; `EXC_RETURN` bit 2 tells thread
+mode from a nested handler, so time spent in interrupt handlers counts as
+busy, and until the idle loop starts every tick counts as busy, so the
+statistic reads 100% throughout the boot sequence. The
+scheduler keeps a sliding window of 1000 ticks and publishes `cpu_usage` in
+per-mille, one tenth of a percent, for the consoles. [P]
 
 RAM usage comes from link-time and runtime sources:
 
@@ -351,22 +439,23 @@ RAM usage comes from link-time and runtime sources:
   size tracked by the `base` allocator wrapper around tinyalloc.
 - `ram_stack_peak` is the sum of the stack high-water marks of all task stacks
   and the MSP stack. Each stack is filled with a pattern when its task is
-  created and the deepest untouched word is found by scanning on read; the sum
-  is an upper bound because the peaks occur at different times. For a task
-  that can use the FPU, the lazy-stacking reservation can hide up to 72 bytes
-  from the scan; the `control` task's budget adds that margin
-  (Section 1.2.1).
+  created; the interrupt stack and the idle stack are painted by
+  `platform::start` before interrupts are enabled, and the deepest untouched
+  word is found by scanning on read; the sum is an upper bound because the
+  peaks occur at different times. For a task that can use the FPU, the
+  lazy-stacking reservation can hide up to 72 bytes from the scan; the
+  `control` task's budget adds that margin (Section 1.2.1).
 - `ram_used` is `ram_static + ram_heap_used`. The reserved stack area is part
   of `.bss` and is already counted there, so the peak is reported separately
   and is not added again.
 - `ram_total` is the SRAM size from the linker, 16384 bytes on this part.
 
 `schedule` owns the CPU sample and publishes it as
-`schedule::cpu_usage_permille()`. `schedule` also paints each task stack when
-the task is created and registers every stack range, including the MSP range,
-with `base`; `base::ram_stats()` scans the registered ranges and returns all
-RAM fields as one `RamStats`. Neither value is part of the published
-`SystemStatus` snapshot.
+`schedule::cpu_usage_permille()`. `schedule` paints each task stack when the
+task is created and registers every stack range with `base`: the MSP range, the
+idle stack, which the boot context already occupies, and every task stack;
+`base::ram_stats()` scans the registered ranges and returns all RAM fields as
+one `RamStats`. Neither value is part of the published `SystemStatus` snapshot.
 
 The console reads the statistics without a lock. The CPU value is a single
 aligned word; the RAM values are recomputed from current counters and linker
@@ -378,27 +467,54 @@ stale while an ISR is using the MSP stack. [P]
 | Source | ISR action | Deferred action |
 | --- | --- | --- |
 | PA15 EXTI, both edges | On low: force all EN high and PWM duty 0; set an atomic undervoltage flag; post event | Recorder debounces, owns the gate and blocks writes; fan and control stop |
-| SysTick | Increment time base; wake expired sleepers | Scheduler decides |
-| PWM timers | Update/compare events if needed | Fan task handles ramps |
+| SysTick | Increment the 64-bit tick counter; call the scheduler tick entry with `EXC_RETURN` | Tick entry samples CPU usage and pends PendSV; the switch path wakes expired sleepers |
+| PWM timers | No interrupt; the `fan` task writes compare values synchronously | Fan task handles ramps |
 | FG capture timers | Capture period; on overflow/timeout mark stale | Fan task computes RPM and runs the speed loop |
 | USART DMA TX/RX | Complete/IDLE; post console event | Console task parses and formats |
 | FMC | Operation complete (`ENDF`); post recorder event | Recorder task continues the write sequence |
 | FWDGT | No interrupt; reset on timeout | Startup detects reset cause |
+
+Interrupt priorities, 0 is the highest: [C]
+
+| Priority | Interrupt |
+| --- | --- |
+| 0 | PA15 EXTI (`EXTI4_15`) |
+| 1 | SysTick |
+| 2 | FMC (`ENDF`, shared with the FMC error flags) |
+| 3 | FG capture and overflow (`TIMER2`, `TIMER13`) |
+| 4 | USART0/1 DMA (TX complete, RX IDLE) |
+| 15 | PendSV, the lowest |
+
+The part implements the upper four priority bits. `AIRCR.PRIGROUP` keeps its
+reset value, which leaves all implemented bits in the preemption field, so the
+ordering is strict with no subpriorities; each driver programs its IRQ
+priority from a named constant in this table and priorities never change at
+runtime. PA15 preempts every other handler; only the 1-wire bit critical
+sections mask it, for at most 100 us (OI-38). PendSV is the lowest exception
+so a context switch never preempts any handler.
 
 DMA is used only for the two USART consoles. PWM, FG capture and all other
 timers/counters use interrupts. No timer uses DMA.
 
 Every device interrupt in the table posts its deferral through the owning
 service's `IWatched` part; the task runs the work in a `Watcher` callback.
-There is no second notification path from device interrupts to tasks. SysTick
-feeds the scheduler time base, which wakes sleepers.
+There is no second notification path from device interrupts to tasks. The
+SysTick tick entry paces the scheduler deadlines; the PendSV switch path wakes
+expired sleepers against `clock::SteadyClock::now()`. No ISR writes a log
+entry, and neither does the CPU fault routine of Section 1.4.1; the owning
+task logs the event after it wakes.
 
 The PA15 ISR is the one exception among the maskable interrupts to the "ISR
-only posts" rule because fan power must be cut before any task can run. If
-board testing shows that flash erase/program stalls instruction fetch long
-enough to delay the ISR, the vector table and the PA15 ISR plus its EN/PWM
-register writes must be relocated to SRAM. This is an open verification
-item. [O]
+only posts" rule because fan power must be cut before any task can run. It is
+an ordinary flash-resident handler. While an FMC erase or program is in
+progress no code runs at all, so the edge stays pending and the handler runs
+as soon as the operation completes, within one page erase plus the program
+that follows it (322 ms worst case). Outside an FMC operation the delay is
+the normal interrupt latency. Cutting the fans after the freeze is
+acceptable: on a real power loss the fan bus collapses within a few
+milliseconds and stops the fans by itself, and on a sag they run below spec
+for at most one operation. The hardware-in-loop test confirms the timing and
+the hold-up (Section 6). [C]
 
 #### 1.4.1 CPU execution faults
 
@@ -406,11 +522,13 @@ CPU execution faults are fatal and never return to the interrupted code. They
 do not post an event, and the `fault` task cannot recover them.
 
 - The configurable fault handlers are enabled (`SCB->SHCSR` MEMFAULTENA,
-  BUSFAULTENA and USGFAULTENA), so undefined instructions, memory access
-  errors and similar synchronous faults trap to the precise UsageFault,
+  BUSFAULTENA and USGFAULTENA) by `platform::init()` at the start of `main`,
+  before the first driver or task starts. Undefined instructions, memory
+  access errors and similar synchronous faults trap to the precise UsageFault,
   MemManage or BusFault vector. Faults that cannot be attributed, and faults
-  taken while a configurable handler is disabled, escalate to HardFault. [P]
-- All four vectors branch to one fatal routine. It masks interrupts
+  taken while a configurable handler is disabled, escalate to HardFault. [C]
+- All four vectors branch to the abnormal reboot
+  `platform::reboot_abnormal()` (Section 4). It masks interrupts
   (`CPSID i`), then reads `DHCSR.C_DEBUGEN`:
   - Debugger attached: execute `BKPT #0` in a loop. The debugger halts at the
     fault point. The handler does not modify the stacked exception frame or
@@ -418,18 +536,38 @@ do not post an event, and the `fault` task cannot recover them.
     so the debugger can read the faulting PC, LR, xPSR and the exact cause.
     If the debugger resumes, the next `BKPT` stops it again; execution never
     continues past the fault.
-  - No debugger: write `AIRCR` with `VECTKEY` and `SYSRESETREQ`, then spin.
-    The MCU resets immediately; the EN pins return to high-Z at reset, so all
-    fans turn off. This is a direct reset request, not a watchdog timeout. A
-    fault that persists repeats this reset loop with the fans off after every
-    reset.
-- The fatal routine uses only core registers. It calls no driver, allocator,
-  watcher, lock or console code and does not depend on the scheduler.
-- `DBG_CTL0.FWDGT_HOLD` (bit 8) is set during early startup so FWDGT freezes
+  - No debugger: restore the pin states first — drive every output latch
+    high and clear every GPIO port to its power-on configuration with
+    register writes only, skipping any port whose clock gate in `RCU_APB2EN`
+    is still closed, so the path is safe before `gpio::init()` has run. Then
+    write the retained marker, write `AIRCR` with `VECTKEY` and
+    `SYSRESETREQ`, and spin. The MCU resets immediately and all fans turn
+    off. This is a direct reset request, not a watchdog timeout. A fault that
+    persists repeats this reset loop with the fans off after every reset.
+- The abnormal reboot uses only core registers. It calls no driver,
+  allocator, watcher, lock or console code and does not depend on the
+  scheduler.
+- `DBG_CTL0.FWDGT_HOLD` (bit 8) is set by `platform::init()` so FWDGT freezes
   while a debugger has the core halted; otherwise a debug session would be
-  reset after the watchdog timeout. The bit resets only on power-on. [P]
-- A fault reset is reported as a software reset by the reset-cause flags. A
-  retained-RAM marker to report it after boot is open (OI-40). [O]
+  reset after the watchdog timeout. The bit resets only on power-on. [C]
+- A fault reset sets the same software-reset flag as `reboot`, so the
+  abnormal reboot leaves a retained-RAM marker before `SYSRESETREQ`: a magic
+  word, its complement, `CFSR`, `HFSR` and the stacked PC, in a `.noinit`
+  block outside `.bss`, completed with `DSB`. Startup reads it before anything
+  can overwrite it, reports `reset_cause = fault` and the recorded status
+  through `platform::reset_info()`, then clears the marker. The
+  magic/complement pair cannot match power-on garbage. The debugger path
+  writes no marker; the live core registers serve the debugger instead. [C]
+- Both reboot kinds mask interrupts and restore the pin states before the
+  reset; they differ in what runs first. The normal reboot is provided by
+  the scheduler: `schedule::reboot()` (Sections 1.5 and 1.7) retires every
+  task and `main` then runs the global destructors before the terminal
+  `platform::reboot()` restores the pins and requests `SYSRESETREQ`; it is
+  reported as `software`. The abnormal `platform::reboot_abnormal()` is
+  register-only, runs from any context even before `platform::init()`,
+  writes the marker with the given status and is reported as `fault`. The
+  HXTAL timeout in `platform::init()` takes the abnormal path with zeroed
+  status.
 
 ### 1.5 Task decomposition
 
@@ -448,6 +586,37 @@ and stack-usage reports are available.
 | `console` | 7 | USART DMA/IDLE events | Line parsing, command execution, status formatting |
 | `idle` | 8 | Always ready | Loop executing WFI only |
 
+Every task except `idle` is registered by its owning module in that module's
+`init`: `controller` registers `fault` and `control`, `recorder` registers
+`recorder`, `1wire` registers `1wire`, `fan_control` registers `fan`, `led`
+registers `led` and `console` registers `console`. A registration only
+records the entry, priority and stack size; the task becomes ready only when
+`schedule::start_tasks()` starts the registered set at the end of the boot
+sequence (Section 1.7). `idle` is the boot context and is never registered.
+Every worker task additionally watches the scheduler-owned exit service, so
+a normal shutdown (Section 1.7) reaches it like a regular event. [C]
+
+A task that serves other tasks retires only when nobody can call it any
+more. Every task-serviced module creates its interface objects in its
+`init`, keeps each in a module-private `base::SharedPtr` and hands out
+copies through plain getters — `base::SharedPtr<IFan> get_fan(U32 index)`,
+`base::SharedPtr<ITempSensor> get_env_temp_sensor()` — and every operation
+of the service is a member of the interface class. A consumer obtains the
+pointers it needs when its task begins and keeps the copies as part of its
+entry's state, so they are released when the entry returns.
+Under shutdown the provider drops its private pointers and keeps
+dispatching until every interface object it created has been destroyed;
+the last release destroys the object, and its destructor posts the
+provider's `Released` event. Only then does the provider perform its
+shutdown action in its own context and return. Consumers acquire their
+copies before any shutdown can start, so none can appear late and block a
+provider indefinitely. The reference count is atomic; every release
+happens in a task context. Every call goes through a held copy, and no raw
+pointer or reference to an interface object is kept, so a destroyed
+interface object cannot be entered again: the ordering needs no liveness
+flag, lock or extra arbitration, and a consumer that has dropped its
+pointers is permanently done with the service. [C]
+
 The CPU fault vectors are fatal and never post: with a debugger attached they
 halt at the fault point, otherwise they reset the MCU (Section 1.4.1). All
 other exceptions and interrupt events post to their owning task; the `fault`
@@ -462,6 +631,10 @@ instructions (Section 1.2.1). The DS18B20 protocol runs there as well; the
 `1wire` task only moves bytes and reports completion, and the gaps between
 bytes have no timing limit, so reusing the caller's watcher costs nothing.
 
+The `log` module has no task of its own. A log call copies one entry in the
+calling task's context under a short critical section, and the `console` task
+reads a snapshot in its own context. No ISR and no fault routine logs.
+
 The scheduler must handle equal-priority tasks deterministically. The exact
 policy (FIFO or round-robin within a priority) is open. [O]
 
@@ -472,30 +645,32 @@ While factory mode is active, the `fan` task hands the fan outputs to the
 
 | Module | Responsibility | Depends on |
 | --- | --- | --- |
-| `platform` | Startup assembly, vector table, `.data`/`.bss`, FPU enable, `main` call; register definitions, MCU initialization, reset-cause decoding, CPU fault trapping (Section 1.4.1) | linker script |
-| `clock` | HXTAL, PLL, AHB/APB prescalers, peripheral clocks | platform |
+| `platform` | Startup assembly, vector table, `.data`/`.bss`, FPU enable, the C-linkage power-on entry `platform::start`, the interrupt and idle stacks, `main` call; register definitions, the compile-time clock plan (`Clk`, `make_clocks`, `CPU_HZ`, wait-state table) and the switch in `platform::init` (fault enables, debug watchdog hold, HXTAL start with timeout, PLL, wait states, prescalers), the normal `platform::reboot` and the abnormal `platform::reboot_abnormal` shared by the fault vectors and startup failures, reset-cause decoding including the retained fault marker, CPU fault trapping (Section 1.4.1) | linker script, `base` types |
+| `clock` | SysTick at 1 ms and its vector stub that captures `EXC_RETURN`, the 64-bit tick counter behind `SteadyClock`, the tick-entry registration point and `clock::SteadyClock` itself (the `Duration = Milliseconds` and `TimePoint = TimePoint<Duration>` aliases and a coherent `now()` in every context); no task, no PendSV, no peripheral gates | platform, base |
 | `gpio` | Pin mode, output latch, EXTI configuration | platform |
-| `timer` | PWM, capture, timeouts, SysTick support | platform, clock |
-| `uart` | USART0/1, DMA TX/RX; store buffers come from `base` | platform, clock, gpio, base |
-| `1wire` | Bit-banged 1-wire master, reset/presence, read/write bits, event posting | gpio, timer, base |
-| `sensors` | DS18B20 protocol: enumeration, conversion, CRC8, consensus, filtering; runs in the `control` task | 1wire, base |
-| `fan_control` | EN/PWM/FG channel driver, per-fan speed loop, ramps, self-test support | gpio, timer, base |
-| `led` | READY/FAULT patterns | gpio, timer |
-| `console` | Command parser, status formatting, write-lock client | uart, controller, recorder, base |
-| `recorder` | Undervoltage supervisor; record/block/cluster/superblock layout, write and recovery | flashrom, base |
+| `timer` | PWM (TIMER0/1/15), FG capture (TIMER2/13) | platform |
+| `uart` | USART0/1, DMA TX/RX; store buffers come from `base` | platform, gpio, base |
+| `1wire` | Bit-banged 1-wire master; owns the free-running TIMER16 at 1 MHz for its microsecond delays; reset/presence, read/write bits, event posting | gpio, platform, base, schedule |
+| `sensors` | DS18B20 protocol: enumeration, conversion, CRC8, consensus, filtering; runs in the `control` task | 1wire, log, base |
+| `fan_control` | EN/PWM/FG channel driver, per-fan speed loop, ramps, self-test support, the `IFan` interface objects and the channel cut at task retirement | gpio, timer, log, base, schedule |
+| `led` | READY/FAULT patterns | gpio, timer, schedule |
+| `console` | Command parser, status formatting, write-lock client | uart, controller, recorder, log, base, schedule |
+| `recorder` | Undervoltage supervisor; record/block/cluster/superblock layout, write and recovery | flashrom, log, base, schedule |
 | `flashrom` | FMC page erase/program, `ENDIE` interrupt, status | platform |
-| `controller` | System state, fault arbitration, temperature control, self-test and factory sequencing, parameter manager (staging, validation, published snapshot) | sensors, fan_control, recorder, led, base |
-| `schedule` | Tasks, time base, critical sections, `WaitPort` implementation, stack painting and CPU usage statistics | platform, base |
-| `base` | Async wait framework (`IWatched`/`Watcher`/`WaitPort`), containers, ring buffers, allocator wrapper, smart pointers, utility code, RAM statistics | 3rdparty/tinyalloc |
+| `controller` | System state, fault arbitration, temperature control, self-test and factory sequencing, parameter manager (staging, validation, published snapshot) | sensors, fan_control, recorder, led, log, base, schedule, clock |
+| `schedule` | Scheduler core: task registration and `start_tasks`, task control blocks and stacks, ready selection, the exit service (`IWatched`), the normal reboot `schedule::reboot()` and task retirement, the idle task and its WFI loop with the shutdown return, tick entry, deadline-ordered sleeper list, `WaitPort` implementation and task sleep, critical sections, stack painting and CPU usage statistics | platform, clock, base |
+| `log` | Leveled log ring in RAM: fixed-size entries, bounded formatting, snapshot read-out for the console; no persistence | schedule, clock, base |
+| `base` | The fixed-width type aliases (`U8`-`U64`, `S8`-`S64`, `F32`, `F64`) and `Byte`, the freestanding equivalent of `std::byte` (a scoped enumeration over `unsigned char` with the standard bitwise and shift operators and `to_integer`; Section 1.2.1), the minimal freestanding chrono (`Duration`/`TimePoint` templates, the `Seconds`/`Milliseconds`/`Microseconds` aliases, exact `duration_cast`, wrapped-difference comparison), the async wait framework (`IWatched`/`Watcher`/`WaitPort`), containers, ring buffers, allocator wrapper, smart pointers, utility code, RAM statistics | 3rdparty/tinyalloc |
 | `3rdparty/tinyalloc` | C11 heap allocator, used only inside `base` | none |
 
 The wait framework lives in `base`: a service inherits `IWatched` and posts
 from its interrupt or worker path, while its buffers, control blocks and
 other state stay in the owning module. A task waits through
 `Watcher::dispatch()`, which reaches `schedule` only through the `WaitPort`
-interface (Section 1.3.2), so a driver that raises events includes `base`
-and never `schedule`. Only services with latency raise events; a
-register-level driver returns its result directly.
+interface (Section 1.3.2), so a driver that only raises events includes `base`
+and never `schedule`, while a module that owns a worker task registers it in
+its `init` and includes `schedule` as well (Section 1.5). Only services with
+latency raise events; a register-level driver returns its result directly.
 
 The existing placeholder directories `shedule` and `start` should be
 renamed to `schedule` and merged into `platform` before implementation. [P]
@@ -510,6 +685,12 @@ Header and source layout: [C]
 - `firmware/source/<module>/*.cpp` contains out-of-line implementations.
 - Startup and low-level assembly lives in `.S` files under `source/platform`
   and the relevant low-level module.
+- `firmware/source/main.cpp` is the power-on orchestration. It belongs to no
+  module: it runs the global constructors, calls the module initializers in
+  the order of Section 1.7, calls `schedule::start_tasks()` as the last boot
+  step, enters `schedule::idle_task()` and, when a normal shutdown returns
+  from it, walks `.fini_array` in reverse order and calls
+  `platform::reboot()`.
 - `base` and the third-party wrapper follow the same split.
 
 This matches the project rule that declarations go in `.h` and implementations
@@ -522,45 +703,120 @@ follows `AGENTS.md`: `snake_case` functions/variables, `UpperCamelCase` types,
 `@brief`, `@param`, `@return` and `@note` where caller requirements (locking,
 call order, pointer lifetime) or units need to be stated.
 
+Initialization convention: a module's one-shot initialization function is
+named `init` and lives in the module namespace, `<module>::init()`; `main`
+calls them in the order of Section 1.7. A module without one-shot
+configuration has no `init`. Each module enables its own peripheral clock
+gates in its `init`: `gpio` the port and AFIO gates, `timer` its timers,
+`1wire` TIMER16, `uart` the USART and DMA gates, `flashrom` the FMC gate. A
+module that owns a worker task registers it in the same `init` through
+`schedule::register_task(...)`; a registration only records the task
+(Section 1.5). `platform::init` programs only the clock tree and opens no
+peripheral gate. [C]
+
 ### 1.7 Startup sequence
 
 1. Reset. All EN pins are high-Z and all PWM pins are high-Z. The P-FETs are
    off, but the fan PWM inputs are pulled to 100%.
-2. Startup assembly configures the main stack, copies `.data`, zeroes `.bss`,
-   enables the FPU (`SCB->CPACR` CP10/CP11 full access, `FPCCR.ASPEN|LSPEN`,
-   then `DSB`/`ISB`) and calls `main`. Whitelisted code may then execute VFP
-   instructions; the check in Section 1.2.1 keeps every other source integer.
-3. Early platform initialization: clock tree, then GPIO. Before any pin is
-   switched to output mode, set the EN output latches high and the PWM output
-   latches low. Then configure the pins as outputs. This prevents a glitch that
-   could enable a fan at 100%. Also set `DBG_CTL0.FWDGT_HOLD` so the watchdog
-   freezes when a debugger halts the core (Section 1.4.1). [P]
-4. Initialize the LEDs. READY starts blinking because the power state is not
+2. The vector-table reset entry points directly at the C-linkage power-on
+   entry `start`; there is no separate `Reset_Handler`. `start` is startup
+   assembly in `source/platform/start.S` and keeps the initial MSP at the top
+   of SRAM as the interrupt stack. It copies `.data`, zeroes `.bss`, enables
+   the FPU (`SCB->CPACR` CP10/CP11 full access, `FPCCR.ASPEN|LSPEN`, then
+   `DSB`/`ISB`) and paints the interrupt stack and the idle stack. Until it
+   switches stacks it uses registers only, so the painting does not clobber a
+   frame of its own. Its last steps point PSP at the 8-byte aligned top of the
+   idle stack, switch thread mode to it (`CONTROL.SPSEL`) and call `main`.
+   `main` runs on the idle stack from its first instruction; exceptions keep
+   using MSP. Everything before `main` is assembly; whitelisted code may then
+   execute VFP instructions; the check in Section 1.2.1 keeps every other
+   source integer.
+3. `main` runs the global constructors (the `.init_array` walk; the table
+   can hold global objects such as smart pointers) and then the early
+   sequence. `platform::init()` enables the configurable fault handlers and
+   sets `DBG_CTL0.FWDGT_HOLD` so the watchdog freezes when a debugger halts
+   the core (Section 1.4.1). It then starts HXTAL and takes the abnormal
+   reboot when it does not stabilize within 20 ms (`BKPT` halt with a
+   debugger attached, `SYSRESETREQ` otherwise), enables the FMC gate, writes
+   the flash wait-state table, programs the PLL, switches the core to
+   84 MHz, waits for the switch and sets the AHB/APB prescalers
+   (Section 2.1). The clock plan is compile time and no peripheral gate is
+   opened. Then `clock::init()` programs SysTick from `CPU_HZ` and starts the
+   1 ms tick. Then `schedule::init()` registers the tick entry and makes the
+   boot context the idle task; no ready task exists yet, and between
+   `clock::init()` and this registration the ISR counts only. Many modules
+   need scheduling for their blocking waits, so the rest of the boot sequence
+   runs from this point with the scheduler up, in the same context and on the
+   same stack. [C]
+4. `gpio::init()`: before any pin is switched to output mode, set the EN
+   output latches high and the PWM output latches low, then configure the
+   pins as outputs. This prevents a glitch that could enable a fan at
+   100%. [C]
+5. Initialize the LEDs. READY starts blinking because the power state is not
    confirmed yet.
-5. Initialize the undervoltage EXTI and the system timer; the `recorder`
-   supervisor takes over the gate.
-6. Startup gate: the `recorder` supervisor treats the board as undervoltage
-   until `POWER_LOW` has been continuously high for the gate period. The
-   undervoltage-recovery gate is `T_recover = T_charge + 500 ms`, about
-   600 ms [C]; the cold power-on gate is 600 ms proposed [P]. If it is low,
-   keep all fans off and keep READY blinking. Any low level restarts the
-   timer. This is a blocking startup step: do not initialize the remaining
+6. Initialize the undervoltage EXTI. The startup gate is polled from the boot
+   sequence: it waits in 1 ms `schedule::sleep_for` steps, keeps toggling
+   READY, and any low level of `POWER_LOW` restarts the gate.
+   The `recorder` supervisor owns the gate once the recorder task runs. The
+   time base has run since step 3. [P]
+7. Startup gate: treat the board as undervoltage until `POWER_LOW` has been
+   continuously high for the gate period. The undervoltage-recovery gate is
+   `T_recover = T_charge + 500 ms`, about 600 ms [C]; the cold power-on gate
+   is 600 ms proposed [P]. If it is low, keep all fans off and keep READY
+   blinking. This is a blocking startup step: do not initialize the remaining
    peripherals or start the self-test before it passes.
-7. Initialize the timers, UARTs, 1-wire buses and flash recorder. The consoles
+8. Initialize the timers, UARTs, 1-wire buses and flash recorder. The consoles
    are initialized at the driver level but the command service remains
-   disabled.
-8. Load the newest valid parameter record. If none is valid, use build
+   disabled. Write one `boot` log entry with the reset cause.
+9. Load the newest valid parameter record. If none is valid, use build
    defaults and raise a warning.
-9. Run the automatic self-test. All fans are off at this point. The test follows
-   the sequential procedure in Section 2.8.
-10. If the self-test passes or only warns, mark the system ready, make the
-    consoles available, enable the watchdog and enter the control loop. If it
-    fails severely, keep the fans at `Full`, light FAULT solid, make the
-    consoles available, enable the watchdog, and remain in the fault state.
-11. If undervoltage occurs at any point, abort the current operation, cut all
+10. Run the automatic self-test. All fans are off at this point. The test
+    follows the sequential procedure in Section 2.8.
+11. If the self-test passed or only warned, mark the system ready and make
+    the consoles available; if it failed severely, keep the fans at `Full`,
+    light FAULT solid and remain in the fault state. Enable the watchdog.
+12. Mask interrupts (`PRIMASK`) and call `schedule::start_tasks()`: it
+    paints the stacks of the registered tasks, marks the whole set ready and
+    pends the first switch. Unmask; the pending PendSV is taken immediately,
+    so no interrupt can observe or preempt a partially started task set.
+    `main` then enters `schedule::idle_task()`, the WFI loop. It returns
+    only after a normal shutdown has retired every task (the shutdown
+    paragraph below). Until this point a pended switch selected the idle
+    task itself and changed nothing.
+13. If undervoltage occurs at any point, abort the current operation, cut all
     fans, and return to the gate state after release. The 600 ms release wait
     satisfies the gate; do not wait twice. Do not resume the previous speed or
     the interrupted self-test.
+
+After step 12 the orchestration is complete. The boot context has been the
+idle task since step 3; the switch pended in step 12 lets the ready tasks
+enter, and when idle is selected again the boot context resumes only to drop
+into the idle loop (`WFI`, Section 1.3). `main` returns only through a
+normal shutdown and never on its own.
+
+A normal shutdown is provided by the scheduler; the `reboot` command is its
+only software trigger. `schedule::reboot()` sets the shutdown state, posts
+the exit service — a scheduler-owned `IWatched` that every task watches —
+and wakes every sleeper with an immediate expiry, so no task waits out its
+delay. It returns to its caller, and the calling task, like every other
+task, acts on the shutdown at its next wait or loop check and returns from
+its entry. A provider task does not retire while a consumer still holds an
+interface pointer; it drops its own pointers and waits until every
+interface object it created has been destroyed. The last release destroys
+the object and its destructor posts the provider's `Released` event
+(Section 1.5). `fan_control` cuts the fans at that point — after
+`control` has returned and dropped its `IFan` pointers — by driving the
+five EN latches high and the PWM latches low; the destroyed objects are
+the only route into the service, so no call can race the cut.
+`schedule` retires each task
+as it exits; when the last registered task has been retired, the idle loop
+masks interrupts (`PRIMASK`) and returns from `schedule::idle_task()`.
+`main` then walks
+`.fini_array` in reverse order (the global destructors), and
+`platform::reboot()` performs the terminal register work: every output
+latch high, every port back to its power-on configuration,
+`AIRCR.SYSRESETREQ`. The watchdog stays armed until the reset, so a task
+that never exits cannot stall the shutdown.
 
 ### 1.8 Fault model and priority
 
@@ -606,14 +862,16 @@ Fault details:
 | Item | Value |
 | --- | --- |
 | HXTAL | 8 MHz, supplied by CMake through `configure_file` |
-| PLL | 8 MHz / 2 x 21 = 84 MHz, chosen by `make_clocks` |
+| PLL | 8 MHz / 2 x 21 = 84 MHz, from the platform clock plan |
 | AHB | 84 MHz |
 | APB1 | 42 MHz maximum |
 | APB2 | 84 MHz |
 | Timer clock | 84 MHz when the APB prescaler is greater than 1 and the timer clock doubler is active |
 | SysTick | 1 ms = 84,000 core clocks |
+| Uptime | `clock::SteadyClock` over a 64-bit SysTick tick count, 1 ms per serviced tick; Sleep loses nothing; an FMC stall pauses the count by decision |
 | PWM | 25 kHz = 84 MHz / 3360; `PSC = 0`, `ARR = 3359` |
 | FG capture | 100 kHz = 84 MHz / 840; `PSC = 839`; 10 us resolution; 16-bit period up to 655 ms |
+| 1-wire timer | TIMER16 free-running at 1 MHz (`PSC = 83`), 16-bit, wraps every 65.5 ms, no interrupt |
 | Console | 115200 8N1 [C] |
 
 The crystal frequency is a build input, not a source literal. CMake substitutes
@@ -630,37 +888,44 @@ compile-time constant computed from the layer above:
 | Crystal | `HXTAL_HZ` from the generated header |
 | PLL and core | PLL divider, multiplier and register encoding; `CPU_HZ` |
 | Bus clocks | AHB, APB1, APB2 and the timer clocks, within the 84/42 MHz limits |
-| Peripherals | SysTick reload, PWM `ARR`, FG capture `PSC`, USART divisors, DWT cycle counts, FMC wait states |
+| Peripherals | SysTick reload, PWM `ARR`, FG capture `PSC`, TIMER16 prescaler, USART divisors, FMC wait states |
 
 ```cpp
+// platform: the only clock plan
 #include <board_config.h> // generated by CMake; defines HXTAL_HZ
 
-inline constexpr uint32_t CPU_TARGET_HZ = 84'000'000;
+inline constexpr U32 CPU_TARGET_HZ = 84'000'000;
 inline constexpr Clocks   Clk = make_clocks(HXTAL_HZ, CPU_TARGET_HZ);
+inline constexpr U32 CPU_HZ = Clk.cpu_hz;
+inline constexpr U32 FMC_WAIT_STATES = flash_wait_states(CPU_HZ);
 
-inline constexpr uint32_t SYSTICK_RELOAD = Clk.ahb_hz / SYSTICK_HZ - 1;
-inline constexpr uint32_t PWM_ARR        = Clk.timer0_hz / PWM_HZ - 1;
-inline constexpr uint32_t FG_PSC         = Clk.timer2_hz / FG_SAMPLE_HZ - 1;
-inline constexpr uint32_t FMC_WAIT_STATES = flash_wait_states(Clk.ahb_hz);
+// each module derives its own values from the plan, in its own header
+inline constexpr U32 SYSTICK_RELOAD = CPU_HZ / SYSTICK_HZ - 1;          // clock
+inline constexpr U32 PWM_ARR        = Clk.timer0_hz / PWM_HZ - 1;       // timer
+inline constexpr U32 FG_PSC         = Clk.timer2_hz / FG_SAMPLE_HZ - 1; // timer
+inline constexpr U32 TIMER16_PSC    = Clk.timer16_hz / WIRE_HZ - 1;     // 1wire
 
 static_assert(Clk.cpu_hz == CPU_TARGET_HZ);
 static_assert(Clk.apb1_hz <= 42'000'000);
-static_assert(Clk.ahb_hz % SYSTICK_HZ == 0);
+static_assert(CPU_HZ % SYSTICK_HZ == 0);
 static_assert(Clk.timer0_hz % PWM_HZ == 0);
 static_assert(Clk.timer2_hz % FG_SAMPLE_HZ == 0);
+static_assert(Clk.timer16_hz % WIRE_HZ == 0);
 static_assert(SYSTICK_RELOAD <= 0xFFFFFF);
 static_assert(PWM_ARR <= 0xFFFF);
 static_assert(FG_PSC <= 0xFFFF);
+static_assert(TIMER16_PSC <= 0xFFFF);
 ```
 
 `HXTAL_HZ` comes from the generated header and `CPU_TARGET_HZ` is the only
 core-clock literal in the source; the peripheral rates (`SYSTICK_HZ`,
-`PWM_HZ`, `FG_SAMPLE_HZ`, `CONSOLE_BAUD`) are named constants. `make_clocks`
-selects the PLL fields and the bus prescalers, computes the timer clocks and
-rejects an inexact or unsupported combination at compile time. Every later
-value follows from `Clk`: timer reloads, USART baud divisors, DWT delay
-counts and the FMC wait-state table lookup. No wait-state, divider or reload
-literal appears at the point of use.
+`PWM_HZ`, `FG_SAMPLE_HZ`, `WIRE_HZ`, `CONSOLE_BAUD`) are named constants.
+`make_clocks` selects the PLL fields and the bus prescalers, computes the
+timer clocks and rejects an inexact or unsupported combination at compile
+time. The plan lives in `platform`, which also owns the wait-state table and
+the switch; each module derives its own reload, prescaler or divisor from
+`platform::Clk` in its own header, so `clock` holds no frequency table. No
+wait-state, divider or reload literal appears at the point of use.
 
 The 84 MHz core clock is the 8 MHz HXTAL divided by 2 and multiplied by 21, so
 its relative frequency error is the crystal's; the PLL adds no static
@@ -670,10 +935,50 @@ frequency error. The board crystal is X1, YXC `X32258MOB4SI` (YSX321SL series):
 0.6-1.2 ns. The internal IRC8M is not used as the system clock, so the time
 base has no RC drift. [C]
 
+The uptime is a 64-bit SysTick tick counter behind `clock::SteadyClock`: the
+ISR increments it and calls the scheduler tick entry. `SteadyClock` is the
+module's only time interface: its `Duration` is `base::chrono::Milliseconds`
+(signed 64-bit, 1 ms per count) and its `TimePoint` is
+`base::chrono::TimePoint<base::chrono::Milliseconds>`, a count since the
+epoch; `clock::init()` and `clock::set_tick_entry()` remain boot and
+scheduler plumbing, not time queries. The microsecond aliases serve `1wire`
+and `fan_control`; no microsecond value reaches the clock or the scheduler.
+Sleep loses nothing, because SysTick keeps running and wakes the
+core every millisecond. An FMC erase or program freezes the core: the tick
+cannot be serviced, one pending tick is taken at completion, and the frozen
+interval is not counted. The uptime is therefore scheduler time that pauses
+during an FMC operation; every deadline expires late by the frozen interval,
+never early, so the physical minimum waits stay conservative (requirements
+NFR-016). The lost time is bounded by one 322 ms operation and accumulates
+only when the recorder writes. The epoch is the start of the tick in
+`clock::init()`, a few milliseconds after reset; the long-term error outside
+the frozen intervals is the crystal's +/-20 ppm. Sleep deadlines evaluate
+against the same value. [C]
+
+The counter is a plain modulo-2^64 counter and wraps after about 5.8 x 10^8
+years. `base::chrono` keeps the millisecond epoch count in a signed 64-bit
+field and computes point arithmetic and comparisons modulo 2^64, so a
+comparison is the wrapped-difference test of Section 1.3.2 and the wrap
+needs no handling by construction; no raw value is a special marker. The console
+casts the epoch count to `U64` only when it renders a `status` or `log`
+timestamp; nothing else handles raw milliseconds. The value lives as two
+`volatile U32` halves: the ISR increments the low word and carries into the
+high word under a short PRIMASK section, so even a priority-0 handler can
+never observe the pair between the two stores, and readers sample high, low
+and high again and retry when the high word changed — a normal tick leaves
+the high word untouched, so the loop runs once except on the wrap tick.
+`SteadyClock::now()` is therefore coherent in every context without
+disabling interrupts. The tick entry receives the raw `EXC_RETURN` captured
+by the two-instruction SysTick vector stub (`mov r0, lr; b`); the scheduler
+tests bit 2. Until `schedule::init()` registers an entry, the ISR counts
+only. [C]
+
 Flash wait states are verified on the board: the datasheet claims zero wait at
 84 MHz, but do not rely on that without checking the actual device. If the
 device needs a wait state, only the table inside `flash_wait_states` changes;
-no call site is touched. [O]
+no call site is touched. `platform::init` writes the table before the PLL
+switch and orders the write with `DSB`/`ISB` before the core starts fetching
+at 84 MHz, so even the first high-speed fetch already uses it. [O]
 
 ### 2.2 GPIO and safe states
 
@@ -895,12 +1200,14 @@ E_CHECKSUM,checksum mismatch#4D846279
 | `version` | `version` | R | Print firmware version and build information |
 | `status` | `status` | R | Print the system, settings, CPU and RAM statistics, temperature, fan, fault, test, factory and recorder state |
 | `errors` | `errors` | R | Print current active warnings, protections and faults only |
+| `log` | `log {error\|warning\|info\|debug}` | R | Print every retained log entry at or above the given level, oldest first; Section 2.16 |
 | `help` | `help [COMMAND]` | R | Print the command overview, or the syntax of one command |
 | `echo` | `echo {on\|off}` | local | Enable or disable local echo on this console |
 
 `reboot` is accepted without the write lock because it cuts fan power itself.
-It cancels a running test, waits for an in-flight FMC operation to finish,
-flushes the response and resets. [C]
+It cancels a running test, waits for an in-flight FMC operation to finish
+(the recorder task exits only after its blocking call returns), flushes the
+response and starts the normal shutdown. [C]
 
 Every command in this table may carry the optional `#<CRC32>` suffix defined
 in Section 2.3.2; the syntaxes above omit it. [C]
@@ -1014,14 +1321,15 @@ completes. [P]
 While the command is running, the issuing console is logically blocked and its
 write lock is held; the console task still services both UARTs, so the other
 console remains responsive. The other console may use `get`, `status`,
-`errors`, `version`, `help` and `echo`; another write command is rejected with
-`FAILED,E_BUSY` instead of waiting behind the test. Ctrl-C on either console
-cancels the test. A cancel while a fan is in progress emits a `canceled` row
-for that fan and no rows for untested fans. Undervoltage aborts the test,
-emits a `canceled` row with detail `undervoltage` if a fan is in progress, and
-ends the response. If the command cannot start because factory mode, a pending
-factory confirmation, or another test is active, the header is `FAILED` with
-`E_BUSY`; if undervoltage is active, it is `FAILED` with `E_STATE`. [C]
+`errors`, `log`, `version`, `help` and `echo`; another write command is
+rejected with `FAILED,E_BUSY` instead of waiting behind the test. Ctrl-C on
+either console cancels the test. A cancel while a fan is in progress emits a
+`canceled` row for that fan and no rows for untested fans. Undervoltage aborts
+the test, emits a `canceled` row with detail `undervoltage` if a fan is in
+progress, and ends the response. If the command cannot start because factory
+mode, a pending factory confirmation, or another test is active, the header is
+`FAILED` with `E_BUSY`; if undervoltage is active, it is `FAILED` with
+`E_STATE`. [C]
 
 Every test updates the tested channels' fan faults: a pass clears them, a
 warning or severe sets them. A single-channel test updates only that channel
@@ -1058,7 +1366,7 @@ stripped before matching and from the echo. Each answer returns an `OK` or
 `FAILED,E_STATE`. `abort` outside factory mode is `FAILED,E_STATE`. For every
 prompt, only the control console may answer; the `uart0` or `uart1` token names
 the other console whose fixed test string is being checked. Any other console
-may read `status` and `errors` but its answers are rejected with
+may read `status`, `errors` and `log` but its answers are rejected with
 `FAILED,E_BUSY`. `abort` and Ctrl-C are accepted on both consoles. Any other
 input is parsed as a normal command and follows the factory-mode rules. This is
 the only interactive question-and-answer sequence in the console. [P]
@@ -1081,7 +1389,7 @@ unless stated otherwise.
 | `protocol` | Protocol version, currently `1` |
 | `state` | `SafeInit`, `PowerGate`, `Init`, `SelfTest`, `Run`, `FaultFull`, `Undervoltage` or `FactoryTest` |
 | `uptime_ms` | Milliseconds since reset, 64-bit decimal |
-| `reset_cause` | `power_on`, `software`, `watchdog` or `other` |
+| `reset_cause` | `power_on`, `software`, `watchdog`, `fault` or `other` |
 | `cpu_usage` | CPU busy percentage over the last 1 s, one decimal place |
 | `ram_used` | Used SRAM, bytes |
 | `ram_total` | SRAM size, bytes |
@@ -1143,10 +1451,20 @@ identifiers and not a way to locate source code. The command never prints
 history or a cleared condition; with no active condition the body has only the
 column-name row. [C]
 
+`log {error|warning|info|debug}` returns a `time_ms,level,module,message`
+body with one row per retained log entry at or above the requested level,
+oldest first. Levels are ordered `error` > `warning` > `info` > `debug`.
+`time_ms` is the entry's uptime in milliseconds; `module` is a short stable
+token such as `boot`, `power`, `fan`, `sensor`, `control`, `console`,
+`recorder`, `selftest` or `factory`. An invalid or missing level is
+`E_ARGUMENT`; with no matching entry the body has only the column-name row.
+The command takes no write lock and reads a snapshot. The history is volatile
+and every reset clears it; Section 2.16 defines the module. [P]
+
 `version` returns a `key,value` body with `fw_version`, `build_date`,
 `build_id` and `protocol` rows. [P]
 
-`get`, `status`, `errors`, `version` and `help` take no write lock. [C]
+`get`, `status`, `errors`, `log`, `version` and `help` take no write lock. [C]
 
 `help` returns a plain-text body. With no argument it lists every command and
 its syntax on one line each. `help COMMAND` prints the syntax, arguments and
@@ -1157,9 +1475,18 @@ effect of that command. A two-word command is written in full, for example
 persisted; a reset returns both consoles to echo on. They do not take the
 write lock and are available during a test or factory mode. [P]
 
-`reboot` sends its `OK` header, flushes the UART, cuts all fans, returns the
-pins to their power-on state and resets the MCU. Staged values are discarded.
-It is available during a self-test or factory test and cancels them. [P]
+`reboot` sends its `OK` header and flushes the UART, then calls
+`schedule::reboot()`, the normal reboot entry. The scheduler posts its exit
+service; every task — the issuing console included — returns from its entry
+and retires only after the interface objects it created are gone, so
+`fan_control` cuts the five channels when the `fan` task retires; `main`
+runs the global destructors, and `platform::reboot()` drives every output
+latch high so the EN pins turn the P-FETs off before anything floats,
+clears `CTL0`, `CTL1` and `PUD` of every GPIO port so all pins return to
+their power-on state, and requests `AIRCR.SYSRESETREQ`. Staged values are
+discarded. The abnormal reboot (Section 1.4.1) is register-only and never
+flushes the console. The command is available during a self-test or factory
+test and cancels them. [C]
 
 The command set has no manual fan override. `test fan` and `test factory` are
 the only commands that drive fans directly.
@@ -1168,11 +1495,18 @@ the only commands that drive fans directly.
 
 - Two independent buses: CTRL on PB5, ENV on PB6. Each has a 4.7 k pull-up to
   3.3 V on the main board.
-- Bit-banged 1-wire master. Timing is generated from the DWT cycle counter at
-  `Clk.cpu_hz` (11.9 ns per cycle at 84 MHz), and each delay is a compile-time
-  cycle count; the time-base accuracy is the HXTAL's, see Section 2.1. Do not
-  use a TIMER2 capture channel for 1-wire delays; TIMER2 is fully occupied by
-  FG capture.
+- Bit-banged 1-wire master. Timing is generated from the free-running TIMER16
+  at 1 MHz: prescaler one less than the 84 MHz timer clock divided by 1 MHz,
+  period 65536 counts, no interrupt, started once in `1wire::init()` and never
+  reset. Every delay is a compile-time `base::chrono::Microseconds` value
+  scaled to the 1 MHz count and polled as a 16-bit unsigned difference; no
+  single delay or bounded wait exceeds 1 ms, so the 65.5 ms wrap is never
+  ambiguous inside one. The timer keeps counting through Sleep and through
+  an FMC stall, but a stall corrupts the transaction in flight, which the
+  protocol layer catches by CRC and retries. TIMER16
+  belongs to `1wire`; the `timer` module does not touch it. Do not use a
+  TIMER2 capture channel for 1-wire delays; TIMER2 is fully occupied by FG
+  capture.
 - Do not run a whole transaction with interrupts disabled. Protect only each
   timing-critical edge with a bounded critical section of at most 100 us: the
   write-0 low phase, the write-1 low phase, the read-slot low phase plus its
@@ -1182,9 +1516,9 @@ the only commands that drive fans directly.
   verified on the bench. Between slots the bus idles high and preemption is
   harmless because 1-wire has no maximum inter-slot time. [P]
 - The critical section either masks all maskable interrupts for at most 100 us,
-  which stays inside the 1 ms undervoltage budget, or raises BASEPRI to leave
-  the PA15 undervoltage EXTI unmasked. The choice and the measured PA15 latency
-  are verified with a logic analyzer. [O]
+  which stays inside the 1 ms undervoltage budget when the flash is idle, or
+  raises BASEPRI to leave the PA15 undervoltage EXTI unmasked. The choice and
+  the measured PA15 latency are verified with a logic analyzer. [O]
 - The `1wire` task performs only the bus timing: reset/presence, bit and byte
   transfer, and posting completion events. ROM search, `Convert T`, `Read
   Scratchpad` and CRC8 are DS18B20 protocol steps that run in the `control`
@@ -1258,7 +1592,7 @@ Low-level channel driver responsibilities:
 PWM:
 
 - 25 kHz, edge-aligned, 0-100% duty.
-- `duty = compare / (ARR + 1)`; `ARR = Clk.timer0_hz / PWM_HZ - 1` (3359 at
+- `duty = compare / (ARR + 1)`; `ARR = platform::Clk.timer0_hz / PWM_HZ - 1` (3359 at
   84 MHz).
 - Use the timer's shadow/preload register so a duty update takes effect at the
   next period boundary.
@@ -1269,10 +1603,12 @@ FG:
 - Capture rising edges. The MCU-side signal is inverted relative to the fan's
   open-collector FG, so a rising edge corresponds to the fan pulling FG low.
 - 100 kHz capture clock, 10 us resolution. Compute the period from successive
-  captures; handle counter overflow.
+  captures; handle counter overflow. The speed loop keeps the period as
+  `base::chrono::Microseconds` (10 counts per microsecond) and derives RPM
+  from that unit.
 - A channel with no capture for `max(1 s, 5 * last period)` while commanded to
-  run is stale. During startup, use a grace period of 3 s, or 5 s for a 150 mm
-  fan. [P]
+  run is stale, evaluated in `base::chrono::Microseconds`. During startup, use
+  a grace period of 3 s, or 5 s for a 150 mm fan. [P]
 - Convert period to RPM with `RPM = 60 * f_FG / 2`, using the two pulses per
   revolution defined by the four-wire fan standard.
 
@@ -1289,7 +1625,7 @@ Safe state:
 The temperature layer sees only:
 
 ```cpp
-enum class FanMode : uint8_t
+enum class FanMode : U8
 {
     Off,
     Percent,
@@ -1299,7 +1635,7 @@ enum class FanMode : uint8_t
 struct FanCommand
 {
     FanMode mode;
-    uint8_t  percent; // 0..100, valid only for FanMode::Percent
+    U8  percent; // 0..100, valid only for FanMode::Percent
 };
 ```
 
@@ -1720,9 +2056,12 @@ ISR path:
 3. On a high level: post a release-observation event; the `recorder` task
    measures the continuous high time.
 
-The ISR does not wait for the scheduler, the console or the recorder. The only
-bounded delay it can see from firmware is the 1-wire bit critical section of at
-most 100 us (Section 2.4); the 1 ms budget includes it. [P]
+The ISR does not wait for the scheduler, the console or the recorder. It is an
+ordinary flash-resident handler. While the flash is idle, the only bounded delay
+it can see from firmware is the 1-wire bit critical section of at most 100 us
+(Section 2.4); the 1 ms budget includes it. [P] While an FMC erase or program
+runs, no interrupt executes at all and the pending edge is serviced when the
+operation completes (Section 1.4). [C]
 
 During early startup, before the timers are configured, the PWM pins are still
 GPIO outputs latched low. In that window the ISR only needs to force EN high;
@@ -1757,8 +2096,23 @@ Release:
 Normal-voltage flash writes do not stop the fans. Only an undervoltage event
 cuts the fans first. [C]
 
-The 1 ms reaction target is confirmed. The flash-fetch stall risk and the
-on-board verification are open. See Section 6.
+The 3.3 V rail carries its own hold-up reservoir. C4 (1000 uF) and C5
+(100 uF) sit on the U2 input behind D3, which blocks current back into the
+fan bus; R4 limits the charge current and D4 bypasses it on discharge, so
+both capacitors feed U2 directly. U1, the 5 V rail and the fans stay on the
+24 V bus and are not part of this reservoir. From 23.5 V to the 4.5 V U2
+minimum the stored energy is about 0.30 J, 0.24 J with both capacitors 20%
+low. After the PWM is forced to 0 the rail draws about 20 mA (MCU 12.5 mA at
+84 MHz plus housekeeping), giving a hold-up of about 3 s; even with the PWM
+optocoupler LEDs at full duty for the whole window and a start at the 20 V
+threshold it stays above 0.6 s. A cutoff delayed to the end of an FMC
+operation therefore cannot run the MCU out of power before the ISR reacts.
+The hardware-in-loop test measures the actual value. [P]
+
+The flash-busy freeze is accepted: the PA15 edge stays pending during an FMC
+operation and the 3.3 V hold-up covers the wait (Section 1.4). The on-board
+verification of the freeze duration and of the hold-up remains open
+(Section 6).
 
 ### 2.12 Recorder
 
@@ -1904,8 +2258,10 @@ All non-active clusters are kept formatted (magic valid, sequence `0xFFFF`,
 both bitmap copies all `1`). Any cluster that still contains old data is erased
 and reformatted as soon as the active cluster has a valid committed block.
 
-The FMC operation uses `ENDIE` and `ENDF`; the recorder task sleeps while the
-erase/program runs. It does not busy-wait. [C]
+The FMC operation uses `ENDIE` and `ENDF` and no busy-wait loop. The flash is
+not assumed readable while the FMC is busy, so the start call itself blocks
+until the operation completes; the `ENDF` interrupt is taken when fetch
+resumes and posts the completion. [P]
 
 #### 2.12.6 Read and recovery
 
@@ -2145,18 +2501,72 @@ Prompt tokens:
   check-in protocol is open. [O]
 - On a watchdog reset, the EN pins return to high-Z and the fans turn off. The
   startup gate and self-test run again.
-- The 322 ms page erase/program fits inside a 2 s timeout, but the feed policy
-  must account for a busy recorder task. The recorder sleeps while the FMC
-  operation runs, so the lower-priority tasks still run during the erase. [P]
+- The 322 ms page erase/program fits inside a 2 s timeout. The flash is not
+  assumed readable while the FMC is busy: no code runs during an operation, so
+  the scheduler, the flash-resident tasks and the PA15 ISR all stop until it
+  completes; the 2 s timeout still covers the 322 ms worst case, and the pending
+  undervoltage edge is serviced at the end of the operation (Section 1.4). [P]
+- The freeze delays SysTick interrupts and the uptime pauses for the frozen
+  interval: the first SysTick ISR after the operation adds one tick, so
+  deadlines expire late by up to the freeze length and `SteadyClock` pauses
+  (Section 2.1, requirements NFR-016). The CPU-usage sample counts that one
+  busy tick instead of the frozen span, which is accepted for a statistic.
+  [C]
 - During a factory test, the `control` task checks in while it waits for the
   host's prompt answer, so a long operator pause does not trip the watchdog; a
   hung task does. [P]
 - `DBG_CTL0.FWDGT_HOLD` freezes FWDGT while a debugger has the core halted, so
   a debug session and the CPU fault halt in Section 1.4.1 are not reset by the
   watchdog. It has no effect while the core runs. [P]
-- Reading and reporting the reset cause is proposed. A software `reboot` is
-  reported as a software reset cause, and so is a CPU fault reset
-  (Section 1.4.1, OI-40). [P]
+- The reset cause is decoded from `RCU_RSTSCK` and reported in
+  `status.reset_cause` as `power_on`, `software`, `watchdog`, `fault` or
+  `other`. `reboot` reports `software`; a CPU fault reset reports `fault`
+  through the retained marker of Section 1.4.1. [C]
+
+### 2.16 Log
+
+- Purpose: keep a bounded, leveled diagnostic history in RAM for the `log`
+  console command. Logs are never persisted; the recorder still stores
+  parameter records only and `errors` still lists only current conditions.
+- Levels, ordered by severity: `error` > `warning` > `info` > `debug`.
+  - `error`: a severe fault or a protective action, such as an undervoltage
+    cutoff or a fan declared damaged.
+  - `warning`: a degraded condition that still runs, such as a sensor group
+    warning or a recorder retry.
+  - `info`: a state transition, self-test or factory result, parameter update
+    or reboot request.
+  - `debug`: development detail. Production code uses it sparingly because
+    every level is retained.
+- Entry: one fixed 64-byte record: 8-byte entry time
+  (`clock::SteadyClock::TimePoint`), 4-byte `sequence`, one-byte level,
+  one-byte module, a 48-byte text buffer and 2 bytes of padding. The text is
+  a single line, NUL-terminated and truncated to 47 characters; CR and LF are
+  replaced with spaces. A sequence number increases with every entry and is
+  never reused. The types are in Section 4.
+- Ring: `LOG_CAPACITY` entries, 16 proposed, 1 KB of static RAM. The oldest
+  entry is overwritten when the ring is full. The capacity is a compile-time
+  constant; the final value follows the RAM budget.
+- Writer: `log::write(LogLevel, LogModule, const char* text)` stamps one entry
+  with `clock::SteadyClock::now()` and copies it in the caller's task context
+  under a short interrupt-disable critical section supplied by `schedule`.
+  `log::writef(...)` is the bounded formatter:
+  it accepts at most two integer arguments and the conversions `%d`, `%u`,
+  `%x` and `%%`; there is no floating point and no other conversion. A log
+  call never allocates and is never made from an ISR or the CPU fault routine.
+- Reader: `log::snapshot(LogLevel, LogEntry* out, U8 max)` copies every
+  retained entry at or above the level, oldest first, under one short
+  critical section; the caller formats outside the lock. The `console` task
+  owns the snapshot buffer, sized `LOG_CAPACITY`.
+- What is logged: application modules record significant events, not periodic
+  samples. Covered events are system state transitions, fault set and clear,
+  undervoltage entry and release, self-test results, `min_pwm` changes,
+  parameter updates, factory steps and reboot requests. Drivers return status
+  to their callers; the caller logs. The 100 ms fan loop and the 1 s sensor
+  loop write nothing while the state is unchanged. [P]
+- Startup writes one `boot` entry with the reset cause as soon as the time
+  base runs (Section 1.7). [P]
+- The ring is volatile: every reset and `reboot` clears it; nothing is
+  written to flash. The reset cause is preserved separately in `status`. [P]
 
 ---
 
@@ -2167,7 +2577,7 @@ Prompt tokens:
 | State | Entry | Exit | Actions |
 | --- | --- | --- | --- |
 | `Reset` | Power-on, watchdog reset or software reset (including the CPU fault reset of Section 1.4.1) | Startup assembly completes | EN high-Z, PWM high-Z; fans off |
-| `SafeInit` | `main` starts | Clock, GPIO, LEDs, EXTI and system timer initialized | Set EN high and PWM low latches; configure outputs; READY blink |
+| `SafeInit` | `main` starts | Clock, SysTick, scheduler core, GPIO, LEDs and EXTI initialized | Set EN high and PWM low latches; configure outputs; READY blink |
 | `PowerGate` | `SafeInit` done | Gate period passes | Keep fans off; READY blink; wait; no remaining peripheral init; 600 ms proposed for cold start |
 | `Init` | Gate passes | Remaining peripherals and parameters loaded | Timers, UART, 1-wire, recorder init; load parameters; console service still disabled |
 | `SelfTest` | `Init` done | Test passes/warns/fails or aborts | Sequential fan test; READY solid or blink as appropriate |
@@ -2292,7 +2702,88 @@ These are design-level definitions. Names and layout are not final until the
 implementation review.
 
 ```cpp
-enum class FanMode : uint8_t
+namespace base
+{
+
+// std::byte equivalent: a distinct byte type, bitwise and shift only.
+enum class Byte : unsigned char
+{
+};
+
+constexpr Byte operator|(Byte lhs, Byte rhs) noexcept;
+constexpr Byte operator&(Byte lhs, Byte rhs) noexcept;
+constexpr Byte operator^(Byte lhs, Byte rhs) noexcept;
+constexpr Byte operator~(Byte value) noexcept;
+constexpr Byte operator<<(Byte value, U32 shift) noexcept;
+constexpr Byte operator>>(Byte value, U32 shift) noexcept;
+constexpr Byte& operator|=(Byte& lhs, Byte rhs) noexcept;
+constexpr Byte& operator&=(Byte& lhs, Byte rhs) noexcept;
+constexpr Byte& operator^=(Byte& lhs, Byte rhs) noexcept;
+constexpr Byte& operator<<=(Byte& value, U32 shift) noexcept;
+constexpr Byte& operator>>=(Byte& value, U32 shift) noexcept;
+
+template <typename To>
+constexpr To to_integer(Byte value) noexcept;
+
+} // namespace base
+
+namespace base::chrono
+{
+
+// One tick of a Duration equals Num/Den seconds.
+template <S64 Num, S64 Den>
+struct Ratio
+{
+    static constexpr S64 NUM = Num;
+    static constexpr S64 DEN = Den;
+};
+
+using Second = Ratio<1, 1>;
+using Milli  = Ratio<1, 1000>;
+using Micro  = Ratio<1, 1000000>;
+
+template <typename Rep, typename Period>
+class Duration
+{
+public:
+    constexpr Duration() = default;
+    constexpr explicit Duration(Rep count);
+    constexpr Rep count() const;
+};
+
+template <typename Duration>
+class TimePoint
+{
+public:
+    constexpr TimePoint() = default;
+    constexpr explicit TimePoint(Duration since_epoch);
+    constexpr Duration time_since_epoch() const;
+};
+
+using Seconds      = Duration<S64, Second>;
+using Milliseconds = Duration<S64, Milli>;
+using Microseconds = Duration<S64, Micro>;
+
+template <typename To, typename Rep, typename Period>
+constexpr To duration_cast(Duration<Rep, Period> from);
+
+} // namespace base::chrono
+
+namespace clock
+{
+
+class SteadyClock
+{
+public:
+    using Duration  = base::chrono::Milliseconds;
+    using TimePoint = base::chrono::TimePoint<Duration>;
+
+    static TimePoint now() noexcept;
+};
+
+} // namespace clock
+
+enum class FanMode : U8
 {
     Off,
     Percent,
@@ -2302,17 +2793,17 @@ enum class FanMode : uint8_t
 struct FanCommand
 {
     FanMode mode;
-    uint8_t  percent;
+    U8  percent;
 };
 
-enum class FaultLevel : uint8_t
+enum class FaultLevel : U8
 {
     None,
     Warning,
     Severe,
 };
 
-enum class SensorGroupStatus : uint8_t
+enum class SensorGroupStatus : U8
 {
     Ok,
     Warning,
@@ -2322,35 +2813,35 @@ enum class SensorGroupStatus : uint8_t
 struct SensorGroupReading
 {
     SensorGroupStatus status;
-    int16_t           average;       // 1/16 degC
-    uint8_t           valid_count;
-    uint8_t           total_count;
+    S16               average;     // 1/16 degC
+    U8                valid_count;
+    U8                total_count;
 };
 
 struct FanTelemetry
 {
     FanCommand command;
-    uint16_t   rpm;
-    uint8_t    pwm_percent;
+    U16        rpm;
+    U8         pwm_percent;
     bool       enabled;
     bool       fg_valid;
     bool       damaged;
 };
 
-enum class ConsolePort : uint8_t
+enum class ConsolePort : U8
 {
     Usart0,
     Usart1,
 };
 
-enum class TestKind : uint8_t
+enum class TestKind : U8
 {
     None,
     PowerOn,
     Fan,
 };
 
-enum class TestState : uint8_t
+enum class TestState : U8
 {
     Idle,
     Prepare,
@@ -2363,7 +2854,7 @@ enum class TestState : uint8_t
     Canceled,
 };
 
-enum class FactoryStep : uint8_t
+enum class FactoryStep : U8
 {
     Idle,
     Confirm,
@@ -2376,7 +2867,7 @@ enum class FactoryStep : uint8_t
     Aborted,
 };
 
-enum class FactoryPrompt : uint8_t
+enum class FactoryPrompt : U8
 {
     None,
     Confirm,
@@ -2386,7 +2877,7 @@ enum class FactoryPrompt : uint8_t
     Uart1,
 };
 
-enum class FactoryResult : uint8_t
+enum class FactoryResult : U8
 {
     None,
     Pass,
@@ -2394,7 +2885,7 @@ enum class FactoryResult : uint8_t
     Canceled,
 };
 
-enum class LedTestMode : uint8_t
+enum class LedTestMode : U8
 {
     Auto,
     On,
@@ -2402,14 +2893,61 @@ enum class LedTestMode : uint8_t
     Blink,
 };
 
+enum class ResetCause : U8
+{
+    PowerOn,
+    Software,
+    Watchdog,
+    Fault,
+    Other,
+};
+
+struct ResetInfo
+{
+    ResetCause cause;
+    U32        cfsr; // meaningful only for Fault
+    U32        hfsr;
+    U32        pc;
+};
+
+enum class LogLevel : U8
+{
+    Error,
+    Warning,
+    Info,
+    Debug,
+};
+
+enum class LogModule : U8
+{
+    Boot,
+    Power,
+    Fan,
+    Sensor,
+    Control,
+    Console,
+    Recorder,
+    SelfTest,
+    Factory,
+};
+
+struct LogEntry
+{
+    clock::SteadyClock::TimePoint time;
+    U32                           sequence;
+    LogLevel                      level;
+    LogModule                     module;
+    char                          text[48];
+};
+
 struct Parameters
 {
-    uint16_t nominal_rpm;
-    uint16_t max_rpm;
-    int16_t  target_temp;   // 1/16 degC
-    int16_t  stop_temp;     // 1/16 degC
-    int16_t  overheat_temp; // 1/16 degC
-    uint8_t  min_pwm;
+    U16 nominal_rpm;
+    U16 max_rpm;
+    S16 target_temp;    // 1/16 degC
+    S16 stop_temp;      // 1/16 degC
+    S16 overheat_temp;  // 1/16 degC
+    U8  min_pwm;
 };
 
 struct FaultState
@@ -2424,41 +2962,81 @@ struct FaultState
 
 struct SystemStatus
 {
-    SensorGroupReading ctrl;
-    SensorGroupReading env;
-    FanTelemetry       fans[5];
-    Parameters         parameters;
-    FaultState         faults;
-    TestKind           test_kind;
-    TestState          test_state;
-    uint8_t            test_current_fan; // 0 = none, otherwise 1-5
-    FactoryStep        factory_step;
-    FactoryPrompt      factory_prompt;
-    FactoryResult      factory_result;
-    LedTestMode        led_ready_test;
-    LedTestMode        led_fault_test;
-    bool               test_active;
-    bool               factory_mode;
-    bool               staged;
-    uint64_t           uptime_ms;
+    SensorGroupReading            ctrl;
+    SensorGroupReading            env;
+    FanTelemetry                  fans[5];
+    Parameters                    parameters;
+    FaultState                    faults;
+    TestKind                      test_kind;
+    TestState                     test_state;
+    U8                            test_current_fan; // 0 = none, otherwise 1-5
+    FactoryStep                   factory_step;
+    FactoryPrompt                 factory_prompt;
+    FactoryResult                 factory_result;
+    LedTestMode                   led_ready_test;
+    LedTestMode                   led_fault_test;
+    bool                          test_active;
+    bool                          factory_mode;
+    bool                          staged;
+    clock::SteadyClock::TimePoint uptime;
 };
 
 struct RamStats
 {
-    uint32_t used;
-    uint32_t total;
-    uint32_t static_size;
-    uint32_t heap_used;
-    uint32_t heap_total;
-    uint32_t stack_peak;
+    U32 used;
+    U32 total;
+    U32 static_size;
+    U32 heap_used;
+    U32 heap_total;
+    U32 stack_peak;
 };
 ```
+
+`base::chrono` is the firmware's only time facility and is not `<chrono>`.
+`Duration<Rep, Period>` is the generic duration: a `Rep` count of ticks,
+with the tick length carried by the `Period` tag, a `Ratio<Num, Den>` in
+seconds; the `Seconds`, `Milliseconds` and `Microseconds` aliases are
+`Duration<S64, ...>` specializations, so a value carries its unit and a
+bare count is never taken for a time. Durations of the same specialization
+support addition, subtraction, negation, scalar multiplication and
+division, comparison, and the compound forms; `duration_cast<To>(from)`
+converts between units only when the scale is an exact integer, so
+`Seconds` to `Milliseconds` and `Milliseconds` to `Microseconds` compile
+and a lossy conversion such as `Microseconds` to `Milliseconds` does not,
+and no wait can silently truncate. The scaling multiplies the count and
+requires the product to fit the signed 64-bit representation; the firmware
+converts short intervals only, never an uptime. The microsecond aliases
+serve the `1wire` bit delays and the `fan_control` period and RPM
+arithmetic; the scheduler, the watcher bounds and the published timestamps
+use the steady clock's millisecond `Duration` and `TimePoint`.
+
+`TimePoint<Duration>` is the generic instant: a `Duration` since the epoch,
+with addition and subtraction of a duration, the difference of two points
+as a duration, and comparison. Point arithmetic is computed modulo 2^64 on
+the signed 64-bit count, and a point comparison is the wrapped-difference
+test, so ordering stays correct across the counter wrap for instants less
+than 2^63 ticks apart; for the steady clock's millisecond point that is
+about 3 x 10^8 years (Sections 1.3.2 and 2.1). `clock::SteadyClock`
+publishes `now()` and aliases the specializations as
+`Duration = Milliseconds` and `TimePoint = TimePoint<Duration>`; it is the
+only clock and the only time source. `TimePoint` is tagged by its duration
+type rather than by a clock template parameter: a clock parameter would
+drag the clock identity into `base`, whose watcher must carry a deadline
+without naming any clock. The millisecond specialization is exactly
+`clock::SteadyClock::TimePoint`, because both name the same type.
 
 Interfaces:
 
 - `fan_control::set_command(FanCommand)` is the only normal control input.
   The fan layer handles per-fan loops and ramps.
 - `fan_control::get_telemetry()` returns a snapshot for the console.
+- `base::SharedPtr<IFan> fan_control::get_fan(U32 index)` returns a
+  copy of the module-private interface pointer created in `init`; every
+  operation of the channel is a member of `IFan`. `control` holds its
+  copies for the lifetime of its task, so the `fan` task retires only
+  after `control` has exited, and it cuts the five channels at that point
+  (Section 1.5). Every task-serviced module follows the same pattern, for
+  example the `ITempSensor` getters of the sensor service.
 - `controller::get_status()` returns a published snapshot for the consoles.
 - `recorder::load(Parameters&)` and `recorder::save(const Parameters&)`
   perform the persistent operations. `recorder::is_busy()` reports an active
@@ -2468,14 +3046,96 @@ Interfaces:
 - `base::Watcher` is the only task-wait primitive; services post through
   `IWatched<Event>` and tasks dispatch callbacks one per call. `dispatch()`
   parks the task through the `WaitPort` implementation in `schedule`
-  (Section 1.3.2). Only I/O with latency participates; register-level calls
-  return their result immediately. There are no coroutines and no
-  `std::function`.
+  (Section 1.3.2); `wait_for(base::chrono::Milliseconds)` and
+  `wait_until(base::chrono::TimePoint<base::chrono::Milliseconds>)` bound
+  the wait and return `WaitResult::Event` or `WaitResult::Timeout` without
+  consuming an entry on timeout. The wait types are `base::chrono` value
+  types, so `base` carries a deadline without calling or naming the clock;
+  the wrapped-difference rule lives in the point type. Only I/O with latency
+  participates; register-level calls return their result immediately. There
+  are no coroutines and no `std::function`.
+- `clock::init()` programs and starts SysTick and the 64-bit tick counter;
+  `clock::SteadyClock::now()` returns the counter coherently in every
+  context (the ISR publishes the two halves under a short interrupt mask,
+  readers retry on a changed high word, Section 2.1), and
+  `clock::SteadyClock` is the only time interface, with
+  `Duration = base::chrono::Milliseconds` and
+  `TimePoint = base::chrono::TimePoint<Duration>`.
+  `clock::set_tick_entry(entry)` stores the scheduler entry the ISR calls
+  after counting, passing the raw
+  `EXC_RETURN` captured by the two-instruction SysTick vector stub; until it
+  is called the ISR counts only. `clock` keeps no task, no PendSV and no
+  frequency table; the reload derives from `platform::CPU_HZ` (Section 2.1).
+- `schedule::sleep_for(clock::SteadyClock::Duration)` and
+  `schedule::sleep_until(clock::SteadyClock::TimePoint)` block the calling
+  task for time only. The scheduler owns the tick entry, the deadline-ordered
+  sleeper list and the expiry scan in the PendSV path; it computes
+  `now() + duration` for the relative form, an expired deadline returns
+  immediately, and the comparison is the wrapped difference of the time
+  points (Section 1.3.2).
+- `schedule::init()` registers the tick entry and makes the boot context the
+  idle task. Every module that owns a worker task registers it in its `init`
+  through the scheduler's registration call (Section 1.5); a registration
+  only records entry, priority and stack size. `schedule::start_tasks()`,
+  called by `main` with interrupts masked as the last boot step, paints the
+  stacks, marks the registered tasks ready and pends the first switch; the
+  caller unmasks, and the pending PendSV performs the hand-over before the
+  boot context reaches `schedule::idle_task()`, the idle loop: WFI only.
+- `schedule::reboot()` is the normal reboot, the only scheduler-mediated
+  reboot (Sections 1.7 and 2.3.3). It sets the shutdown state, posts the
+  scheduler-owned exit service `IWatched`, wakes every sleeper with an
+  immediate expiry and returns to its caller, which exits like every other
+  task at its next wait or loop check. As each task returns from its entry
+  the scheduler retires it; a provider retires only after its interface
+  objects have been destroyed and its `Released` event has woken it
+  (Section 1.5). When the last registered task has been retired, the idle
+  loop masks interrupts and returns from `schedule::idle_task()`, and
+  `main` runs the destructors and the terminal `platform::reboot()`.
 - `schedule::cpu_usage_permille()` returns the last completed 1 s statistic
   (Section 1.3.3), in per-mille of busy ticks. `base::ram_stats()` recomputes
   a `RamStats` from the linker symbols, the heap wrapper and the stack ranges
   registered by the scheduler. The consoles read both live on every
   `get`/`status` request; neither is part of the `SystemStatus` snapshot.
+- `platform::init()` is `main`'s first call: it enables the configurable fault
+  handlers, sets `DBG_CTL0.FWDGT_HOLD`, starts HXTAL with a 20 ms timeout that
+  ends in the abnormal reboot, enables the FMC gate, writes the flash
+  wait-state table, programs the PLL and the prescalers and switches the core
+  to 84 MHz (Section 2.1). It configures no pin and opens no peripheral clock
+  gate. It leaves `AIRCR.PRIGROUP` at its reset value; the IRQ priorities
+  follow the fixed table of Section 1.4.
+- `[[noreturn]] platform::reboot()` is the terminal step of a normal
+  reboot: it drives every output latch high, returns every GPIO port to its
+  power-on configuration and resets through `AIRCR.SYSRESETREQ` (interrupts
+  are already masked by the idle loop). It needs no pin map and touches no
+  driver, allocator or scheduler state. Only `main` calls it, after the
+  scheduler shutdown has retired every task and the destructors have run
+  (Sections 1.7 and 2.3.3). Boot reports it as `software`.
+- `[[noreturn]] platform::reboot_abnormal(U32 cfsr, U32 hfsr,
+  U32 stacked_pc)` is the abnormal reboot: register-only, usable from
+  any context including the four fault vectors and startup before drivers
+  exist. It masks interrupts. With a debugger attached it loops on `BKPT`;
+  otherwise it restores the pin states first (every output latch high,
+  every port cleared, ports whose `RCU_APB2EN` gate is still closed
+  skipped), writes the retained marker with the given status and requests
+  `SYSRESETREQ`. Boot reports it as `fault` with the recorded status
+  (Section 1.4.1).
+- `platform::reset_info()` returns the startup `ResetInfo` once; the
+  `controller` publishes its cause in `status` and writes it to the boot log
+  entry. A `ResetCause::Fault` carries the retained `CFSR`, `HFSR` and stacked
+  PC (Section 1.4.1).
+- `extern "C" [[noreturn]] void platform::start()` is the power-on entry. No
+  module calls it: the reset vector points at it by name, and its body is the
+  startup assembly `source/platform/start.S`. It hands `main` the idle stack,
+  with MSP left as the interrupt stack, and never returns; `main`, in the root
+  `source/main.cpp`, runs the orchestration of Section 1.7, becomes the idle
+  task at `schedule::init()` and ends in `schedule::idle_task()`. Only a
+  normal shutdown returns `main` from the idle loop; it then runs the global
+  destructors and the terminal `platform::reboot()`.
+- `log::write(LogLevel, LogModule, const char*)` and the bounded
+  `log::writef(...)` formatter append one entry in the caller's task context;
+  `log::snapshot(...)` copies the retained entries at or above a level, oldest
+  first, for the console (Section 2.16). The ring is volatile and outside the
+  `SystemStatus` snapshot.
 
 ---
 
@@ -2484,12 +3144,13 @@ Interfaces:
 | Resource / timing | Value | Status |
 | --- | --- | --- |
 | Core clock | 84 MHz | C |
-| Arithmetic | Integer and Q16 fixed point outside the `control` task; the whitelisted `control` sources use single-precision hardware float under a hard-float ABI with lazy stacking; no `double` anywhere | C |
+| Arithmetic | Integer and Q16 fixed point outside the `control` task; the whitelisted `control` sources use single-precision hardware floating point under a hard-float ABI with lazy stacking; no `F64` anywhere | C |
 | PWM period | 40 us (25 kHz) | C |
 | FG capture resolution | 10 us | C |
-| 1-wire time base | DWT at 84 MHz, 11.9 ns per cycle; HXTAL accuracy | C |
+| 1-wire time base | TIMER16 free-running at 1 MHz, 1 us per count; HXTAL accuracy | C |
 | 1-wire bit critical section | at most 100 us; reset low may stretch | P |
 | SysTick | 1 ms | C |
+| Uptime counter | `clock::SteadyClock` over a 64-bit SysTick tick count in milliseconds; Sleep loses none; an FMC stall pauses it by decision | C |
 | Fan speed loop | 100 ms | P |
 | Temperature control | 30 s | P |
 | Sensor conversion | 750 ms | C |
@@ -2517,10 +3178,15 @@ Interfaces:
 | CPU fault reaction | `BKPT` halt with a debugger attached; immediate `SYSRESETREQ` reset otherwise; no task involvement | C |
 | Watchdog | estimated during implementation | O |
 | Recorder region | last 16 KB | P |
+| Log ring | 16 x 64 B = 1 KB in static RAM, plus a 1 KB console snapshot; volatile; capacity follows the RAM budget | P |
 
 Flash and SRAM budgets are not frozen. The implementation must produce a map
 file and a stack-usage report, then adjust the task stacks, heap and recorder
-region. No dynamic allocation is allowed in the control path.
+region. The linker script is generated at configure time from a template:
+CMake substitutes the MSP, task stack, heap and region sizes, and the script
+carries `ASSERT` checks so an overflow fails the link instead of silently
+overlapping. The partition values stay open until the first map (OI-19). No
+dynamic allocation is allowed in the control path.
 
 ---
 
@@ -2536,9 +3202,8 @@ region. No dynamic allocation is allowed in the control path.
 | OI-15 | ENV aggressiveness formula | `clamp(1 + max(0, T_env - target)/10, 1, 2)` | Bench tuning |
 | OI-16 | Runtime under-speed window | 2% of `max_rpm` peak-to-peak over 10 s, no fixed timeout; warning <95% of target, severe <70% of target (`Full` uses `nominal_rpm`); with `max_rpm` up to 20000 the absolute window reaches 400 RPM, so a low target may need a tighter or target-relative window; consider a long safety cap if a fan never stabilizes | Bench tuning |
 | OI-17 | Watchdog timeout and feed policy | Estimate during implementation; `fault` task with check-ins | Implementation estimate |
-| OI-19 | Stack sizes and heap budget | Measure from map, `ram_stack_peak` and stack usage | After first build |
-| OI-20 | Flash fetch stall during erase/program | Measure; move vector table and PA15 ISR to SRAM if needed | Board test |
-| OI-21 | Low-voltage response target | 1 ms from PA15 edge to EN high | Verify on board |
+| OI-19 | Stack sizes and heap budget | Measure from map, `ram_stack_peak` and stack usage; CMake substitutes the values into the generated linker script | After first build |
+| OI-21 | Low-voltage response target | 1 ms from PA15 edge to EN high with the flash idle, and at the end of the running FMC operation (322 ms worst case) during a flash erase or program; the test also measures the freeze duration | Verify on board |
 | OI-22 | AFC1524DG current rating | Verify the current rating on the actual fan label/datasheet | Hardware check |
 | OI-28 | Pairwise sensor chain case (two consistent pairs) | Use the common device and report a warning | Confirm |
 | OI-30 | Cold power-on gate | 600 ms is proposed at power-on; confirm whether a cold start should use the same gate or a shorter confirmation | Confirm |
@@ -2548,9 +3213,9 @@ region. No dynamic allocation is allowed in the control path.
 | OI-35 | Single-channel `test fan` side effects | Updates only the tested channel's fan fault (clears on pass, sets on warning/severe) and never `min_pwm`; other channels keep their faults | Confirm |
 | OI-36 | Blocking `test fan` lock scope | The issuing console blocks and holds the write lock for the whole test; the other console may only read and may cancel with Ctrl-C; one row is emitted per completed fan | Confirm |
 | OI-37 | Console protocol schema stability | Protocol version starts at 1; adding `status` keys or CSV columns is backward compatible; removing or renaming a key or changing a CRC rule requires a version bump | Confirm |
-| OI-38 | 1-wire bit timing under preemption | DWT bit-banging with critical sections of at most 100 us; the PA15 EXTI is either left unmasked with BASEPRI or delayed by at most 100 us; verify all slots and the PA15 latency with a logic analyzer | Bench test |
+| OI-38 | 1-wire bit timing under preemption | TIMER16 1 MHz polling with critical sections of at most 100 us; the PA15 EXTI is either left unmasked with BASEPRI or delayed by at most 100 us; verify all slots and the PA15 latency with a logic analyzer | Bench test |
 | OI-39 | Per-fan PWM loop gains and deadband | PI with feedforward; hold inside 0.5% of the target or 5 RPM with exit at 1.0% or 10 RPM; whole-percent duty steps | Bench tuning |
-| OI-40 | Reporting a CPU fault reset after reboot | A `SYSRESETREQ` fault reset reads as a software reset. A retained-RAM marker could let startup report it through `errors`, but the current policy only requires the halt-or-reset behavior | Optional |
+| OI-41 | Uptime across an FMC stall | Accepted: the tick count pauses while the core is frozen and resumes at completion, so deadlines expire late, never early; the bench check only confirms the pause equals the measured page erase/program duration across a recorder write | Board test |
 
 ---
 
@@ -2600,12 +3265,29 @@ region. No dynamic allocation is allowed in the control path.
 | 0.40 | 2026-12-09 | Define CPU execution faults: the configurable fault handlers are enabled and all fault vectors branch to one fatal routine; with a debugger attached (`DHCSR.C_DEBUGEN`) it halts in a `BKPT` loop and leaves the stacked frame and the fault status registers intact for the debugger, without a debugger it requests `SYSRESETREQ` and the MCU reboots with the fans off; the routine uses no driver, allocator, watcher or scheduler service, and the `fault` task handles runtime faults only; freeze FWDGT while the debugger halts the core (`DBG_CTL0.FWDGT_HOLD`, set at startup); add OI-40 for reporting a fault reset after boot |
 | 0.41 | 2026-12-09 | Split I/O by latency as directed: only operations that must wait for hardware (1-wire transactions, flash program/erase, UART DMA completion) use the `IWatched`/`Watcher` path; immediate register-level accesses (GPIO writes, timer compare updates, status reads) are synchronous driver calls and never take the watcher lock or switch tasks; update the scheduling rules, the wait-model section, the dependency rules, the UART console service and the interface summary |
 | 0.42 | 2026-12-09 | Follow the requirements merge: point the companion references at the merged `requirements.md` and the new `hardware-design.md` |
+| 0.43 | 2026-12-10 | Add the `log` module and the `log {error\|warning\|info\|debug}` console command as directed: a fixed 16-entry, 64-byte ring in RAM records uptime, sequence, level, module tag and single-line text; the command prints every retained entry at or above the given level, oldest first, one checksummed CSV row each; logs are volatile, only task context writes them, and the recorder still stores parameter records only; add the module map row, the dependency rule, the detailed design, the interface types, the command reference, the budget row and the requirements changes |
+| 0.44 | 2026-12-10 | Settle the platform review: the flash is not assumed readable while the FMC is busy, so the 84-entry vector table and the PA15 low-voltage path are copied to SRAM and `VTOR` is relocated, and the SRAM reservation is part of the compile-time budget; the fatal routine leaves a retained-RAM marker (`.noinit`) so a CPU fault reset is reported as `fault` after boot; `platform` enables the configurable fault handlers before any driver; the linker script is generated by CMake with `ASSERT` checks; accept the `FWDGT_HOLD` debug freeze; correct the recorder erase wording for the fetch stall and add OI-41 for the time-base drift |
+| 0.45 | 2026-12-10 | Record the 3.3 V hold-up analysis: C4/C5 sit behind D3 on the U2 input and are isolated from the fan bus, so the reservoir is about 0.30 J and holds the rail for seconds, at least 0.6 s in the absolute worst corner; a missed 1 ms cutoff cannot lose the MCU before the SRAM path or the recorder reacts; correct the undervoltage section, which still called the flash-fetch stall risk open |
+| 0.46 | 2026-12-10 | State the premises the SRAM low-voltage path depends on: the copied handler is self-contained (no flash-resident calls, literals or tables, straight-line register code), and an FMC operation stalls flash accesses only while SRAM fetch and data access continue; the user manual does not document the stall, so OI-21 verifies it on board together with the 1 ms latency |
+| 0.47 | 2026-12-10 | Drop the SRAM vector table and the SRAM PA15 path as directed and accept the FMC freeze, superseding 0.44-0.46: no interrupt runs during an erase or program, the pending PA15 edge is serviced at completion (322 ms worst case), and the 3.3 V hold-up, the 2 s watchdog and the recorder data tolerance cover the wait; the 1 ms target now applies with the flash idle only, the vector table stays in flash, and startup, the linker script, the budget table and OI-21 are simplified accordingly |
+| 0.48 | 2026-12-10 | Make the boot-referenced uptime accurate across the FMC freeze as directed: `uptime_ms` is not counted from SysTick interrupts (one sticky `COUNTFLAG`, no wrap history) but accumulated by the SysTick ISR from a free-running 10 kHz counter, TIMER16 by default, whose 6.55 s wrap stays above the 322 ms FMC bound; the counter runs through Sleep and FMC stalls, so timestamps and sleep deadlines lose no time; close the drift concern in the watchdog section and reduce OI-41 to the on-board check |
+| 0.49 | 2026-12-10 | Record the power-on entry model as directed: the C-linkage `extern "C" platform::start()` is the entry the startup assembly branches to after `.data`/`.bss` and the FPU enable; it keeps the initial MSP at the top of SRAM as the interrupt stack, paints it and the idle stack, switches thread mode to the idle stack (`CONTROL.SPSEL`) and calls `main` there; `main` lives in the root `source/main.cpp`, belongs to no module, runs the startup orchestration and then becomes the idle task instead of returning; update the platform module row, the layout rules, the stack-painting wording, the startup sequence and the interface list |
+| 0.50 | 2026-12-10 | Collapse the reset path as directed: the vector-table reset entry points directly at `start`, the startup assembly body in `source/platform/start.S`, so there is no separate `Reset_Handler`; `start` is register-only until it switches stacks, copies `.data`, zeroes `.bss`, enables the FPU, paints the interrupt and idle stacks, then switches thread mode to the idle stack and calls `main`; the `extern "C"` declaration of `platform::start` remains only as the documented linker contract |
+| 0.51 | 2026-12-10 | Name the core initialization entry `platform::init()` as directed, replacing the proposed `init_core`: `main` calls it first and it enables the configurable fault handlers and sets `DBG_CTL0.FWDGT_HOLD`, configuring no clock, GPIO or other peripheral; update the fault section, the startup sequence, the platform module row and the interface list |
+| 0.52 | 2026-12-10 | Fix the module initialization naming as directed: every module that needs one-shot initialization exports `<module>::init()`, `main` calls them in the startup order, and a module without one-shot configuration has no `init` |
+| 0.53 | 2026-12-10 | State the clock ownership while answering the review question: `clock::init()` raises the core to 84 MHz from HXTAL and programs the flash wait states before the switch; correct Section 2.1, which attributed the 10 kHz uptime counter to platform initialization — TIMER16 starts in `timer::init()` right after the clock tree is up, because its prescaler is valid only at the 84 MHz timer clock |
+| 0.54 | 2026-12-10 | Export `platform::reboot()` as directed: it masks interrupts, drives every output latch high so the EN pins turn the P-FETs off, clears `CTL0`/`CTL1`/`PUD` of every port so all pins return to their power-on state, and requests `AIRCR.SYSRESETREQ`; the function needs no pin map and no driver, the `reboot` command flushes its `OK` header and the UART first; update the command section, the platform module row and the interface list |
+| 0.55 | 2026-12-10 | Settle the NVIC priority ordering as directed: PA15 EXTI 0, SysTick 1 (swapped above FMC on request), FMC `ENDF` 2, FG capture 3, USART DMA 4, PendSV 15; PWM timers raise no interrupt because the `fan` task writes compare values synchronously; the four implemented priority bits all serve preemption, `PRIGROUP` stays at its reset value, and each driver programs its priority from a named constant with no runtime changes |
+| 0.56 | 2026-12-10 | Settle the clock and wait model as directed: `platform::init` owns the clock plan and the switch (HXTAL start with a 20 ms timeout into the fatal routine, FMC gate, wait states before the switch, PLL and prescalers, `CPU_HZ` export, no peripheral gate); `clock` becomes SysTick 1 ms, a 64-bit tick-count uptime and the tick-entry registration point, with no task, no PendSV and no frequency table; the scheduler tick entry samples CPU usage and pends PendSV, and the switch path wakes expired sleepers; `base::Watcher` gains `wait_for`/`wait_until` and `schedule` gains `sleep_for`/`sleep_until` over a deadline-ordered sleeper list; TIMER16 moves to `1wire` as its 1 MHz delay timer, the DWT is dropped, and the uptime is accepted to pause during an FMC stall (requirements NFR-016, v0.42); open OI-41 reduces to the board check and OI-38 is restated for timer polling |
+| 0.57 | 2026-12-10 | Settle the clock interfaces as directed and restructure the boot around the scheduler: the tick entry takes the raw `EXC_RETURN` captured by a two-instruction SysTick vector stub and the scheduler tests bit 2; the uptime is a plain modulo-2^64 counter published under a short interrupt mask and read with a high-low-high retry, so reads are coherent in every context; deadline tests and sleeper ordering compare wrapped differences, the saturating add is dropped and `UINT64_MAX` is not a `forever` sentinel (unbounded waits use `dispatch()`); `schedule::init()` moves into the early sequence so the boot sequence, which needs scheduling for its blocking waits, keeps running in `main` as the idle task; `main` walks a possibly non-empty `.init_array` before any `init` (global smart pointers are allowed; constructors use no driver or scheduler service); every module registers its worker task in its own `init`, `schedule::start_tasks()` starts the registered set at the end of the boot sequence with interrupts masked so the first switch is one atomic hand-over, and `schedule::idle_task()` is the WFI loop, which returns only after a normal shutdown; the normal reboot is provided by the scheduler (`schedule::reboot()` sets the shutdown state, posts the exit `IWatched` and wakes the sleepers, every task returns from its entry and providers retire only after the interface objects they created have been destroyed by their consumers' releases (`base::SharedPtr<IFan>` getters; a call is only possible through a held copy, so a released object is unreachable), so the `fan` task cuts the channels after `control` has dropped its pointers, `main` walks `.fini_array` in reverse and the terminal `platform::reboot()` restores the pins and requests `SYSRESETREQ`), while the register-only abnormal `platform::reboot_abnormal()` stays with the fault vectors and the HXTAL timeout and also masks interrupts and restores the pin states; the firmware adopts the `base` fixed-width aliases (`U8`-`U64`, `S8`-`S64`, `F32`/`F64`, built from GCC's exact-width predefined types rather than from library headers) in place of the stdint and float spellings, and `base` defines `Byte` as the builtin `unsigned char` for raw byte buffers, because the freestanding image has no `std::byte`; CPU usage counts 100% until the idle loop starts; the time interfaces are wrapped in a minimal freestanding chrono as directed: `base::chrono::Milliseconds` (signed 64-bit 1 ms count) and `TimePoint`, with point arithmetic and comparisons modulo 2^64 and ordering by wrapped difference; `clock::SteadyClock` is the only time interface (`Duration`/`TimePoint` aliases and a coherent `now()` in every context), `Watcher::wait_for`/`wait_until` and `schedule::sleep_for`/`sleep_until` take the chrono types, `WaitPort` carries the request so `base` never calls the clock, and the status snapshot and log entries store `TimePoint` while the console renders the epoch count; update Sections 1.1, 1.2.1, 1.3, 1.3.2, 1.3.3, 1.4, 1.4.1, 1.5, 1.6, 1.7, 2.1, 2.3, 2.3.3, 2.15, 2.16, 3.1, 4 and 5 |
+| 0.58 | 2026-12-10 | Rework the time types as directed around the generic `Duration<Rep, Period>` and `TimePoint<Duration>` templates over a `Ratio<Num, Den>` period tag: `Duration` is a unit-carrying signed 64-bit count and `TimePoint` a count since the epoch with modulo-2^64 point arithmetic and wrapped-difference comparison, and the `Seconds`, `Milliseconds` and `Microseconds` aliases cover every unit the firmware uses; `duration_cast` is exact-only, so a microsecond quantity cannot silently truncate into an early millisecond deadline; the microsecond aliases serve the `1wire` bit delays and the `fan_control` period and RPM arithmetic, while the scheduler, watcher bounds, log entries and status snapshot stay in `clock::SteadyClock`'s millisecond `Duration`/`TimePoint`; `TimePoint` is tagged by its duration type and not by a clock template parameter, which would drag the clock identity into `base`; the log entry time and the status uptime are typed `clock::SteadyClock::TimePoint`, and `log` and `controller` add `clock` to their dependencies because both read `SteadyClock::now()`; update Sections 1.1, 1.3.2, 1.6, 2.1, 2.4, 2.6, 2.16 and 4 |
+| 0.59 | 2026-12-10 | Define `Byte` as the freestanding equivalent of `std::byte` as directed: the `unsigned char` alias of 0.57 is replaced by the standard's own definition, `enum class Byte : unsigned char {};`, with the bitwise and shift operators and `to_integer`, so `Byte` is a distinct type with no arithmetic and no implicit conversions and no longer coincides with `U8`; unlike `std::byte`, a defined enumeration has no permission to alias other objects, and the design never views an object through `Byte` because records are serialized field by field; update Sections 1.2.1, 1.6 and 4 |
 
 ---
 
 ## Appendix A. Console command reference
 
-Section 2.3 is the normative definition. The table lists the fourteen
+Section 2.3 is the normative definition. The table lists the fifteen
 commands, their usage and the success body shape; the fenced blocks after it
 are complete framed exchanges. Every response uses CRLF and a terminating
 blank line; every other line, the column-name row included, ends with
@@ -2629,6 +3311,7 @@ human form for terminal use; host software uses the checksummed form.
 | `version` | `version` | `key,value` column-name row and the `fw_version`, `build_date`, `build_id`, `protocol` rows |
 | `status` | `status` | `key,value` column-name row and every key in Section 2.3.7 |
 | `errors` | `errors` | `type,level,device,message` column-name row and one row per active condition; only the column-name row when none is active |
+| `log` | `log {error\|warning\|info\|debug}` | `time_ms,level,module,message` column-name row, then one row per retained entry at or above the level |
 | `help` | `help [COMMAND]` | Plain text, one `<text>#<CRC32>` line per entry, no column-name row |
 | `echo` | `echo {on\|off}` | Header only; per console and not persisted |
 
@@ -2708,6 +3391,12 @@ state,Run#9603AFDB
 OK,USART0,errors#652B9076
 type,level,device,message#6FBEEF3D
 early_aging,warning,fan2,below 90% of nominal speed#ED5DF866
+<empty line>
+
+OK,USART0,log info#2501D020
+time_ms,level,module,message#F2FACF2E
+12500,warning,fan,fan3 FG lost#46D5DA03
+43020,info,selftest,all fans passed#FDEE58E6
 <empty line>
 
 OK,USART0,help#FADBA6DF

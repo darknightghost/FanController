@@ -1,7 +1,7 @@
 # Fan Controller - Requirements
 
-**Status:** Draft v0.37 for review. This document does not approve implementation.
-**Date:** 2026-12-09
+**Status:** Draft v0.42 for review. This document does not approve implementation.
+**Date:** 2026-12-10
 **Target boards:** `BoardController` (GD32F330CBT6), `BoardSensor`, `BoardPanel`
 **Scope:** hardware and firmware requirements of the fan controller.
 **Companion documents:** [hardware-design.md](hardware-design.md) describes the hardware; [firmware-design.md](firmware-design.md) describes the firmware.
@@ -242,8 +242,9 @@ cold-start confirmation may be preferred. [C for recovery, P for power-on]
 A rough hold-up budget is 0.33 J for C4 + C5 + C2, and about 0.47 J when
 C22/C26/C30/C34/C38 are included. At a 3.3 V load of 100 / 150 / 200 mA and
 80% regulator efficiency this is roughly 0.8 / 0.53 / 0.40 s without the
-distributed 24 V capacitors, and 1.14 / 0.76 / 0.57 s with them. The 5 V rail also draws from the
-same input, so the real margin is lower. One 1 KB page erase plus program is
+distributed 24 V capacitors, and 1.14 / 0.76 / 0.57 s with them. The 5 V
+rail also draws from the same input, so the real margin is lower. One 1 KB
+page erase plus program is
 budgeted at about 322 ms. The margin is adequate on paper but must be measured
 on the board. See design Section 6.
 
@@ -306,10 +307,10 @@ Hardware verification is listed in Section 5.2.
 | FR-024 | Keep the fans off until the firmware has set a safe PWM duty and the startup gate has passed. Enable the watchdog only after initialization is complete. | C |
 | FR-025 | Keep the consoles unavailable until startup is complete. The power-on self-test is part of startup and is not cancelable from a console; a later console-triggered self-test is cancelable. Input received before the console service starts is discarded and produces no response; no banner or asynchronous output is sent. | C |
 | FR-026 | Report temperatures, fan RPM, PWM, fault state, undervoltage state, parameter values, test results, CPU usage and RAM usage through the consoles. `status`, `get`, `errors` and `version` are the telemetry read paths; `help` is the documentation read path. | C |
-| FR-027 | Store no logs. The recorder stores parameter records only. `errors` reports only current active warnings, protections and faults, never a history. | C |
+| FR-027 | The recorder stores parameter records only. `errors` reports only current active warnings, protections and faults, never the log history. | C |
 | FR-028 | Build with the local CMake and `arm-none-eabi-g++` toolchain; flash and debug with OpenOCD-GD and `arm-none-eabi-gdb -nx`. | C |
 | FR-029 | Do not report a firmware change as done until it has been built, flashed and checked on the board. | C |
-| FR-030 | Provide exactly the owner-specified console commands: `set`, `get`, `discard`, `reset`, `update`, `test fan`, `test factory`, `test led`, `reboot`, `version`, `status`, `errors`, `help` and `echo`. There is no other command. The factory prompt answers `yes`, `no` and `abort` are console input, not commands. | C |
+| FR-030 | Provide exactly the owner-specified console commands: `set`, `get`, `discard`, `reset`, `update`, `test fan`, `test factory`, `test led`, `reboot`, `version`, `status`, `errors`, `log`, `help` and `echo`. There is no other command. The factory prompt answers `yes`, `no` and `abort` are console input, not commands. | C |
 | FR-031 | `reset {all\|NAME}` replaces staged values with build defaults and has no effect until `update`. `reboot` turns all fans off, returns the pins to their power-on state and resets the MCU, discarding staged values. Its response header is sent and flushed before the reset. | C |
 | FR-032 | `test factory` starts the interactive factory hardware test in design Section 2.14 and returns immediately. The host polls `status` for `factory_step` and `factory_prompt`, then answers the printed question with the bare tokens `yes`, `no` or `abort`, which are prompt answers and not commands. Only the factory test uses interactive question and answer; it leaves normal control disabled until reboot. It formats the recorder, but it does not write a parameter record and does not require a loopback fixture. | C |
 | FR-033 | Frame every console response with CRLF line endings. The first line is `OK,<port>,<echo>#<CRC32>` or `FAILED,<port>,<echo>#<CRC32>`, where `<port>` is `USART0` or `USART1`, `<echo>` is the original input line with the optional command checksum suffix removed and encoded as an RFC4180 field, and `<CRC32>` is eight uppercase hexadecimal digits with no prefix. Unescaping `<echo>` must reproduce that input byte for byte, including case and any leading or trailing whitespace. The CRC is CRC-32/ISO-HDLC over the exact header bytes through the end of the echo field, excluding the final `#` and the CRC field. Every line except the terminating blank line carries exactly one response checksum; a blank line terminates the response. | C |
@@ -321,13 +322,14 @@ Hardware verification is listed in Section 5.2.
 | FR-039 | Converge in steady state at the temperature level. When `target_temp`, the ENV temperature and the heat load are constant, the temperature loop must settle to a constant fan command and hold it; there must be no limit cycle and no sustained oscillation. Apart from the `stop_temp`, `overheat_temp` and fault transitions, the command changes again only when the CTRL temperature leaves its deadband. | C |
 | FR-040 | Converge in steady state at the PWM level. With a constant target RPM, each fan's PWM duty must settle to a constant value and hold it. Measurement noise must not move the duty or produce a periodic reversal around the setpoint. | C |
 | FR-041 | Measure scheduler CPU usage and RAM usage. CPU usage is the busy fraction of the 1 ms ticks over the last second, reported as a percentage with one decimal place; a tick interrupted in thread mode while the idle task is current counts as idle, and time in interrupt handlers counts as busy. RAM usage reports used and total SRAM, and `status` also exposes the static (`.data` + `.bss`), heap used, heap total and stack high-water peak values. `get` and `status` expose `cpu_usage`, `ram_used` and `ram_total`, read live on request. | C |
+| FR-042 | Provide a leveled log and the `log {error\|warning\|info\|debug}` command. The log module keeps a bounded RAM ring of fixed-size entries with uptime, sequence number, level, module tag and single-line text; every reset clears it and nothing is written to flash. `log L` prints every retained entry at or above level L, oldest first, one checksummed CSV row per entry, and only the column-name row when none matches. Severity order is `error` > `warning` > `info` > `debug`. Log calls run in task context only, never in an ISR or the CPU fault routine, never allocate, and overwrite the oldest entry when the ring is full. | P |
 
 ### 4.2 Non-functional requirements
 
 | ID | Requirement | Status |
 | --- | --- | --- |
 | NFR-001 | The control path must not block on console output, flash or 1-wire transactions. Long operations complete asynchronously and resume the caller through an event, whatever the priority of the task that performs them. | C |
-| NFR-002 | The undervoltage reaction must be immediate and independent of the scheduler. The design target is all EN pins high within 1 ms of the PA15 falling edge, subject to the flash-fetch behavior in design Section 6. | C |
+| NFR-002 | The undervoltage reaction must be immediate and independent of the scheduler and is owned by the PA15 interrupt handler. With the flash idle, all EN pins are high within 1 ms of the PA15 falling edge. While a flash erase or program runs the core cannot execute any code: the edge stays pending and the cutoff happens at the end of the running operation, 322 ms worst case, covered by the 3.3 V hold-up (NFR-003). | C |
 | NFR-003 | The hold-up path must cover one page erase plus program (about 322 ms) with margin at the worst-case 3.3 V load. | P |
 | NFR-004 | The watchdog must reset a hung firmware and leave the fans off. | C |
 | NFR-005 | The firmware must fit in 128 KB flash and 16 KB SRAM. Stack sizes and the heap budget must be measured, not guessed. | C |
@@ -340,6 +342,8 @@ Hardware verification is listed in Section 5.2.
 | NFR-012 | I/O with latency must be asynchronous: 1-wire transactions, flash program/erase, UART DMA completion and similar operations start in the driver and complete through an event posted via `IWatched`; a task waits in its `Watcher` and runs at most one callback per `dispatch()` call in its own context. Immediate register-level accesses, such as GPIO writes, timer compare updates and status reads, are synchronous calls and must not use the wait framework. No task polls a peripheral. The 1-wire bit timing is the only busy-wait, and it uses bounded per-edge critical sections (design Section 2.4). | C |
 | NFR-013 | Runtime arithmetic must be integer or fixed point outside the control-algorithm code. The `control` task (temperature filter and adaptive outer loop) may use single-precision hardware floating point and is the only code that may contain floating-point instructions; float must never appear in interrupt handlers, the 1 ms paths, the safety path, any other task or any module interface. Runtime double precision is not permitted anywhere. The build must fail when an object outside the explicit source whitelist contains a floating-point instruction, when a whitelisted object contains a double-precision instruction, when any object references a soft single-precision helper, or when any object or the linked image references a double-precision helper. | C |
 | NFR-014 | A CPU execution fault must never continue silently: undefined instructions, memory access errors and any other HardFault, MemManage, BusFault or UsageFault must stop normal execution. With a debugger attached, the fault must stop the core at the fault point with the stacked exception frame and the fault status registers available to the debugger. Without a debugger, a fatal handler that uses no scheduler, task, driver or allocator service must request an immediate MCU reset; the reset restores the power-on pin state, so all fans turn off. | C |
+| NFR-015 | A log call must not disturb the control path: it copies one fixed-size entry under a short interrupt-disabled critical section in the caller's task context, never allocates, and is never called from an ISR, the CPU fault handler or the 1 ms paths. | P |
+| NFR-016 | The boot-referenced uptime is scheduler time counted from SysTick interrupts: a 64-bit tick counter incremented in the SysTick ISR and exposed as `uptime_ms`. Sleep loses nothing because SysTick keeps running. While the core is frozen by a flash erase or program the count pauses by design: one pending tick is serviced at completion and the frozen interval is not counted, so every deadline expires late by the frozen interval and never early, and the physical minimum waits stay conservative. Outside the frozen intervals the long-term error is the crystal's +/-20 ppm. The microsecond-level physical timing of the 1-wire buses does not depend on the uptime; it uses its own free-running timer. | C |
 
 ### 4.3 Parameter requirements
 
@@ -428,7 +432,7 @@ Validation rules:
 | FG capture | Known fan RPM matches within +/-2% using two tach pulses per revolution |
 | UART consoles | Both consoles work simultaneously at 115200 8N1; every response ends with CRLF and a blank line |
 | Console locking | Two writers serialize; writes are rejected while `test fan` or factory mode holds the lock; reads do not block; `echo on/off` is local and lock-free |
-| Command set | Exactly the fourteen listed commands are accepted; unknown commands and invalid argument forms are rejected; keywords are case-insensitive |
+| Command set | Exactly the fifteen listed commands are accepted; unknown commands and invalid argument forms are rejected; keywords are case-insensitive |
 | Response framing | Header is `OK` or `FAILED`, port, echoed original command and 8-digit uppercase CRC-32; every line except the terminating blank line ends with its own CRC; the header CRC covers the header through the echo, excluding the final `#` and CRC; the blank line terminates the response |
 | Echo field | The echo is the input minus the optional checksum, encoded as an RFC4180 field; unescaping it reproduces the input byte for byte, including case, internal spacing and leading/trailing whitespace; a line with a comma, a double quote or edge whitespace is quoted |
 | Command checksum | A matching trailing `#CRC` is accepted and the echo omits the suffix, so the response equals the plain command's; a wrong checksum returns `E_CHECKSUM` and the command does not run; a command without a suffix still works; `#` with a different digit count fails normal parsing |
@@ -448,10 +452,11 @@ Validation rules:
 | `test factory` | Start returns immediately; `status` exposes `factory_step` and `factory_prompt`; each question is printed on the control console; the bare `yes`/`no` answers apply to the current prompt; `abort` aborts; the recorder is formatted and verified empty; both LEDs on/off/blink; the other UART prints a fixed string confirmed on the control console without a loopback; EN/PWM/FG on all five fans; both sensor buses; `factory_result` PASS/FAIL; control disabled until `reboot` |
 | `test factory` failure | Failed or canceled test leaves the recorder empty or partially formatted, lights FAULT solid, raises the `factory_test` fault and rejects writes and `test fan` until `reboot` |
 | `test led` | `test led ready on/off/blink` and `test led fault on/off/blink` force only the named LED; `untest` returns it to automatic control; `status` reports `led_ready_test` and `led_fault_test`; entry into self-test, factory mode or undervoltage clears the override; unknown names and actions, self-test or factory use and undervoltage are rejected |
-| Read commands | `status`, `get`, `errors`, `version` and `help` answer without taking the console write lock; `errors` lists only current active conditions, one `type,level,device,message` row each |
+| Read commands | `status`, `get`, `errors`, `log`, `version` and `help` answer without taking the console write lock; `errors` lists only current active conditions, one `type,level,device,message` row each |
+| Log command | `log error`, `log warning`, `log info` and `log debug` print the retained entries at or above the level, oldest first, one checksummed CSV row each, with the `time_ms,level,module,message` column-name row present even when no entry matches; a missing or unknown level is `E_ARGUMENT`; the four levels order as `error` > `warning` > `info` > `debug`; a reset clears the history and a full ring replaces the oldest entry |
 | `help` and `echo` | `help` lists all commands; `help COMMAND` prints one syntax; unknown topics fail; `echo on/off` affects only the issuing console and returns to on after reset |
 | 1-wire enumeration | Exactly three sensors used per bus, correct ROM IDs and CRC; extras warned and ignored |
-| 1-wire timing | With all tasks and interrupts running, reset/presence, write and read slots meet the DS18B20 timing limits; the PA15 undervoltage latency stays below 1 ms |
+| 1-wire timing | With all tasks and interrupts running, reset/presence, write and read slots meet the DS18B20 timing limits; the PA15 undervoltage latency stays below 1 ms with the flash idle and within one FMC operation during a flash erase or program |
 | Sensor replacement | Runtime replacement is picked up by the next scan and the fault clears |
 | Sensor consensus | All-agree, one-outlier, two-outlier and missing-device cases |
 | Self-test pass | All fans >=95% `nominal_rpm`, pass reported |
@@ -465,14 +470,15 @@ Validation rules:
 | Stop temperature | `Off` at threshold, restarts at threshold +2 degC |
 | Thermal steady state | With `target_temp`, the ENV temperature and the heat load held constant and the equilibrium command between `min_pwm` and 100%, the commanded percentage settles within 5 minutes and then stays unchanged for 30 minutes; the CTRL temperature stays inside the 0.5 degC deadband; no periodic reversal. A command clamped at `min_pwm` or 100% also stays constant |
 | PWM steady state | With the commanded percentage held constant, each fan's duty settles within 30 s and then stays unchanged for 10 minutes; the filtered RPM peak-to-peak stays within 2% of the target; no periodic duty reversal |
-| Undervoltage cutoff | All EN high and PWM 0; target <1 ms after PA15 low |
+| Undervoltage cutoff | All EN high and PWM 0; with the flash idle, <1 ms after PA15 low; during a recorder write, at the end of the running FMC operation (322 ms worst case) |
 | Undervoltage gate | Release only after `T_charge` + 500 ms, about 600 ms, continuous high; any low resets |
 | Undervoltage restart | Gate + self-test rerun; previous speed not restored |
 | Writes at normal voltage | Fans keep running during recorder write |
 | Recorder power loss | Latest valid record recovered at every interruption point |
 | Watchdog | Hung task causes reset; fans off after reset |
-| CPU fault | With a debugger attached, an undefined instruction or an invalid access halts the core in the fault handler with the stacked PC at the faulting instruction and `CFSR` naming the cause; resuming halts again and never continues past the fault. Without a debugger, the same fault resets the MCU, the fans stay off and the board restarts; a persistent fault repeats the reset loop with the fans off |
+| CPU fault | With a debugger attached, an undefined instruction or an invalid access halts the core in the fault handler with the stacked PC at the faulting instruction and `CFSR` naming the cause; resuming halts again and never continues past the fault. Without a debugger, the same fault resets the MCU, the fans stay off and the board restarts; a persistent fault repeats the reset loop with the fans off; after the reset, `status.reset_cause` reports `fault` and the boot log records the retained fault status |
 | Sleep wakeup | With no task ready and the core in the idle WFI, SysTick wakes it every 1 ms; the time base loses no ticks, and PWM and FG capture keep running while the core sleeps |
+| Uptime accuracy | Across a recorder write `uptime_ms` pauses for the measured page erase/program duration instead of counting it, while across any Sleep interval it advances by the full wall time; no deadline ever expires earlier than requested; repeated writes show the pause and never a gain |
 | CPU usage | With only the idle task running, `get cpu_usage` reports 0.0% after the first window; a deliberately heavy load raises it to at least 95%; the value follows a load change within 1 s and has 0.1% resolution |
 | RAM usage | `status` reports `ram_total` 16384 and `ram_static` matching the map's `.data` + `.bss`; `ram_heap_used` and `ram_heap_total` track the heap arena; `ram_stack_peak` stays below the sum of the reserved stack sizes; `ram_used` equals `ram_static` + `ram_heap_used` |
 | Arithmetic gate | Adding a float operation to a non-whitelisted source fails the build with a clear message naming the object; a float operation in a whitelisted control source builds and runs in hardware with no soft-float helper; a double operation fails in every source; the disassembly check finds VFP instructions only in the whitelisted objects and only single-precision operands there, and no double helper appears in the image |
@@ -484,8 +490,11 @@ Validation rules:
 - Tach frequency at a known RPM matches the two-pulses-per-revolution standard
   within +/-2%; a non-compliant fan is out of scope.
 - Low-voltage threshold and hold-up measured with a variable supply.
-- Flash erase/program current and fetch-stall behavior measured; decide whether
-  the vector table and PA15 ISR must move to SRAM.
+- Flash erase/program current measured. The PA15-to-EN latency is verified
+  below 1 ms with the flash idle, and a PA15 edge that arrives during a page
+  erase is verified to take effect at the end of the operation. The uptime
+  pause across the page erase is verified to match the measured operation
+  duration (design Section 2.1).
 - 1-wire bus with exactly three sensors, with a sensor replaced at runtime and
   with more than three devices.
 - Thermal response and steady-state convergence of the adaptive loop and the
@@ -517,3 +526,8 @@ before being reported as done.
 | 0.35 | 2026-12-09 | Revise NFR-012 as directed: asynchronous I/O applies only to operations with latency (1-wire transactions, flash program/erase, UART DMA completion); immediate register-level accesses such as GPIO writes, timer compare updates and status reads are synchronous calls and must not use the wait framework; restate the 1-wire busy-wait as bounded per-edge critical sections |
 | 0.36 | 2026-12-09 | Merge the hardware and firmware requirements into one document: add the hardware requirements (HR-001 to HR-016) as Section 3, move the out-of-scope list to Section 1.1, add hardware checks to the verification section, and add the hardware design document as a companion |
 | 0.37 | 2026-12-09 | Correct three statements against the netlist: the 100 uF hold-up capacitors sit on the 24 V rail and the fan outputs have no on-board capacitance (Section 2.5 and HR-004), and the 5 V tolerance restriction covers PA0-PA7 and PB0/PB1 (Section 2.4) |
+| 0.38 | 2026-12-10 | Add the leveled log module and the `log {error\|warning\|info\|debug}` console command as directed: bounded RAM ring, four severity levels, checksummed CSV read-out of every entry at or above the requested level; update FR-027 (recorder-only statement, logs covered by FR-042), FR-030 (fifteen commands) and add FR-042 and NFR-015; add the log-command acceptance test and update the command-set and read-command tests |
+| 0.39 | 2026-12-10 | Resolve the platform review: the 1 ms undervoltage cutoff also holds during a flash erase or program, backed by the SRAM vector table and PA15 path (NFR-002); the CPU fault reset is reported as `fault` through the retained marker; extend the undervoltage, CPU fault and hardware-in-loop checks accordingly |
+| 0.40 | 2026-12-10 | Follow the design decision to drop the SRAM path and accept the FMC freeze, superseding 0.39: NFR-002 keeps the 1 ms cutoff with the flash idle and moves the cutoff to the end of the running operation (322 ms worst case) during a flash erase or program, covered by the 3.3 V hold-up; loosen the 1-wire timing and undervoltage acceptance rows and the hardware-in-loop check to match |
+| 0.41 | 2026-12-10 | Add NFR-016 and the uptime-accuracy acceptance test: the boot-referenced uptime must not be counted from SysTick interrupts, because one sticky `COUNTFLAG` cannot recover the periods missed during a stall; a free-running counter read by the SysTick ISR keeps `uptime_ms`, log timestamps and sleep deadlines exact through Sleep and flash stalls; the hardware-in-loop check now verifies the uptime delta across a page erase |
+| 0.42 | 2026-12-10 | Revise NFR-016 as directed: the uptime is the SysTick tick count again and is accepted to pause while the core is frozen by a flash operation (one pending tick serviced at completion), so deadlines expire late by the frozen interval and never early; the microsecond-level 1-wire timing moves to its own free-running timer and no longer depends on the uptime; update the uptime-accuracy acceptance row and the hardware-in-loop check |
