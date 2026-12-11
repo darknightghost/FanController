@@ -1,7 +1,7 @@
 # Fan Controller Firmware - Design
 
-**Status:** Draft v0.59 for review. This document does not approve implementation.
-**Date:** 2026-12-10
+**Status:** Draft v0.73 for review. This document does not approve implementation.
+**Date:** 2026-12-11
 **Target board:** `BoardController`, GD32F330CBT6
 **Scope:** controller firmware only. Hardware changes are out of scope.
 **Companion documents:** [requirements.md](requirements.md) contains the firmware requirements and system context; [hardware-design.md](hardware-design.md) describes the hardware.
@@ -127,16 +127,17 @@ same layered way as the clock tree:
 | Crystal frequency | PLL fields, bus and timer clocks, reloads, divisors, wait states (Section 2.1) |
 | Pin per signal | GPIO port address, pin bit mask, pin number |
 | Peripheral instance per function | Register base address, interrupt number |
-| Timer channel per PWM or FG | Compare or capture register, alternate-function number |
+| Timer channel per PWM | Compare register, alternate-function number |
+| FG source per channel | EXTI line with its vector, or a timer input channel with its mode |
 | Fan and sensor counts | Array sizes, loop bounds, compile-time count checks |
 | Active polarity per discrete signal | Driver on/off constants |
 
 ```cpp
 #include <board_config.h>
 
-inline constexpr Pin     Fan1En  = pin(BOARD_FAN1_EN);
-inline constexpr Pwm     Fan1Pwm = pwm_channel(BOARD_FAN1_PWM);
-inline constexpr Capture Fan1Fg  = capture_channel(BOARD_FAN1_FG);
+inline constexpr gpio::GPIOPin Fan1En  = gpio::GPIOPin::PB11;
+inline constexpr Pwm           Fan1Pwm = pwm_channel(BOARD_FAN1_PWM);
+inline constexpr FgSource      Fan1Fg  = fg_source(BOARD_FAN1_FG);
 
 static_assert(board::FAN_COUNT == 5);
 ```
@@ -181,8 +182,8 @@ task's private state may hold `F32` values.
 | Quantity | Representation |
 | --- | --- |
 | Temperatures, thresholds, hysteresis | `S16`, 1/16 degC (LSB 0.0625 degC) |
-| Fan target, measured and filtered RPM | `S32` RPM; tach period in 100 kHz counts |
-| PWM duty | integer compare 0-3359; commands in whole percent |
+| Fan target, measured and filtered RPM | `S32` RPM; tach period in microseconds, one TIMER14 count each |
+| PWM duty | whole percent 0-100 at the interface, mapped inside `timer` to the compare value 0-3360; `ARR + 1` = 3360 = 100% |
 | Temperature loop output `u`, aggressiveness | Q8, 1/256 percent and 1/256 of 1.0-2.0 in integer code; `F32` in the whitelisted control code; the published command is an integer percent |
 | Filter states, PI(D) gains | Q16 signed 32-bit with a 32x32 to 64-bit product and rounding shift in integer code; the whitelisted control sources may keep them as `F32` |
 | CPU usage | per-mille integer; the console prints one decimal from it |
@@ -325,9 +326,9 @@ service declared with the matching event type. A service inherits
 `IWatched<MyEvent>` and posts from its interrupt or worker path:
 
 ```cpp
-void Uart0::on_rx_idle()
+void Port::on_rx_data()
 {
-    this->IWatched<UartEvent>::set_event(UartEvent::RxIdle);
+    this->IWatched<Event>::set_event(Event::RxData);
 }
 ```
 
@@ -335,8 +336,9 @@ A task owns one `Watcher`, registers any number of watched services, events and
 callbacks, and dispatches them in its own context:
 
 ```cpp
-WatchHandle rx  = watcher.add(uart0, UartEvent::RxIdle, on_rx_idle);
-WatchHandle tx  = watcher.add(uart0, UartEvent::TxComplete, on_tx_complete);
+base::SharedPtr<uart::Port> console = uart::usart0();
+WatchHandle rx  = watcher.add(*console, uart::Event::RxData, on_rx_data);
+WatchHandle tx  = watcher.add(*console, uart::Event::TxDone, on_tx_done);
 WatchHandle fmc = watcher.add(flash, FlashEvent::Done, on_fmc_done);
 
 while (running)
@@ -469,8 +471,11 @@ stale while an ISR is using the MSP stack. [P]
 | PA15 EXTI, both edges | On low: force all EN high and PWM duty 0; set an atomic undervoltage flag; post event | Recorder debounces, owns the gate and blocks writes; fan and control stop |
 | SysTick | Increment the 64-bit tick counter; call the scheduler tick entry with `EXC_RETURN` | Tick entry samples CPU usage and pends PendSV; the switch path wakes expired sleepers |
 | PWM timers | No interrupt; the `fan` task writes compare values synchronously | Fan task handles ramps |
-| FG capture timers | Capture period; on overflow/timeout mark stale | Fan task computes RPM and runs the speed loop |
-| USART DMA TX/RX | Complete/IDLE; post console event | Console task parses and formats |
+| FG edges, F1/F2/F3/F5 | Stage 1 reads the extended `TIMER14` timestamp and posts the edge | Fan task computes the period and runs the speed loop; samples spanning an FMC freeze are discarded |
+| FG counter, F4 | No edge interrupt; `TIMER2` counts pulses in hardware and interrupts only after a 65536-pulse wrap | Fan task samples the count against `TIMER14` every control period |
+| TIMER14 update | Increments the wrap count of the 64-bit microsecond time | None; readers extend the 16-bit counter |
+| USART0/1 IDLE, TC | On IDLE, copy the new RX bytes out of the DMA staging area and post `RxData`; on TC, move the sent line to the sent slot and post `TxDone` | Console task parses and formats |
+| DMA0 ch2, ch4 | RX wrap copies the received block into the ring; the TX channels run with their interrupt disabled | Console task parses and formats |
 | FMC | Operation complete (`ENDF`); post recorder event | Recorder task continues the write sequence |
 | FWDGT | No interrupt; reset on timeout | Startup detects reset cause |
 
@@ -478,23 +483,70 @@ Interrupt priorities, 0 is the highest: [C]
 
 | Priority | Interrupt |
 | --- | --- |
-| 0 | PA15 EXTI (`EXTI4_15`) |
+| 0 | IRQ7 `EXTI4_15`: the PA15 undervoltage line first, then the F1 (EXTI7) and F2 (EXTI4) FG edges |
 | 1 | SysTick |
 | 2 | FMC (`ENDF`, shared with the FMC error flags) |
-| 3 | FG capture and overflow (`TIMER2`, `TIMER13`) |
-| 4 | USART0/1 DMA (TX complete, RX IDLE) |
+| 3 | IRQ5 `EXTI0_1`: the F3 (EXTI0) and F5 (EXTI1) FG edges; TIMER2 (F4 counter wrap); TIMER14 (time-base wrap) |
+| 4 | USART0/1 (`IDLE`, `TC`) and DMA0 channels 2 and 4 |
 | 15 | PendSV, the lowest |
 
 The part implements the upper four priority bits. `AIRCR.PRIGROUP` keeps its
 reset value, which leaves all implemented bits in the preemption field, so the
 ordering is strict with no subpriorities; each driver programs its IRQ
 priority from a named constant in this table and priorities never change at
-runtime. PA15 preempts every other handler; only the 1-wire bit critical
-sections mask it, for at most 100 us (OI-38). PendSV is the lowest exception
-so a context switch never preempts any handler.
+runtime. PA15 preempts every other handler; within its shared vector the
+dispatcher checks line 15 before the two fan lines, and the fan stage 1 is
+sized to finish in under 1 us, so an undervoltage edge never waits a
+measurable time for a fan edge. Only the 1-wire bit critical sections mask it,
+for at most 100 us (OI-38). PendSV is the lowest exception so a context switch
+never preempts any handler.
 
-DMA is used only for the two USART consoles. PWM, FG capture and all other
-timers/counters use interrupts. No timer uses DMA.
+The exception table is the part's native vector table, relocated to SRAM. [C]
+`platform` defines it as an 84-entry array of handler pointers, aligned to 512
+bytes (the table is 336 bytes and `VTOR` requires a power-of-two alignment),
+and its `.data` image carries the default handlers. `platform::start` copies
+`.data`, including the table, then writes `SCB->VTOR` with the SRAM base under
+`DSB`/`ISB`, before any interrupt is enabled. The image still begins with a
+flash table: the core fetches the reset stack pointer and entry address from
+it, and a fault taken before the `VTOR` switch runs from the flash entries.
+
+A driver registers its handler once during `init`:
+
+```cpp
+namespace platform
+{
+
+enum class Irq : U8
+{
+    Fmc, Timer2, Timer14, DmaUsart0, DmaUsart1,
+    Usart0, Usart1, SysTick,
+    Exti0, Exti1, Exti4, Exti7, Exti15,
+};
+
+using Isr = void (*)();
+
+void register_isr(Irq irq, Isr isr) noexcept; // @note init phase only
+
+} // namespace platform
+```
+
+`Irq` is a closed set of virtual interrupt numbers, not raw NVIC numbers; a
+value is added when a source appears. Each value carries a compile-time trait
+with its NVIC vector, its optional EXTI line and its priority from the table
+above. A dedicated vector receives the handler pointer directly, so the
+hardware enters the driver handler with no indirection. A vector shared by
+several sources is platform property: the native slot holds a platform
+dispatcher, which reads `EXTI_PD`, acknowledges each pending line, checks line
+15 (PA15) first and calls the registered second-level handler for the line.
+Registering one slot twice is a fatal initialization error, and a
+`static_assert` rejects sources of one vector that disagree on the priority,
+so the F1/F2 edges cannot drift away from PA15's level 0. `register_isr`
+programs the priority and enables the vector. The interface is register-only:
+no allocation, no lock and no runtime priority change.
+
+DMA is used only for the two USART consoles. PWM raises no interrupt; the FG
+edges and the TIMER2/TIMER14 interrupts are the only timer-domain interrupts.
+No timer uses DMA.
 
 Every device interrupt in the table posts its deferral through the owning
 service's `IWatched` part; the task runs the work in a `Watcher` callback.
@@ -506,8 +558,10 @@ task logs the event after it wakes.
 
 The PA15 ISR is the one exception among the maskable interrupts to the "ISR
 only posts" rule because fan power must be cut before any task can run. It is
-an ordinary flash-resident handler. While an FMC erase or program is in
-progress no code runs at all, so the edge stays pending and the handler runs
+an ordinary flash-resident handler reached through the IRQ7 dispatcher. The
+SRAM table does not change the freeze behavior: while an FMC erase or program
+is in progress no code runs at all, because instruction fetch stalls whatever
+the table location, so the edge stays pending and the handler runs
 as soon as the operation completes, within one page erase plus the program
 that follows it (322 ms worst case). Outside an FMC operation the delay is
 the normal interrupt latency. Cutting the fans after the freeze is
@@ -538,8 +592,9 @@ do not post an event, and the `fault` task cannot recover them.
     continues past the fault.
   - No debugger: restore the pin states first — drive every output latch
     high and clear every GPIO port to its power-on configuration with
-    register writes only, skipping any port whose clock gate in `RCU_APB2EN`
-    is still closed, so the path is safe before `gpio::init()` has run. Then
+    register writes only, skipping any port whose clock gate in `RCU_AHBEN`
+    is still closed, so the path is safe whatever modules have or have not
+    configured their pins yet. Then
     write the retained marker, write `AIRCR` with `VECTKEY` and
     `SYSRESETREQ`, and spin. The MCU resets immediately and all fans turn
     off. This is a direct reset request, not a watchdog timeout. A fault that
@@ -580,10 +635,10 @@ and stack-usage reports are available.
 | `fault` | 1 | Runtime fault events, startup state changes | Runtime fault aggregation, system state machine, watchdog monitoring |
 | `recorder` | 2 | Write requests, FMC completion, undervoltage events | Undervoltage supervisor (debounce, recovery gate, write blocking), block/cluster writes, recovery, parameter persistence |
 | `1wire` | 3 | Bus operation requests | Reset/presence and bit/byte timing on both buses; posts results as events; no DS18B20 protocol |
-| `fan` | 4 | 100 ms timer, FG events, command changes | FG capture processing, fan channel state machines, per-fan speed loops, sequential ramps, self-test ramp/measure |
-| `led` | 5 | 100 ms timer | READY/FAULT blink patterns |
+| `fan` | 4 | 100 ms timer, FG edges, command changes | FG period and count processing, fan channel state machines, per-fan speed loops, sequential ramps, self-test ramp/measure |
+| `led` | 5 | 100 ms sleep | READY/FAULT blink patterns |
 | `control` | 6 | 1 s sensor timer, 30 s control timer, sensor results, fault events, `test factory` request, console input, step timers | Temperature filter, adaptive outer loop, `Off`/`Percent`/`Full` request; DS18B20 protocol over `1wire` watcher callbacks, consensus; self-test and factory test sequencing |
-| `console` | 7 | USART DMA/IDLE events | Line parsing, command execution, status formatting |
+| `console` | 7 | USART IDLE, TC and DMA events | Line parsing, command execution, status formatting |
 | `idle` | 8 | Always ready | Loop executing WFI only |
 
 Every task except `idle` is registered by its owning module in that module's
@@ -608,10 +663,14 @@ Under shutdown the provider drops its private pointers and keeps
 dispatching until every interface object it created has been destroyed;
 the last release destroys the object, and its destructor posts the
 provider's `Released` event. Only then does the provider perform its
-shutdown action in its own context and return. Consumers acquire their
+shutdown action in its own context and return. A taskless service such as
+`uart` has no provider to retire; the destructor of its last service object
+performs the shutdown action directly (Section 2.3.1). Consumers acquire their
 copies before any shutdown can start, so none can appear late and block a
-provider indefinitely. The reference count is atomic; every release
-happens in a task context. Every call goes through a held copy, and no raw
+provider indefinitely. The reference count is atomic; every release that
+can destroy an object happens in a task context, because an interrupt
+handler's temporary copy cannot be the last reference (Section 2.3.1).
+Every call goes through a held copy, and no raw
 pointer or reference to an interface object is kept, so a destroyed
 interface object cannot be entered again: the ordering needs no liveness
 flag, lock or extra arbitration, and a consumer that has dropped its
@@ -645,22 +704,22 @@ While factory mode is active, the `fan` task hands the fan outputs to the
 
 | Module | Responsibility | Depends on |
 | --- | --- | --- |
-| `platform` | Startup assembly, vector table, `.data`/`.bss`, FPU enable, the C-linkage power-on entry `platform::start`, the interrupt and idle stacks, `main` call; register definitions, the compile-time clock plan (`Clk`, `make_clocks`, `CPU_HZ`, wait-state table) and the switch in `platform::init` (fault enables, debug watchdog hold, HXTAL start with timeout, PLL, wait states, prescalers), the normal `platform::reboot` and the abnormal `platform::reboot_abnormal` shared by the fault vectors and startup failures, reset-cause decoding including the retained fault marker, CPU fault trapping (Section 1.4.1) | linker script, `base` types |
-| `clock` | SysTick at 1 ms and its vector stub that captures `EXC_RETURN`, the 64-bit tick counter behind `SteadyClock`, the tick-entry registration point and `clock::SteadyClock` itself (the `Duration = Milliseconds` and `TimePoint = TimePoint<Duration>` aliases and a coherent `now()` in every context); no task, no PendSV, no peripheral gates | platform, base |
-| `gpio` | Pin mode, output latch, EXTI configuration | platform |
-| `timer` | PWM (TIMER0/1/15), FG capture (TIMER2/13) | platform |
-| `uart` | USART0/1, DMA TX/RX; store buffers come from `base` | platform, gpio, base |
+| `platform` | Startup assembly, the native exception table in SRAM and `VTOR`, `.data`/`.bss`, FPU enable, the interrupt registration interface (`Irq`, `register_isr`) and the shared-vector dispatchers, the C-linkage power-on entry `platform::start`, the interrupt and idle stacks, `main` call; register definitions, the compile-time clock plan (`Clk`, `make_clocks`, `CPU_HZ`, wait-state table) and the switch in `platform::init` (fault enables, debug watchdog hold, HXTAL start with timeout, PLL, wait states, prescalers), the normal `platform::reboot` and the abnormal `platform::reboot_abnormal` shared by the fault vectors and startup failures, reset-cause decoding including the retained fault marker, CPU fault trapping (Section 1.4.1) | linker script, `base` types |
+| `clock` | SysTick at 1 ms and its vector stub that captures `EXC_RETURN`, the 64-bit tick counter behind `SteadyClock`, the TIMER14 microsecond time base at 1 MHz with its wrap counter, the tick-entry registration point and `clock::SteadyClock` itself (the `Duration = Milliseconds` and `TimePoint = TimePoint<Duration>` aliases and a coherent `now()` in every context); no task, no PendSV, no peripheral gates | platform, base |
+| `gpio` | Pin-level helper library with no pins of its own and no `init`: mode, output latch, alternate-function selection, EXTI line configuration (mask, edge, pending clear) | platform |
+| `timer` | PWM (TIMER0/1/15) and the glitch-free handover of its own five pins (latch low, compare 0, then alternate function); the F4 pulse counter on TIMER2 with its own alternate-function input pin | platform, gpio |
+| `uart` | USART0/1 and DMA0: two `Port` services over the wait framework, created by the getters through per-port weak handles and freed on the last release (the constructor enables, the destructor disables), pin and register setup, the RX staging copy and the TX ownership handoff; no task | platform, gpio, base, schedule |
 | `1wire` | Bit-banged 1-wire master; owns the free-running TIMER16 at 1 MHz for its microsecond delays; reset/presence, read/write bits, event posting | gpio, platform, base, schedule |
 | `sensors` | DS18B20 protocol: enumeration, conversion, CRC8, consensus, filtering; runs in the `control` task | 1wire, log, base |
-| `fan_control` | EN/PWM/FG channel driver, per-fan speed loop, ramps, self-test support, the `IFan` interface objects and the channel cut at task retirement | gpio, timer, log, base, schedule |
-| `led` | READY/FAULT patterns | gpio, timer, schedule |
+| `fan_control` | EN/PWM/FG channel driver with its own pin configuration (EN outputs and FG EXTI inputs), the four FG edge handlers (EXTI7/EXTI4/EXTI0/EXTI1), FG measurement (periods from edge timestamps, the F4 count window, the FMC-freeze discard), per-fan speed loop, ramps, self-test support, the `IFan` interface objects and the channel cut at task retirement | gpio, timer, log, base, schedule |
+| `led` | READY/FAULT patterns | gpio, schedule |
 | `console` | Command parser, status formatting, write-lock client | uart, controller, recorder, log, base, schedule |
 | `recorder` | Undervoltage supervisor; record/block/cluster/superblock layout, write and recovery | flashrom, log, base, schedule |
 | `flashrom` | FMC page erase/program, `ENDIE` interrupt, status | platform |
 | `controller` | System state, fault arbitration, temperature control, self-test and factory sequencing, parameter manager (staging, validation, published snapshot) | sensors, fan_control, recorder, led, log, base, schedule, clock |
 | `schedule` | Scheduler core: task registration and `start_tasks`, task control blocks and stacks, ready selection, the exit service (`IWatched`), the normal reboot `schedule::reboot()` and task retirement, the idle task and its WFI loop with the shutdown return, tick entry, deadline-ordered sleeper list, `WaitPort` implementation and task sleep, critical sections, stack painting and CPU usage statistics | platform, clock, base |
 | `log` | Leveled log ring in RAM: fixed-size entries, bounded formatting, snapshot read-out for the console; no persistence | schedule, clock, base |
-| `base` | The fixed-width type aliases (`U8`-`U64`, `S8`-`S64`, `F32`, `F64`) and `Byte`, the freestanding equivalent of `std::byte` (a scoped enumeration over `unsigned char` with the standard bitwise and shift operators and `to_integer`; Section 1.2.1), the minimal freestanding chrono (`Duration`/`TimePoint` templates, the `Seconds`/`Milliseconds`/`Microseconds` aliases, exact `duration_cast`, wrapped-difference comparison), the async wait framework (`IWatched`/`Watcher`/`WaitPort`), containers, ring buffers, allocator wrapper, smart pointers, utility code, RAM statistics | 3rdparty/tinyalloc |
+| `base` | The fixed-width type aliases (`U8`-`U64`, `S8`-`S64`, `F32`, `F64`) and `Byte`, the freestanding equivalent of `std::byte` (a scoped enumeration over `unsigned char` with the standard bitwise and shift operators and `to_integer`; Section 1.2.1), the minimal freestanding chrono (`Duration`/`TimePoint` templates, the `Seconds`/`Milliseconds`/`Microseconds` aliases, exact `duration_cast`, wrapped-difference comparison), the async wait framework (`IWatched`/`Watcher`/`WaitPort`), containers, ring buffers (`RingBuffer`), the linear byte buffer (`LinearBuffer` with a capacity and a used length and its `Span` views), the text sink (`Writer` over either buffer, with inline per-type `Formatter` specializations and a literal-only `FormatString` checked at compile time), allocator wrapper, smart pointers (`SharedPtr` with atomic counts, `WeakPtr` with atomic `lock` and control blocks kept alive by the weak handles, `UniquePtr` in the move-only array form with a fixed allocator deleter), utility code, RAM statistics | 3rdparty/tinyalloc |
 | `3rdparty/tinyalloc` | C11 heap allocator, used only inside `base` | none |
 
 The wait framework lives in `base`: a service inherits `IWatched` and posts
@@ -671,6 +730,13 @@ interface (Section 1.3.2), so a driver that only raises events includes `base`
 and never `schedule`, while a module that owns a worker task registers it in
 its `init` and includes `schedule` as well (Section 1.5). Only services with
 latency raise events; a register-level driver returns its result directly.
+
+Pin ownership: every module opens the pins of its own function in its
+`init` — mode, output latch, alternate function, EXTI line — and `gpio`
+provides the helpers without owning a pin or running an `init` of its own.
+The output latch is written to its safe level before the pin becomes an
+output, and no module writes EN low before its PWM channel holds the
+intended duty (Section 2.2). [C]
 
 The existing placeholder directories `shedule` and `start` should be
 renamed to `schedule` and merged into `platform` before implementation. [P]
@@ -706,9 +772,12 @@ call order, pointer lifetime) or units need to be stated.
 Initialization convention: a module's one-shot initialization function is
 named `init` and lives in the module namespace, `<module>::init()`; `main`
 calls them in the order of Section 1.7. A module without one-shot
-configuration has no `init`. Each module enables its own peripheral clock
-gates in its `init`: `gpio` the port and AFIO gates, `timer` its timers,
-`1wire` TIMER16, `uart` the USART and DMA gates, `flashrom` the FMC gate. A
+configuration has no `init`. Each module enables the peripheral clock gates
+it needs in its `init`, including the port gates of its own pins: `timer`
+TIMER0/1/15 and TIMER2 plus its ports, `1wire` TIMER16 and its port, `uart`
+the USART and DMA gates plus its ports, `led` its port, `fan_control` the
+ports of its EN and FG pins, `flashrom` the FMC gate; a port gate shared by
+several modules is enabled by each of them. A
 module that owns a worker task registers it in the same `init` through
 `schedule::register_task(...)`; a registration only records the task
 (Section 1.5). `platform::init` programs only the clock tree and opens no
@@ -721,16 +790,17 @@ peripheral gate. [C]
 2. The vector-table reset entry points directly at the C-linkage power-on
    entry `start`; there is no separate `Reset_Handler`. `start` is startup
    assembly in `source/platform/start.S` and keeps the initial MSP at the top
-   of SRAM as the interrupt stack. It copies `.data`, zeroes `.bss`, enables
-   the FPU (`SCB->CPACR` CP10/CP11 full access, `FPCCR.ASPEN|LSPEN`, then
-   `DSB`/`ISB`) and paints the interrupt stack and the idle stack. Until it
-   switches stacks it uses registers only, so the painting does not clobber a
-   frame of its own. Its last steps point PSP at the 8-byte aligned top of the
-   idle stack, switch thread mode to it (`CONTROL.SPSEL`) and call `main`.
-   `main` runs on the idle stack from its first instruction; exceptions keep
-   using MSP. Everything before `main` is assembly; whitelisted code may then
-   execute VFP instructions; the check in Section 1.2.1 keeps every other
-   source integer.
+   of SRAM as the interrupt stack. It copies `.data`, which contains the
+   initialized exception table, zeroes `.bss`, points `SCB->VTOR` at the SRAM
+   table under `DSB`/`ISB`, enables the FPU (`SCB->CPACR` CP10/CP11 full
+   access, `FPCCR.ASPEN|LSPEN`, then `DSB`/`ISB`) and paints the interrupt
+   stack and the idle stack. Until it switches stacks it uses registers only,
+   so the painting does not clobber a frame of its own. Its last steps point
+   PSP at the 8-byte aligned top of the idle stack, switch thread mode to it
+   (`CONTROL.SPSEL`) and call `main`. `main` runs on the idle stack from its
+   first instruction; exceptions keep using MSP. Everything before `main` is
+   assembly; whitelisted code may then execute VFP instructions; the check
+   in Section 1.2.1 keeps every other source integer.
 3. `main` runs the global constructors (the `.init_array` walk; the table
    can hold global objects such as smart pointers) and then the early
    sequence. `platform::init()` enables the configurable fault handlers and
@@ -748,10 +818,12 @@ peripheral gate. [C]
    need scheduling for their blocking waits, so the rest of the boot sequence
    runs from this point with the scheduler up, in the same context and on the
    same stack. [C]
-4. `gpio::init()`: before any pin is switched to output mode, set the EN
-   output latches high and the PWM output latches low, then configure the
-   pins as outputs. This prevents a glitch that could enable a fan at
-   100%. [C]
+4. No central pin initialization: each module opens the pins of its own
+   function in its `init`, writing the output latch to its safe level
+   (EN high, PWM low, LED high) before the pin becomes an output. The fans
+   stay unpowered through their EN pull-ups until the self-test commands
+   them, and no module writes EN low before the PWM channel holds the
+   intended duty (Section 2.2). [C]
 5. Initialize the LEDs. READY starts blinking because the power state is not
    confirmed yet.
 6. Initialize the undervoltage EXTI. The startup gate is polled from the boot
@@ -765,9 +837,12 @@ peripheral gate. [C]
    is 600 ms proposed [P]. If it is low, keep all fans off and keep READY
    blinking. This is a blocking startup step: do not initialize the remaining
    peripherals or start the self-test before it passes.
-8. Initialize the timers, UARTs, 1-wire buses and flash recorder. The consoles
-   are initialized at the driver level but the command service remains
-   disabled. Write one `boot` log entry with the reset cause.
+8. Initialize the timers, UARTs, 1-wire buses and flash recorder. Each driver
+   registers its interrupt handler through `platform::register_isr` in its
+   `init`; the first registration of a shared EXTI vector installs the
+   platform dispatcher. The consoles are initialized at the driver level but
+   the command service remains disabled. Write one `boot` log entry with the
+   reset cause.
 9. Load the newest valid parameter record. If none is valid, use build
    defaults and raise a warning.
 10. Run the automatic self-test. All fans are off at this point. The test
@@ -870,7 +945,8 @@ Fault details:
 | SysTick | 1 ms = 84,000 core clocks |
 | Uptime | `clock::SteadyClock` over a 64-bit SysTick tick count, 1 ms per serviced tick; Sleep loses nothing; an FMC stall pauses the count by decision |
 | PWM | 25 kHz = 84 MHz / 3360; `PSC = 0`, `ARR = 3359` |
-| FG capture | 100 kHz = 84 MHz / 840; `PSC = 839`; 10 us resolution; 16-bit period up to 655 ms |
+| FG time base | TIMER14 free-running at 1 MHz (`PSC = 83`), 16-bit, wraps every 65.536 ms; the update interrupt maintains the wrap count of the 64-bit microsecond time |
+| FG sources | F1/F2/F3/F5 timestamp edges through EXTI7/EXTI4/EXTI0/EXTI1; F4 counts pulses on TIMER2_CH0 in external clock mode |
 | 1-wire timer | TIMER16 free-running at 1 MHz (`PSC = 83`), 16-bit, wraps every 65.5 ms, no interrupt |
 | Console | 115200 8N1 [C] |
 
@@ -888,7 +964,7 @@ compile-time constant computed from the layer above:
 | Crystal | `HXTAL_HZ` from the generated header |
 | PLL and core | PLL divider, multiplier and register encoding; `CPU_HZ` |
 | Bus clocks | AHB, APB1, APB2 and the timer clocks, within the 84/42 MHz limits |
-| Peripherals | SysTick reload, PWM `ARR`, FG capture `PSC`, TIMER16 prescaler, USART divisors, FMC wait states |
+| Peripherals | SysTick reload, PWM `ARR`, TIMER14 and TIMER16 prescalers, USART divisors, FMC wait states |
 
 ```cpp
 // platform: the only clock plan
@@ -900,26 +976,26 @@ inline constexpr U32 CPU_HZ = Clk.cpu_hz;
 inline constexpr U32 FMC_WAIT_STATES = flash_wait_states(CPU_HZ);
 
 // each module derives its own values from the plan, in its own header
-inline constexpr U32 SYSTICK_RELOAD = CPU_HZ / SYSTICK_HZ - 1;          // clock
-inline constexpr U32 PWM_ARR        = Clk.timer0_hz / PWM_HZ - 1;       // timer
-inline constexpr U32 FG_PSC         = Clk.timer2_hz / FG_SAMPLE_HZ - 1; // timer
-inline constexpr U32 TIMER16_PSC    = Clk.timer16_hz / WIRE_HZ - 1;     // 1wire
+inline constexpr U32 SYSTICK_RELOAD = CPU_HZ / SYSTICK_HZ - 1;           // clock
+inline constexpr U32 PWM_ARR        = Clk.timer0_hz / PWM_HZ - 1;        // timer
+inline constexpr U32 TIMER14_PSC    = Clk.timer14_hz / TIME_US_HZ - 1;   // clock
+inline constexpr U32 TIMER16_PSC    = Clk.timer16_hz / WIRE_HZ - 1;      // 1wire
 
 static_assert(Clk.cpu_hz == CPU_TARGET_HZ);
 static_assert(Clk.apb1_hz <= 42'000'000);
 static_assert(CPU_HZ % SYSTICK_HZ == 0);
 static_assert(Clk.timer0_hz % PWM_HZ == 0);
-static_assert(Clk.timer2_hz % FG_SAMPLE_HZ == 0);
+static_assert(Clk.timer14_hz % TIME_US_HZ == 0);
 static_assert(Clk.timer16_hz % WIRE_HZ == 0);
 static_assert(SYSTICK_RELOAD <= 0xFFFFFF);
 static_assert(PWM_ARR <= 0xFFFF);
-static_assert(FG_PSC <= 0xFFFF);
+static_assert(TIMER14_PSC <= 0xFFFF);
 static_assert(TIMER16_PSC <= 0xFFFF);
 ```
 
 `HXTAL_HZ` comes from the generated header and `CPU_TARGET_HZ` is the only
 core-clock literal in the source; the peripheral rates (`SYSTICK_HZ`,
-`PWM_HZ`, `FG_SAMPLE_HZ`, `WIRE_HZ`, `CONSOLE_BAUD`) are named constants.
+`PWM_HZ`, `TIME_US_HZ`, `WIRE_HZ`, `CONSOLE_BAUD`) are named constants.
 `make_clocks` selects the PLL fields and the bus prescalers, computes the
 timer clocks and rejects an inexact or unsupported combination at compile
 time. The plan lives in `platform`, which also owns the wait-state table and
@@ -937,12 +1013,15 @@ base has no RC drift. [C]
 
 The uptime is a 64-bit SysTick tick counter behind `clock::SteadyClock`: the
 ISR increments it and calls the scheduler tick entry. `SteadyClock` is the
-module's only time interface: its `Duration` is `base::chrono::Milliseconds`
+module's only scheduler-facing time interface: its `Duration` is
+`base::chrono::Milliseconds`
 (signed 64-bit, 1 ms per count) and its `TimePoint` is
 `base::chrono::TimePoint<base::chrono::Milliseconds>`, a count since the
 epoch; `clock::init()` and `clock::set_tick_entry()` remain boot and
-scheduler plumbing, not time queries. The microsecond aliases serve `1wire`
-and `fan_control`; no microsecond value reaches the clock or the scheduler.
+scheduler plumbing, not time queries. The microsecond aliases serve `1wire`,
+`fan_control` and the FG timestamp read of `clock`; the `SteadyClock`
+interface stays millisecond-only and no microsecond value reaches the
+scheduler.
 Sleep loses nothing, because SysTick keeps running and wakes the
 core every millisecond. An FMC erase or program freezes the core: the tick
 cannot be serviced, one pending tick is taken at completion, and the frozen
@@ -973,6 +1052,18 @@ by the two-instruction SysTick vector stub (`mov r0, lr; b`); the scheduler
 tests bit 2. Until `schedule::init()` registers an entry, the ISR counts
 only. [C]
 
+Alongside the millisecond tick, TIMER14 free-runs at 1 MHz as the microsecond
+witness of the fan measurement (Section 2.6). Its 16-bit counter wraps every
+65.536 ms; the update interrupt maintains a wrap count, and a reader extends
+the counter by sampling the wrap count, reading the counter and repeating
+when the wrap count changed, then adding one when `UPIF` is still set because
+the wrap has happened but its service has not run yet. The counter runs
+through Sleep. During an FMC freeze the CPU cannot service the update, so
+several wraps collapse into one pending flag: the increment across the freeze
+comes out short by the missed wraps, the fan discard rule rejects the sample
+that spans it, and later intervals are exact again. TIMER14 has no pin, no
+DMA and no other user. [C]
+
 Flash wait states are verified on the board: the datasheet claims zero wait at
 84 MHz, but do not rely on that without checking the actual device. If the
 device needs a wait state, only the table inside `flash_wait_states` changes;
@@ -983,22 +1074,100 @@ at 84 MHz, so even the first high-speed fetch already uses it. [O]
 ### 2.2 GPIO and safe states
 
 The concrete ports and pins are board facts from `board_config.h`
-(Section 1.2); the steps below name the default build's signals.
+(Section 1.2); the text below names the default build's signals.
 
-Initialization order is safety-critical:
+Every module opens the pins of its own function in its `init` (Section 1.7);
+`gpio` is a helper library, not a pin owner. Two rules make the pin states
+safe:
 
-1. Set the EN output latches high (fans off).
-2. Set the PWM output latches low (0% duty).
-3. Set the LED output latches high (LEDs off).
-4. Configure the pins as push-pull outputs.
-5. Configure the FG pins as inputs. The external 10 k pull-ups define the idle
-   level; an internal pull-up is optional. [P]
-6. Configure PA15 as an input with EXTI on both edges.
-7. Configure the 1-wire pins as open-drain outputs with the external 4.7 k
-   pull-ups.
+- Within a module, write the output latch to its safe level before switching
+  a pin to output mode: EN high (fans off), PWM low (0% duty), LED high
+  (off). The latch can be written while the pin is still an input; the value
+  appears when the pin becomes an output.
+- No module writes EN low before its PWM channel is configured and its
+  compare value holds the intended start duty.
 
-The firmware must never write EN low before the corresponding PWM channel is
-configured and its compare value is set to the intended start duty.
+The helper interface acts on exactly one pin per call; a caller that opens
+several pins calls it once per pin. Both configuration functions are used
+only while a module's `init` opens that module's pins; no runtime path
+reconfigures a pin. [P]
+
+```cpp
+namespace gpio
+{
+
+enum class GPIOPin : U8
+{
+    // value = port code << 4 | pin index; port codes 0-5 stand for A-F
+    PA0 = 0x00, ... PA15 = 0x0F,
+    PB0 = 0x10, ... PB15 = 0x1F,
+    PC13 = 0x2D, PC14 = 0x2E, PC15 = 0x2F,
+    PF0 = 0x50, PF1 = 0x51, PF6 = 0x56, PF7 = 0x57,
+};
+
+enum class Mode    : U8 { Input, Output, Alternate, Analog };
+enum class Output  : U8 { PushPull, OpenDrain };
+enum class Pull    : U8 { Floating, Up, Down };
+enum class Trigger : U8 { Rising, Falling, Both };
+
+struct PinConfig
+{
+    Mode   mode;
+    Output output = Output::PushPull; // driver type
+    Pull   pull   = Pull::Floating;
+    U8     af     = 0;                // AF number, Mode::Alternate only
+};
+
+void configure_pin(GPIOPin pin, PinConfig config) noexcept;
+void configure_pin_exti(GPIOPin pin, Trigger trigger) noexcept;
+void write_pin(GPIOPin pin, bool level) noexcept;
+void toggle_pin(GPIOPin pin) noexcept;
+bool read_pin(GPIOPin pin) noexcept;
+
+}
+```
+
+`PinConfig` carries the mode, the driver type used by output and alternate
+modes, the pull and the AF number used by `Mode::Alternate`.
+`configure_pin` writes those attributes of one pin and fixes the output speed
+at the lowest setting (the fastest signals on this board are the 25 kHz PWM
+and the 115200 baud UART); it never touches the output latch, so the caller
+keeps the latch-before-mode rule above, and it enables no clock gate because
+the port gates belong to the pin's owner (Section 1.7). `configure_pin_exti`
+configures one pin's EXTI line: source selection, edge trigger, pending clear
+and unmask; it enables the SYSCFG clock itself (idempotent, so every EXTI
+user may call it), the pin must already be an input, and the call must run
+after `platform::register_isr` (Section 1.4), so an unregistered second-level
+slot never receives an edge. `write_pin` and `toggle_pin` are single
+`BOP`/`BC`/`TG` register writes to the output latch and are safe in every
+context; `read_pin` returns the pin level from `ISTAT`. The enumerators cover
+the bonded pins of the LQFP48 package; the port code is also the `RCU_AHBEN`
+offset (bit 17 + code) and the `SYSCFG_EXTISS` source value, and the low
+nibble gives the pin index, bit mask and EXTI line. `board_config.h` assigns
+each signal directly, `inline constexpr gpio::GPIOPin EN_F1 =
+gpio::GPIOPin::PB11;` (Section 1.2). [P]
+
+The reset state is safe without any firmware action: the EN pins are high-Z
+and the external 10 k pull-ups hold the P-FET gates high, so the fans stay
+unpowered, even though the floating PWM pins are pulled to what the fan
+connector sees as 100% duty.
+
+Per-function pin setup:
+
+- EN outputs: push-pull, latched high, configured by the fan channel driver.
+- PWM outputs: `timer::init` opens its own five pins. It latches them low as
+  GPIO outputs, programs each channel in PWM mode 1 with compare 0 (the
+  channel output is then inactive, so the pin is low for the whole period)
+  and selects the timer alternate function only after that. The handover
+  cannot glitch because the timer output is already low when the pin joins
+  it. [C]
+- FG inputs: F1/F2/F3/F5 as inputs with EXTI on the rising edge, configured
+  by the fan channel driver; F4 as the TIMER2_CH0 alternate-function input,
+  configured by `timer`. The external 10 k pull-ups define the idle level;
+  an internal pull-up is optional. [P]
+- PA15: input with EXTI on both edges, configured with the undervoltage
+  supervisor (Section 2.11).
+- 1-wire pins: open-drain outputs with the external 4.7 k pull-ups.
 
 ### 2.3 UART console
 
@@ -1006,12 +1175,163 @@ configured and its compare value is set to the intended start duty.
 
 - Two identical consoles: USART0 on PA9/PA10 and USART1 on PA2/PA3.
 - 115200 8N1, no flow control. [C]
-- DMA for TX and RX. The DMA completion/IDLE interrupt posts a `UartEvent`
-  through the service's `IWatched` part; the console task's watcher wakes the
-  task, which drains the ring buffer supplied by `base`.
-- Enqueuing bytes for transmission and taking a received byte are plain
-  synchronous calls; only an operation that must wait for the DMA to finish
-  uses the watcher.
+- The service shape is settled: `uart` has no task, and it exposes one
+  `Port` service per console. `init` configures both USARTs and their DMA
+  channels but enables neither port; the module keeps one empty
+  `base::WeakPtr<Port>` per port. A getter locks its weak pointer and
+  returns the port when one is alive, or constructs a `Port`, stores the
+  weak copy and returns the new one when none is. The constructor enables
+  the port and the destructor disables it, so the hardware is live exactly
+  while at least one consumer holds a copy, and input arriving before the
+  console service starts is never received. [P]
+
+```cpp
+namespace uart
+{
+
+enum class Event : U16
+{
+    RxData, ///< The RX ring holds new bytes.
+    TxDone, ///< The line is out; its buffer waits in the sent slot.
+};
+
+enum class Which : U8
+{
+    Usart0, ///< Control console on PA9/PA10.
+    Usart1, ///< Auxiliary console on PA2/PA3.
+};
+
+class Port : public base::IWatched<Event>
+{
+public:
+    /// @note Programs the RX DMA channel from the staging buffer and enables
+    /// the USART.
+    explicit Port(Which which) noexcept;
+    /// @note Tears the enables down under an interrupt mask; member
+    /// destruction frees a buffer still in flight in the releasing task.
+    ~Port() noexcept;
+
+    /// @param line Line to send; `data_size` is the length, 1 to 65535 bytes.
+    /// @return False when a line is in flight; the buffer is not moved then.
+    /// @note One line at a time, no queue; the port owns the buffer until
+    /// `take_sent()`; a line still waiting in the sent slot is freed by the
+    /// next send.
+    bool send(base::LinearBuffer&& line) noexcept;
+    /// @return The completed line's buffer, or an empty one when none waits;
+    /// called from the `TxDone` callback.
+    base::LinearBuffer take_sent() noexcept;
+    /// @return Bytes moved out of the RX ring, at most `out.size()`.
+    U16 receive(base::Span<Byte> out) noexcept;
+    /// @return True when no line is in flight and the wire is idle.
+    bool tx_idle() const noexcept;
+};
+
+/// @note Task context only; creates the port when none is alive.
+base::SharedPtr<Port> usart0() noexcept;
+/// @note Task context only; creates the port when none is alive.
+base::SharedPtr<Port> usart1() noexcept;
+
+void init() noexcept; // @note Init phase only; configures both, enables neither.
+
+} // namespace uart
+```
+
+- The module keeps no raw pointer; the two weak handles are its only
+  references to the ports. In the normal run the console task holds both
+  ports for its whole lifetime, so a port is created once at console start,
+  outside the control path, and destroyed once at shutdown. The getters run
+  in task context only; between tasks the check-and-create needs no lock
+  because task context is never preempted by another task, and no interrupt
+  calls a getter. Replacing a weak handle after construction runs under a
+  short interrupt mask, so a handler observes either the old or the new
+  handle, never a torn pair. [P]
+- The interrupt handlers are free functions registered once by `init`; each
+  handler `lock()`s its port's weak handle on every event. The control block
+  behind the handle owns the port until the last strong reference is gone
+  and stays allocated while the module's weak handle points at it, so
+  `lock()` on a port that has already been destroyed merely reports empty.
+  A failed lock clears the pending flags and drops the byte. `lock()` is
+  atomic and allocation-free, and the handler releases its copy before
+  returning; that copy can never be the last reference, because no task
+  runs while the handler is active and the handlers do not nest. [P]
+- The destructor runs in the task that releases the last copy, with
+  interrupts masked: it disables both DMA channels, clears `IDLEIE`,
+  `TCIE`, `DENT`, `DENR`, `REN`, `TEN` and `UEN`, and clears the pending
+  flags. A line still in flight is cut; member destruction then frees the
+  in-flight and the sent buffer in the same task, so a release needs no
+  empty sent slot. Two caller rules remain: the `reboot` path flushes its
+  response through `tx_idle()` before releasing, and a consumer declares
+  its `WatchHandle`s after the port copies, so the handles are destroyed
+  first and deregister before the port can die. [P]
+- `send` takes the line by ownership: the port holds the
+  `base::LinearBuffer` while the line is in flight and moves it into the
+  sent slot when `TC` fires, without freeing anything in the handler.
+  The submitting task reclaims it in its `TxDone` callback with
+  `take_sent()`; a completed buffer that was not reclaimed is freed by the
+  next `send`, so a forgotten reclaim cannot wedge the port. One line is in
+  flight at a time, so a line cannot interleave with another writer's, and
+  the sent slot is empty whenever a line is in flight, which is what lets
+  the `TC` handler move instead of free. A deeper send queue is deliberately
+  not kept: the single submitting task formats a line in microseconds
+  against milliseconds of wire time, so a queue would only hold more heap
+  and move the completion bookkeeping into the handler, while the wait for
+  `TxDone` already services `RxData`. The move in `send` and the reclaim
+  run under a short critical section; the disposals run outside it, because
+  a critical section must not call the allocator. `receive` has the console
+  task as its single consumer. All of these are task-context calls. [P]
+- A port has exactly one submitting task, the console task: it submits,
+  reclaims and is the only watcher that registers `TxDone`. The console
+  task allocates one line `base::LinearBuffer` per port when it opens the
+  port, with capacity for the longest line (about 224 B), and reuses it
+  for every line: `resize_data(0)` starts a line, a `base::Writer` over
+  the buffer appends the text and its `#CRC32` suffix, then `send` hands
+  it over. Allocation
+  exhaustion is a defect under the budgeted heap (Section 4), so the
+  response path has no failure branch; the buffer is freed with the port.
+  The factory prompt therefore cannot be written to the port by `control`
+  (the factory bullet below). [P]
+- RX: DMA0 writes the port's 32 B staging buffer in circular mode. The DMA
+  wrap interrupt and the USART IDLE interrupt copy the new bytes into the
+  port's 256 B `base::RingBuffer` and post `RxData`; watcher coalescing
+  removes duplicate notifications.
+  `IDLEC` and `TCC` are cleared through `USART_INTC`, so the CPU never reads
+  `RDATA` and cannot steal a byte from the DMA. [P]
+- TX: each line is one DMA run over the owned buffer on the port's TX
+  channel, whose interrupt stays disabled. `send` clears the channel's
+  transfer-complete flag and `TCC`, programs the memory address and count,
+  orders the caller's stores to the buffer with `DSB`, sets `TCIE` and
+  enables the channel. The USART `TC` interrupt then moves the buffer to
+  the sent slot, clears `TCC` and `TCIE` and posts `TxDone`, so `TxDone`
+  means the wire is idle, not merely that the DMA handed over the last
+  byte. The longest line is about 220 B for a fully quoted 96-character
+  echo behind the `FAILED` header. The `reboot` path flushes its response
+  through `tx_idle()` and cannot race a coalesced event. [P]
+- `init` opens its own pins with `gpio::configure_pin` (PA9/PA10 and PA2/PA3,
+  alternate push-pull, AF1), enables USART0EN (`RCU_APB2EN` bit 14),
+  USART1EN (`RCU_APB1EN` bit 17), `DMAEN` (`RCU_AHBEN` bit 0) and the `PAEN`
+  gate, programs the 8N1 frame format and both baud divisors, configures the
+  two DMA channel pairs (directions, widths, RX circular mode, RX higher
+  priority) and registers `Usart0`, `Usart1`, `DmaUsart0` and `DmaUsart1` at
+  priority 4; it enables neither USART and starts no transfer. The `Port`
+  constructor programs the RX DMA channel from the staging buffer, clears
+  the pending flags and sets `UEN`, `REN`, `TEN`, `DENT`, `DENR` and
+  `IDLEIE`; the TX channel is armed per line by `send` and keeps its
+  interrupt disabled. USART0 stays on APB2 (`RCU_CFG2.USART0SEL` keeps its
+  reset value 00 and is never written) at 84 MHz; USART1 is on APB1 at
+  42 MHz; both divisors are compile-time constants. USART0 keeps the default
+  DMA channels 1 (TX) and 2 (RX) - the `SYSCFG` remap bits stay 0 - and
+  USART1 uses channels 3 and 4. [P]
+- Buffers: the 32 B staging window and the 256 B RX `base::RingBuffer`
+  total 288 B per port; the ports are created through the `base` allocator
+  on the first getter and freed on the last release, 576 B of heap while
+  they are alive. The line is a `base::LinearBuffer` owned by the port, one
+  per port and about 224 B, allocated with the port and reused line after
+  line; the 512 B TX ring is gone (Section 5). [P]
+- Factory prompts are the only unsolicited output. The single-submitter
+  rule leaves no direct path from `control` to a port, so the prompt has to
+  go through the console task; how that request is carried, and whether a
+  reply frame must stay contiguous across a prompt, remain open. Prompt
+  lines carry no checksum, so a host can tell them apart. [O]
 - Input is line-based. A line ends with CRLF; a lone LF is also accepted for
   bench terminals. Lines are at most 96 characters excluding the terminator.
   Empty and whitespace-only lines are ignored and produce no response.
@@ -1505,8 +1825,8 @@ the only commands that drive fans directly.
   an FMC stall, but a stall corrupts the transaction in flight, which the
   protocol layer catches by CRC and retries. TIMER16
   belongs to `1wire`; the `timer` module does not touch it. Do not use a
-  TIMER2 capture channel for 1-wire delays; TIMER2 is fully occupied by FG
-  capture.
+  timer channel for 1-wire delays; TIMER16 is the only timer assigned to
+  that role.
 - Do not run a whole transaction with interrupts disabled. Protect only each
   timing-critical edge with a bounded critical section of at most 100 us: the
   write-0 low phase, the write-1 low phase, the read-slot low phase plus its
@@ -1584,31 +1904,76 @@ does not directly change `stop_temp` or `overheat_temp`. [C]
 
 Low-level channel driver responsibilities:
 
-- Configure EN as a push-pull output, initially high.
-- Configure PWM as a timer alternate-function output, initially 0% duty.
-- Configure FG as a timer input-capture input on the rising edge.
+- Configure EN as a push-pull output, latched high before the mode switch.
+- The PWM pins belong to `timer`: `timer::init` latches them low as GPIO
+  outputs, programs each channel in PWM mode 1 with compare 0 so the channel
+  output is inactive and the pin low, then selects the timer alternate
+  function. The handover is glitch-free because the timer output is already
+  low when the pin joins it. [C]
+- Configure the FG sources: an EXTI input on the rising edge for F1/F2/F3/F5
+  (this driver), a TIMER2_CH0 alternate-function input for F4 (`timer`).
 - Never use EN as a PWM signal.
 
 PWM:
 
 - 25 kHz, edge-aligned, 0-100% duty.
-- `duty = compare / (ARR + 1)`; `ARR = platform::Clk.timer0_hz / PWM_HZ - 1` (3359 at
-  84 MHz).
+- The interface takes whole percent, 0-100, and the module maps it internally
+  to the compare value: `compare = (percent * (ARR + 1) + 50) / 100` with
+  `ARR = platform::Clk.timer0_hz / PWM_HZ - 1` (3359 at 84 MHz). 0 maps to 0
+  (inactive all period) and 100 maps to `ARR + 1` = 3360, one past the last
+  counter value, which keeps the output active for the whole period (true
+  100%); 1% maps to 34. [C]
+- `duty = compare / (ARR + 1)`, compare in 0..3360.
 - Use the timer's shadow/preload register so a duty update takes effect at the
   next period boundary.
 - TIMER0 CH0/CH3 require the advanced-timer main output enable (`POEN`).
 
 FG:
 
-- Capture rising edges. The MCU-side signal is inverted relative to the fan's
-  open-collector FG, so a rising edge corresponds to the fan pulling FG low.
-- 100 kHz capture clock, 10 us resolution. Compute the period from successive
-  captures; handle counter overflow. The speed loop keeps the period as
-  `base::chrono::Microseconds` (10 counts per microsecond) and derives RPM
-  from that unit.
-- A channel with no capture for `max(1 s, 5 * last period)` while commanded to
-  run is stale, evaluated in `base::chrono::Microseconds`. During startup, use
-  a grace period of 3 s, or 5 s for a 150 mm fan. [P]
+- The MCU-side signal is inverted relative to the fan's open-collector FG, so
+  a rising edge is the fan pulling FG low, one pulse. [C]
+- Four channels use EXTI on that rising edge: F1 = EXTI7, F2 = EXTI4 (both in
+  IRQ7), F3 = EXTI0 and F5 = EXTI1 (both in IRQ5). The handler is stage 1
+  only: it reads the extended TIMER14 microsecond value and the uptime,
+  stores the pair in the channel's edge slot and posts the edge; the `fan`
+  task computes each period between successive timestamps. At most one
+  TIMER14 wrap fits between two edges
+  (the shortest period is 1.5 ms at 20000 RPM, the longest 60 ms at
+  500 RPM, both below 65.536 ms), so the extended value never misses a wrap
+  inside a period. [C]
+- F4 is the only FG net that can clock a timer: TIMER2_CH0 runs in external
+  clock mode 0 (`SMC = 111`, `TRGS = 101` CI0FE0, `CH0MS = 01`, input with
+  filter) and counts pulses in hardware. There is no edge interrupt; the
+  update interrupt fires only when the 16-bit counter wraps after 65536
+  pulses, which no real fan reaches inside a 1 s window (the wrap takes 98 s
+  at 20000 RPM), so it is a backstop that flags a glitch storm rather than
+  part of the measurement. [C]
+- The speed loop keeps an edge-channel period as
+  `base::chrono::Microseconds`, one TIMER14 count per microsecond, and
+  derives RPM from it. F4 samples `(count, TIMER14)` every control period
+  and slides a 1 s window; `RPM = 30 * delta_count * 1e6 / delta_us`,
+  evaluated in 64 bits because the product exceeds 32.
+  One count of quantization is 30 RPM at 1 s, so F4 cannot hold the 5 RPM
+  deadband of the edge channels: its loop uses a 30 RPM hold floor
+  (Section 2.7.2), and below about 6000 RPM its steady-state accuracy is
+  coarser than 0.5% of the target. This is the accepted cost of hardware
+  counting on the one pin with a timer input. [C]
+- The counting path is immune to an FMC freeze: the pulse count and the
+  TIMER14 window run in the same timer domain, so the ratio is correct
+  whether the timers keep running while the core is frozen or stop with it.
+- An edge channel is not immune. Its timestamps are TIMER14 counts, which
+  keep running while the SysTick-based uptime pauses; the discard rule
+  compares the TIMER14 interval with the `SteadyClock` interval of the same
+  sample. A mismatch above 5 ms means the core was frozen during the
+  interval (premise OI-21), so the sample is discarded and its timestamp
+  becomes the new reference. A freeze whose duration lands within 5 ms above
+  a whole number of TIMER14 wraps produces a small mismatch and a
+  plausible-looking period; only bench data on the real erase and program
+  durations can bound that case. [P]
+- A channel with no valid pulse for `max(1 s, 5 * last period)` while
+  commanded to run is stale, evaluated in `base::chrono::Microseconds`;
+  during startup the grace period is 3 s, or 5 s for a 150 mm fan. For F4
+  the same rule reads a zero count over a full window. [P]
 - Convert period to RPM with `RPM = 60 * f_FG / 2`, using the two pulses per
   revolution defined by the four-wire fan standard.
 
@@ -1683,14 +2048,19 @@ pwm         = feedforward + Kp * error + Ki * integral
 - Clamp `pwm` to `[min_pwm, 100]` while running.
 - Freeze the integrator when the output is saturated in the direction of the
   error (anti-windup).
-- Filter `measured_rpm` before the loop uses it, for example a moving average
-  over the last four periods, so capture jitter and PWM quantization do not
-  drive the loop. [P]
+- Filter `measured_rpm` before the loop uses it. An edge channel averages
+  the last four periods, so edge jitter and PWM quantization do not drive the
+  loop; the F4 count window is a 1 s average by construction and needs no
+  further filter. [P]
 - Deadband hold: while `abs(error)` is at most 0.5% of `target_rpm` or 5 RPM,
   whichever is larger, keep the current duty unchanged and freeze the
   integrator; the proportional term is not applied inside the deadband.
   Leave the hold when the error exceeds 1.0% of `target_rpm` or 10 RPM,
-  whichever is larger, so the deadband has hysteresis. [P]
+  whichever is larger, so the deadband has hysteresis. F4 adds its
+  measurement floor: one count over the 1 s window is 30 RPM, so its hold
+  band is `max(0.5% of target, 30 RPM)` and its exit band is
+  `max(1.0% of target, 60 RPM)`, and below about 6000 RPM it settles only
+  to within 30 RPM (Section 2.6). [P]
 - Update the duty in whole-percent steps; a computed change smaller than one
   percentage point is not applied.
 - At a constant target the loop converges to a fixed duty. The deadband stops
@@ -1758,7 +2128,8 @@ criterion need bench tuning. [O]
 #### 2.7.5 FG loss and fan damage
 
 - While a channel is commanded to run (`Percent > 0` or `Full`), a missing FG
-  for `max(1 s, 5 * last period)` means the channel is damaged. [P]
+  for `max(1 s, 5 * last period)` means the channel is damaged. For the
+  counted channel the same rule reads a zero count over a full window. [P]
 - During the startup grace period, FG loss is ignored.
 - While `Off` or `Percent(0)`, FG loss is not a fault.
 - Under-speed detection: with PWM at 100% and the target above the measured
@@ -2028,8 +2399,10 @@ the deadband width remain open. [O]
     none, stay off. READY carries the undervoltage indication.
   - Overtemperature does not change FAULT by itself; existing fault patterns
     remain. [C]
-- Both LEDs are driven by a 100 ms LED task. The blink pattern is one second
-  total (500 ms on, 500 ms off). [C]
+- Both LEDs are driven by a 100 ms LED task. It sleeps 100 ms through the
+  scheduler on the millisecond time base; the LED module uses no timer
+  hardware. The blink pattern is one second total (500 ms on, 500 ms off).
+  [C]
 - If both a warning and a severe condition are present, the severe pattern wins.
 - `test led {ready|fault} {on|off|blink}` overrides the automatic pattern of the
   named LED: `on` and `off` force the light state, `blink` runs the same 1 Hz,
@@ -2725,6 +3098,111 @@ constexpr Byte& operator>>=(Byte& value, U32 shift) noexcept;
 template <typename To>
 constexpr To to_integer(Byte value) noexcept;
 
+// A non-owning view of a contiguous range; constness comes from T.
+template <typename T>
+class Span
+{
+public:
+    constexpr Span() noexcept;
+    constexpr Span(T* data, U32 size) noexcept;
+    constexpr T* data() const noexcept;
+    constexpr U32 size() const noexcept;
+    constexpr bool empty() const noexcept;
+    constexpr T& operator[](U32 index) const noexcept;
+};
+
+// An owning linear byte buffer with a capacity and a used length.
+class LinearBuffer
+{
+public:
+    LinearBuffer() noexcept;
+    explicit LinearBuffer(U32 buffer_size) noexcept;
+    LinearBuffer(const LinearBuffer& other) noexcept;
+    LinearBuffer(LinearBuffer&& other) noexcept;
+    ~LinearBuffer() noexcept;
+    LinearBuffer& operator=(const LinearBuffer& other) noexcept;
+    LinearBuffer& operator=(LinearBuffer&& other) noexcept;
+
+    void resize_buffer(U32 buffer_size, bool copy) noexcept;
+    void resize_data(U32 data_size) noexcept;
+
+    void write(Byte value) noexcept;
+    void write(Span<const Byte> bytes) noexcept;
+
+    Byte* data() noexcept;
+    const Byte* data() const noexcept;
+    U32 buffer_size() const noexcept;
+    U32 data_size() const noexcept;
+    bool empty() const noexcept;
+
+    operator Span<Byte>() noexcept;
+    operator Span<const Byte>() const noexcept;
+};
+
+// An owning wrap-around byte ring; one writer and one reader context.
+class RingBuffer
+{
+public:
+    RingBuffer() noexcept;
+    explicit RingBuffer(U32 buffer_size) noexcept;
+    RingBuffer(RingBuffer&& other) noexcept;
+    ~RingBuffer() noexcept;
+    RingBuffer& operator=(RingBuffer&& other) noexcept;
+
+    void clear() noexcept;
+
+    U32 capacity() const noexcept;
+    U32 used() const noexcept;
+    U32 free() const noexcept;
+
+    void write(Byte value) noexcept;
+    void write(Span<const Byte> bytes) noexcept;
+    U32 read(Span<Byte> out) noexcept;
+};
+
+// The compile-time-checked C++20 format string; string literals only.
+template <typename... Args>
+class FormatString
+{
+public:
+    template <U32 Size>
+    consteval FormatString(const char (&text)[Size]) noexcept;
+    constexpr const char* data() const noexcept;
+    constexpr U32 size() const noexcept;
+};
+
+// The specifier parser and renderer of one supported type; the primary is
+// declared only. Each specialization provides
+// `constexpr void parse(Span<const char> spec)` and
+// `template <typename Sink> void write(Sink& out, const T& value) const`.
+template <typename T>
+struct Formatter;
+
+// A text sink over a byte backend: LinearBuffer or RingBuffer.
+template <typename Backend>
+class Writer
+{
+public:
+    /// @param checksum_enabled Track the CRC-32 of every byte written.
+    explicit Writer(Backend& backend, bool checksum_enabled = false) noexcept;
+
+    /// @return True when CRC-32 tracking is on.
+    bool checksum_enabled() const noexcept;
+    /// @param enabled Track or stop tracking; set before the first byte.
+    void set_checksum_enabled(bool enabled) noexcept;
+
+    void write(Byte value) noexcept;
+    void write(Span<const Byte> bytes) noexcept;
+
+    template <typename... Args>
+    void format(FormatString<Args...> fmt, Args&&... args) noexcept;
+
+    /// @note Appends `#` and the eight uppercase hex digits of the CRC-32
+    /// over the bytes written so far; the suffix is not covered; does
+    /// nothing when tracking is off.
+    void append_checksum() noexcept;
+};
+
 } // namespace base
 
 namespace base::chrono
@@ -3025,6 +3503,83 @@ drag the clock identity into `base`, whose watcher must carry a deadline
 without naming any clock. The millisecond specialization is exactly
 `clock::SteadyClock::TimePoint`, because both name the same type.
 
+`base::Span<T>` is a non-owning pointer-and-size view; `T` carries the
+constness (`Byte` or `const Byte`), so one template serves both.
+`base::LinearBuffer` owns one linear byte range with two sizes: `buffer_size`
+is the capacity and `data_size` the used length, and `data_size <=
+buffer_size` always holds. Storage comes from the `base` allocator;
+exhaustion is a defect rather than a runtime condition, because the heap is
+budgeted (OI-19), so no LinearBuffer operation has an allocation-failure
+path. Copy construction and copy assignment make the target equal to the
+source, storage included; move construction and move assignment steal the
+storage and leave the source empty, so a LinearBuffer moves through an
+interrupt handler without allocating.
+`resize_buffer(size, copy)` changes the capacity: with `copy` the first
+`min(old data_size, size)` bytes survive and `data_size` clamps to the new
+capacity; without it the new storage is zeroed and `data_size` becomes 0.
+`resize_data(size)` only moves the used length inside the capacity. The span
+conversion covers the first `data_size` bytes, never the whole capacity.
+`write` appends at `data_size` and advances it; a write that would pass the
+capacity is a defect, because every caller sizes the buffer to its worst
+case.
+
+`base::RingBuffer` owns a wrap-around byte range from the same allocator.
+One context writes and one reads, and there is no internal lock. `write`
+appends at the write cursor and drops the bytes that do not fit; full is a
+normal state, and `free()` lets a writer check before it composes. `read`
+moves up to `out.size()` bytes out in order; `capacity`, `used` and `free`
+report the sizes; `clear` discards the contents. No operation allocates
+after construction.
+
+`base::FormatString<Args...>` is the C++20 format string. It is constructed
+only from a string literal, and its `consteval` constructor validates the
+text against `Formatter<Args>` for every replacement field, so a wrong
+field count, a missing formatter or an unsupported specifier fails the
+build. The supported argument types are `bool`, `char`, every integer type,
+`const char*` and `Span<const char>`; floats and enumerated types have no
+formatter on purpose (NFR-013). The accepted grammar is the C++20
+replacement-field syntax limited to `[[fill]align][0][width][.precision]
+[type]` with `<`, `>` and `^` alignment, `d`, `x`, `X`, `b`, `o`, `c` and
+`s` conversions, and a string truncation precision; there is no locale, no
+sign or alternate-form flag, no dynamic width or precision, and no
+user-defined formatter.
+
+`base::Formatter<T>` renders one supported type. `parse` reads the spec
+text; the same function serves the `consteval` check and the runtime pass,
+so validation and rendering cannot disagree. `write` is a template over the
+sink and is inline by construction. A format call expands through a fold
+expression into straight-line byte writes: no type-erased argument array,
+no function pointer, no allocation and no runtime recursion. The price is
+code, not data: each argument type combination instantiates its own
+conversion code.
+
+`base::Writer<Backend>` is a non-owning text sink over a `LinearBuffer` or
+a `RingBuffer`, and it keeps no position of its own, because the backend's
+append point is the position (`data_size` or the write cursor). `write`
+appends raw bytes for output that is not formatted, such as quoted and
+escaped echo text; `format` appends one validated format expansion.
+Neither buffer type formats: the `Writer` is the only formatting front end
+in the firmware. A `Writer` is constructed per use over the buffer it
+fills; formatting a response line into a `LinearBuffer` through it is what
+produces the bytes that `uart::Port::send` takes.
+
+The `Writer` also carries the per-line checksum as a property. With
+tracking on, every byte written through `write` or `format` also feeds a
+CRC-32/ISO-HDLC accumulator, and `append_checksum` appends `#` and the
+eight uppercase hexadecimal digits of the value over the bytes written so
+far, without covering the suffix itself. The accumulator starts fresh with
+the ISO-HDLC initial value at construction and tracks only bytes written
+through this `Writer`, so one `Writer` serves one line; the
+property is given to the constructor or set with `set_checksum_enabled`
+before the first byte, and `checksum_enabled` reads it. The console enables
+tracking
+for every response line, including body rows and `help` lines, and leaves
+it off for the local echo, which is not a framed line.
+
+Every linear byte buffer in the firmware is a `base::LinearBuffer`; its
+wrap-around sibling is `base::RingBuffer`. Ring windows, DMA staging windows
+and fixed-layout records keep their own storage.
+
 Interfaces:
 
 - `fan_control::set_command(FanCommand)` is the only normal control input.
@@ -3054,13 +3609,18 @@ Interfaces:
   the wrapped-difference rule lives in the point type. Only I/O with latency
   participates; register-level calls return their result immediately. There
   are no coroutines and no `std::function`.
-- `clock::init()` programs and starts SysTick and the 64-bit tick counter;
+- `clock::init()` programs and starts SysTick, the 64-bit tick counter and
+  the TIMER14 microsecond time base at 1 MHz;
   `clock::SteadyClock::now()` returns the counter coherently in every
   context (the ISR publishes the two halves under a short interrupt mask,
   readers retry on a changed high word, Section 2.1), and
-  `clock::SteadyClock` is the only time interface, with
+  `clock::SteadyClock` is the only scheduler-facing time interface, with
   `Duration = base::chrono::Milliseconds` and
-  `TimePoint = base::chrono::TimePoint<Duration>`.
+  `TimePoint = base::chrono::TimePoint<Duration>`. A second query,
+  `clock::microseconds()`, returns the extended TIMER14 value as
+  `base::chrono::Microseconds` in any context; only `fan_control` consumes
+  it, for the FG timestamps and count windows (Section 2.6), and it never
+  feeds a scheduler deadline.
   `clock::set_tick_entry(entry)` stores the scheduler entry the ISR calls
   after counting, passing the raw
   `EXC_RETURN` captured by the two-instruction SysTick vector stub; until it
@@ -3096,6 +3656,13 @@ Interfaces:
   a `RamStats` from the linker symbols, the heap wrapper and the stack ranges
   registered by the scheduler. The consoles read both live on every
   `get`/`status` request; neither is part of the `SystemStatus` snapshot.
+- `platform::register_isr(Irq, Isr)` installs one interrupt handler in the
+  native vector table during initialization (Section 1.4). `Irq` is the
+  closed enumeration of virtual interrupt numbers; a dedicated vector stores
+  the handler pointer directly, a shared EXTI vector keeps the platform
+  dispatcher and stores the handler in the second-level table (PA15 checked
+  first), and a second registration of one slot is a fatal initialization
+  error.
 - `platform::init()` is `main`'s first call: it enables the configurable fault
   handlers, sets `DBG_CTL0.FWDGT_HOLD`, starts HXTAL with a 20 ms timeout that
   ends in the abnormal reboot, enables the FMC gate, writes the flash
@@ -3115,7 +3682,7 @@ Interfaces:
   any context including the four fault vectors and startup before drivers
   exist. It masks interrupts. With a debugger attached it loops on `BKPT`;
   otherwise it restores the pin states first (every output latch high,
-  every port cleared, ports whose `RCU_APB2EN` gate is still closed
+  every port cleared, ports whose `RCU_AHBEN` gate is still closed
   skipped), writes the retained marker with the given status and requests
   `SYSRESETREQ`. Boot reports it as `fault` with the recorded status
   (Section 1.4.1).
@@ -3146,7 +3713,8 @@ Interfaces:
 | Core clock | 84 MHz | C |
 | Arithmetic | Integer and Q16 fixed point outside the `control` task; the whitelisted `control` sources use single-precision hardware floating point under a hard-float ABI with lazy stacking; no `F64` anywhere | C |
 | PWM period | 40 us (25 kHz) | C |
-| FG capture resolution | 10 us | C |
+| FG edge time base | TIMER14 free-running at 1 MHz, 1 us per count | C |
+| F4 count resolution | 30 RPM at the 1 s window, one pulse of quantization | C |
 | 1-wire time base | TIMER16 free-running at 1 MHz, 1 us per count; HXTAL accuracy | C |
 | 1-wire bit critical section | at most 100 us; reset low may stretch | P |
 | SysTick | 1 ms | C |
@@ -3179,6 +3747,7 @@ Interfaces:
 | Watchdog | estimated during implementation | O |
 | Recorder region | last 16 KB | P |
 | Log ring | 16 x 64 B = 1 KB in static RAM, plus a 1 KB console snapshot; volatile; capacity follows the RAM budget | P |
+| UART port objects | 32 B DMA staging window and a 256 B RX `base::RingBuffer` per port, 288 B each, 576 B of heap while both ports are alive; one `base::LinearBuffer` line per port, about 224 B, allocated with the port and reused for every line | P |
 
 Flash and SRAM budgets are not frozen. The implementation must produce a map
 file and a stack-usage report, then adjust the task stacks, heap and recorder
@@ -3203,7 +3772,7 @@ dynamic allocation is allowed in the control path.
 | OI-16 | Runtime under-speed window | 2% of `max_rpm` peak-to-peak over 10 s, no fixed timeout; warning <95% of target, severe <70% of target (`Full` uses `nominal_rpm`); with `max_rpm` up to 20000 the absolute window reaches 400 RPM, so a low target may need a tighter or target-relative window; consider a long safety cap if a fan never stabilizes | Bench tuning |
 | OI-17 | Watchdog timeout and feed policy | Estimate during implementation; `fault` task with check-ins | Implementation estimate |
 | OI-19 | Stack sizes and heap budget | Measure from map, `ram_stack_peak` and stack usage; CMake substitutes the values into the generated linker script | After first build |
-| OI-21 | Low-voltage response target | 1 ms from PA15 edge to EN high with the flash idle, and at the end of the running FMC operation (322 ms worst case) during a flash erase or program; the test also measures the freeze duration | Verify on board |
+| OI-21 | Low-voltage response target | 1 ms from PA15 edge to EN high with the flash idle, and at the end of the running FMC operation (322 ms worst case) during a flash erase or program; the test also measures the freeze duration and confirms that TIMER14 keeps counting while the core is frozen, which the FG discard rule of Section 2.6 requires | Verify on board |
 | OI-22 | AFC1524DG current rating | Verify the current rating on the actual fan label/datasheet | Hardware check |
 | OI-28 | Pairwise sensor chain case (two consistent pairs) | Use the common device and report a warning | Confirm |
 | OI-30 | Cold power-on gate | 600 ms is proposed at power-on; confirm whether a cold start should use the same gate or a shorter confirmation | Confirm |
@@ -3214,8 +3783,9 @@ dynamic allocation is allowed in the control path.
 | OI-36 | Blocking `test fan` lock scope | The issuing console blocks and holds the write lock for the whole test; the other console may only read and may cancel with Ctrl-C; one row is emitted per completed fan | Confirm |
 | OI-37 | Console protocol schema stability | Protocol version starts at 1; adding `status` keys or CSV columns is backward compatible; removing or renaming a key or changing a CRC rule requires a version bump | Confirm |
 | OI-38 | 1-wire bit timing under preemption | TIMER16 1 MHz polling with critical sections of at most 100 us; the PA15 EXTI is either left unmasked with BASEPRI or delayed by at most 100 us; verify all slots and the PA15 latency with a logic analyzer | Bench test |
-| OI-39 | Per-fan PWM loop gains and deadband | PI with feedforward; hold inside 0.5% of the target or 5 RPM with exit at 1.0% or 10 RPM; whole-percent duty steps | Bench tuning |
+| OI-39 | Per-fan PWM loop gains and deadband | PI with feedforward; hold inside 0.5% of the target or 5 RPM with exit at 1.0% or 10 RPM; whole-percent duty steps; F4 holds with a 30 RPM floor and exits at 60 RPM because its 1 s count window quantizes to 30 RPM | Bench tuning |
 | OI-41 | Uptime across an FMC stall | Accepted: the tick count pauses while the core is frozen and resumes at completion, so deadlines expire late, never early; the bench check only confirms the pause equals the measured page erase/program duration across a recorder write | Board test |
+| OI-42 | Interrupt table and shared-vector bring-up | Confirm on the first board that the `VTOR` switch reaches the SRAM table, that a dedicated vector and the shared IRQ7 dispatch (PA15 checked first) enter the registered handlers, and that a duplicate registration triggers the fatal trap | Bring-up check |
 
 ---
 
@@ -3282,6 +3852,20 @@ dynamic allocation is allowed in the control path.
 | 0.57 | 2026-12-10 | Settle the clock interfaces as directed and restructure the boot around the scheduler: the tick entry takes the raw `EXC_RETURN` captured by a two-instruction SysTick vector stub and the scheduler tests bit 2; the uptime is a plain modulo-2^64 counter published under a short interrupt mask and read with a high-low-high retry, so reads are coherent in every context; deadline tests and sleeper ordering compare wrapped differences, the saturating add is dropped and `UINT64_MAX` is not a `forever` sentinel (unbounded waits use `dispatch()`); `schedule::init()` moves into the early sequence so the boot sequence, which needs scheduling for its blocking waits, keeps running in `main` as the idle task; `main` walks a possibly non-empty `.init_array` before any `init` (global smart pointers are allowed; constructors use no driver or scheduler service); every module registers its worker task in its own `init`, `schedule::start_tasks()` starts the registered set at the end of the boot sequence with interrupts masked so the first switch is one atomic hand-over, and `schedule::idle_task()` is the WFI loop, which returns only after a normal shutdown; the normal reboot is provided by the scheduler (`schedule::reboot()` sets the shutdown state, posts the exit `IWatched` and wakes the sleepers, every task returns from its entry and providers retire only after the interface objects they created have been destroyed by their consumers' releases (`base::SharedPtr<IFan>` getters; a call is only possible through a held copy, so a released object is unreachable), so the `fan` task cuts the channels after `control` has dropped its pointers, `main` walks `.fini_array` in reverse and the terminal `platform::reboot()` restores the pins and requests `SYSRESETREQ`), while the register-only abnormal `platform::reboot_abnormal()` stays with the fault vectors and the HXTAL timeout and also masks interrupts and restores the pin states; the firmware adopts the `base` fixed-width aliases (`U8`-`U64`, `S8`-`S64`, `F32`/`F64`, built from GCC's exact-width predefined types rather than from library headers) in place of the stdint and float spellings, and `base` defines `Byte` as the builtin `unsigned char` for raw byte buffers, because the freestanding image has no `std::byte`; CPU usage counts 100% until the idle loop starts; the time interfaces are wrapped in a minimal freestanding chrono as directed: `base::chrono::Milliseconds` (signed 64-bit 1 ms count) and `TimePoint`, with point arithmetic and comparisons modulo 2^64 and ordering by wrapped difference; `clock::SteadyClock` is the only time interface (`Duration`/`TimePoint` aliases and a coherent `now()` in every context), `Watcher::wait_for`/`wait_until` and `schedule::sleep_for`/`sleep_until` take the chrono types, `WaitPort` carries the request so `base` never calls the clock, and the status snapshot and log entries store `TimePoint` while the console renders the epoch count; update Sections 1.1, 1.2.1, 1.3, 1.3.2, 1.3.3, 1.4, 1.4.1, 1.5, 1.6, 1.7, 2.1, 2.3, 2.3.3, 2.15, 2.16, 3.1, 4 and 5 |
 | 0.58 | 2026-12-10 | Rework the time types as directed around the generic `Duration<Rep, Period>` and `TimePoint<Duration>` templates over a `Ratio<Num, Den>` period tag: `Duration` is a unit-carrying signed 64-bit count and `TimePoint` a count since the epoch with modulo-2^64 point arithmetic and wrapped-difference comparison, and the `Seconds`, `Milliseconds` and `Microseconds` aliases cover every unit the firmware uses; `duration_cast` is exact-only, so a microsecond quantity cannot silently truncate into an early millisecond deadline; the microsecond aliases serve the `1wire` bit delays and the `fan_control` period and RPM arithmetic, while the scheduler, watcher bounds, log entries and status snapshot stay in `clock::SteadyClock`'s millisecond `Duration`/`TimePoint`; `TimePoint` is tagged by its duration type and not by a clock template parameter, which would drag the clock identity into `base`; the log entry time and the status uptime are typed `clock::SteadyClock::TimePoint`, and `log` and `controller` add `clock` to their dependencies because both read `SteadyClock::now()`; update Sections 1.1, 1.3.2, 1.6, 2.1, 2.4, 2.6, 2.16 and 4 |
 | 0.59 | 2026-12-10 | Define `Byte` as the freestanding equivalent of `std::byte` as directed: the `unsigned char` alias of 0.57 is replaced by the standard's own definition, `enum class Byte : unsigned char {};`, with the bitwise and shift operators and `to_integer`, so `Byte` is a distinct type with no arithmetic and no implicit conversions and no longer coincides with `U8`; unlike `std::byte`, a defined enumeration has no permission to alias other objects, and the design never views an object through `Byte` because records are serialized field by field; update Sections 1.2.1, 1.6 and 4 |
+| 0.60 | 2026-12-11 | Settle the interrupt and FG-measurement architecture as directed, superseding the flash-resident table of 0.47 and the FG-capture priority of 0.55: the native 84-entry exception table moves to SRAM (`VTOR`, 512-byte alignment) and is activated in `platform::start` after the `.data` copy, while the flash table stays the reset source and the pre-switch fault source; drivers register handlers through `platform::register_isr(Irq, Isr)` with a closed virtual-number enumeration and compile-time traits (NVIC vector, EXTI line, priority, and an equal-priority check per vector); dedicated vectors take the handler directly, shared EXTI vectors keep a platform dispatcher with a second-level table and PA15 checked first; IRQ7 runs at priority 0 carrying PA15 and the F1/F2 fan edges, IRQ5 at priority 3 carries F3/F5, and SysTick keeps clock's own `EXC_RETURN`-capturing entry; the FG allocation is option B: F1/F2/F3/F5 timestamp rising edges through EXTI7/4/0/1 and F4 counts pulses on TIMER2_CH0 in external clock mode 0; TIMER14 becomes the 1 MHz microsecond witness in `clock` (wrap counter, `UPIF`-corrected reads) and the edge channels discard samples whose TIMER14 interval disagrees with the paused uptime by more than 5 ms (premise OI-21), while the counting path is freeze-immune by ratio but quantizes to 30 RPM at its 1 s window, so the F4 loop holds with a 30 RPM floor and settles coarser than 0.5% below about 6000 RPM; update Sections 1.2, 1.2.1, 1.4, 1.5, 1.6, 1.7, 2.1, 2.2, 2.4, 2.6, 2.7.2, 2.7.5, 4, 5 and 6 (OI-21 and OI-39 extended, OI-42 added) |
+| 0.61 | 2026-12-11 | Settle the PWM pin handover as directed — scheme A with per-module pin ownership: each module opens the pins of its own function in its own `init`, replacing the central `gpio::init`; `timer::init` latches its five PWM pins low as GPIO outputs, programs the channels in PWM mode 1 with compare 0 so the output is inactive and the pin low, then selects the timer alternate function, so the handover cannot glitch; `gpio` becomes a pin-level helper library that owns no pins and has no `init`, and `timer` adds `gpio` to its dependencies; the FG EXTI inputs belong to `fan_control` and the F4 alternate-function input to `timer`; update Sections 1.4.1, 1.6, 1.7, 2.2 and 2.6 |
+| 0.62 | 2026-12-11 | Settle the PWM interface and the LED cadence as directed: every PWM caller passes whole percent 0-100 and `timer` maps it internally, `compare = (percent * (ARR + 1) + 50) / 100`, with 100 mapping to `ARR + 1` = 3360 for a true 100% (always-active output) and 0 to 0; correct the compare range of Section 1.2.1 accordingly; `led` drops the `timer` dependency and drives its 100 ms blink cadence from a scheduler sleep on the millisecond time base; update Sections 1.2.1, 1.5, 1.6, 2.6 and 2.10 |
+| 0.63 | 2026-12-11 | Add the `gpio` per-pin helper interface as directed, with every name carrying its object: `configure_pin` writes the mode, driver type, pull and AF number of one pin, fixes the output speed at the lowest setting and never touches the output latch; `configure_pin_exti` configures one pin's EXTI source, edge, pending clear and unmask, enables the SYSCFG clock itself and runs after `platform::register_isr`; `write_pin`/`toggle_pin` are single `BOP`/`BC`/`TG` writes to the latch and `read_pin` samples `ISTAT`; the pin type is a plain `gpio::GPIOPin` enumeration of the bonded LQFP48 pins whose value is the port code (A-F = 0-5, also the `RCU_AHBEN` offset and the `SYSCFG_EXTISS` source value) in the high nibble and the pin index in the low nibble, and `board_config.h` assigns each signal directly, `inline constexpr gpio::GPIOPin EN_F1 = gpio::GPIOPin::PB11;`; update Sections 1.2 and 2.2 |
+| 0.64 | 2026-12-11 | Define the `uart` service interface as proposed: `uart` stays taskless and exposes one `Port` per console over `base::IWatched<Event>` with `RxData`/`TxDone`, a whole-buffer-or-nothing `send`, a single-consumer `receive` and `tx_idle` for the final flush; RX is a 32 B circular DMA staging area copied into a 256 B ring by the USART IDLE and DMA wrap interrupts, TX is a 512 B ring sent as contiguous DMA segments; `TxDone` is posted by the USART `TC` interrupt after `TCIE`, so it means the wire is idle rather than the DMA handed over, and `USART_INTC.IDLEC`/`TCC` clear without touching `RDATA`; `platform::Irq` gains `Usart0` and `Usart1` for the IDLE/TC vectors at priority 4, and the interrupt and priority tables split the USART vectors from the two DMA vectors; USART0 stays on APB2 with DMA channels 1/2, USART1 runs on APB1 with channels 3/4; the 32/256/512 B buffers (1.6 KB) are proposed; update Sections 1.3, 1.4, 1.6, 2.3.1 and 5 |
+| 0.65 | 2026-12-11 | Verify the `uart` section against the user manual and the datasheet: PA9/PA10 and PA2/PA3 are AF1 USART0/USART1 pins on the xB/8/6 parts; the gates are USART0EN (APB2EN bit 14), USART1EN (APB1EN bit 17), `DMAEN` (AHBEN bit 0) and `PAEN` (AHBEN bit 17); `USART0SEL` keeps its reset 00 on APB2; USART0 keeps DMA channels 1/2 while the `SYSCFG_CFG1` remap bits 9/10 stay clear, and USART1 has channels 3/4; the USART0/1 vectors are IRQ 28/29, the DMA channel pairs IRQ 10/11, and `USART_STAT`/`USART_INTC`/`USART_CTL2`/`USART_BAUD` bit layouts match the design; correct the gate name from "DMA0EN" to `DMAEN`, name the AF number, add `UEN` and the `DENT`/`DENR` DMA request enables to the init list, widen the longest line to about 220 B, replace the fault-path second writer with the factory prompt path, add `schedule` to the `uart` dependencies for the enqueue critical section, and update the console task wake sources; record the unassigned factory prompt sender and the line-atomic versus frame-contiguous output as an open point |
+| 0.66 | 2026-12-11 | Settle the `uart` service lifetime as directed: `init` configures both USARTs, their DMA channels and the interrupts but enables neither port; the module keeps one empty `base::WeakPtr` per port, the getters lock-and-return or construct-and-store, and the `Port` constructor enables the USART and its DMA while the destructor, running in the last releasing task under an interrupt mask, clears the module's published raw pointer and every enable; the interrupt handlers stay free functions registered once, read the published pointer and tolerate null, and never lock the weak pointer; the consumer releases only with `tx_idle()` true and declares its `WatchHandle`s after the port copies so deregistration precedes destruction; the 32/256/512 B buffers become `Port` members carried by the heap allocation (800 B per live port), the getters return `base::SharedPtr<Port>` instead of references, `base` gains `WeakPtr` with `lock`, and a taskless service shuts down in its destructor without a provider task; update Sections 1.3, 1.6, 1.7, 2.3.1 and 5 |
+| 0.67 | 2026-12-11 | Remove the raw published pointer as directed, superseding that part of 0.66: the module keeps only the two weakly held handles, every interrupt handler locks its port's weak handle per event and releases the copy before returning, a failed lock clears the pending flags and drops the byte, and the control block owned by the handle still answers with empty after the port is gone; `base::WeakPtr` is specified as an atomic, allocation-free `lock` over control blocks that the weak handles keep alive; the last-release rule stands because an interrupt temporary is never the last reference - no task runs during a handler and the handlers do not nest - so destruction stays in task context; a handle replacement is published under a short interrupt mask; update Sections 1.7 and 2.3.1 and the `base` row |
+| 0.68 | 2026-12-11 | Switch the TX path to the ownership handoff as directed: `send` takes a `base::UniquePtr<Byte[]>` by rvalue reference, the port holds it while the line is in flight and hands it back through `take_sent()` from the `TxDone` callback; the 512 B TX ring, the segment engine and the TX DMA interrupt are removed, the `TC` handler moves the buffer to the sent slot without freeing, and `send` frees an unreclaimed buffer so the slot is empty whenever a line is in flight; `send` returns false while a line is in flight and leaves the pointer with the caller, a failed allocation drops the response, one submitting task per port (the console task) is required, and the factory prompt now has to go through the console task; the `Port` constructor programs only the RX channel and `send` arms the TX channel per line behind a `DSB`; the port drops to 288 B of heap and `base` gains the array-form `UniquePtr`; update Sections 1.4, 1.6, 2.3.1 and 5 |
+| 0.69 | 2026-12-11 | Add the `base::Span` and `base::Buffer` types as directed and route the linear byte buffers through them: `Span<T>` is a non-owning pointer-and-size view whose `T` carries constness, `Buffer` owns a linear range with `buffer_size` and `data_size`, supports copy and move construction and assignment (copy equalizes the storage, move steals it), `format` (zeroes the storage), `resize_buffer` with the optional copy flag (a no-copy resize zeroes) and `resize_data`, and converts to `Span<Byte>` and `Span<const Byte>` over the used length; allocation exhaustion is a defect under the OI-19 heap budget, so Buffer operations have no failure branch; the `uart` line handoff becomes `base::Buffer` (send drops its size argument, `take_sent` returns a Buffer, `receive` takes `Span<Byte>`), while the RX staging window, the rings and fixed-layout records keep their own storage; update Sections 1.6, 2.3.1, 4 and 5 |
+| 0.70 | 2026-12-11 | Rename the owning linear buffer to `base::LinearBuffer` so a declaration cannot be mistaken for a ring buffer: the wrap-around container is named `base::RingBuffer`, so the pair states the difference at every use; no semantics change; update Sections 1.6, 2.3.1, 4 and 5 |
+| 0.71 | 2026-12-11 | Keep the single in-flight line deliberately and record why the port has no send queue: the only submitting task formats a line in microseconds against milliseconds of wire time, the wait for `TxDone` still services `RxData`, and a queue would hold more heap and move the completion bookkeeping into the handler; the `send` note now states the one-line contract; no interface change; update Section 2.3.1 |
+| 0.72 | 2026-12-11 | Add the `base::Writer` text sink as directed: a `Writer<Backend>` over a `LinearBuffer` or `RingBuffer` backend appends raw bytes with `write` and renders C++20 replacement fields with `format`; `base::FormatString<Args...>` is literal-only and its `consteval` constructor validates every field against the per-type inline `base::Formatter<T>` (bool, char, integers, `const char*`, `Span<const char>`; no floats, enums, locale or dynamic width), and a fold expression expands a call into straight-line byte writes with no type erasure, function pointer, allocation or runtime recursion; `LinearBuffer` loses its wipe `format` and gains `write`, with overflow past the capacity a defect; `RingBuffer` gains the sink and reader interface and drops bytes that do not fit; the `uart` RX ring becomes a `base::RingBuffer` and the console keeps one reused line buffer per port; update Sections 1.6, 2.3.1, 4 and 5 |
+| 0.73 | 2026-12-11 | Give `base::Writer` the per-line checksum as a property as directed: `Writer(backend, checksum_enabled)` selects CRC-32/ISO-HDLC tracking at construction, `checksum_enabled` and `set_checksum_enabled` read and change it afterwards, every byte written through `write` or `format` feeds the accumulator, and `append_checksum` appends `#` and the eight uppercase hex digits over the bytes so far without covering the suffix; the accumulator starts fresh with the ISO-HDLC initial value per `Writer`, so one `Writer` serves one line, and the console enables tracking for every response line while the local echo stays untracked; update Sections 2.3.1 and 4 |
 
 ---
 

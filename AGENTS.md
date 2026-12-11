@@ -133,14 +133,54 @@ Naming for C/C++ firmware code follows the same Rust-inspired conventions:
 
 - Run `clang-format -i <files>` after creating or editing C/C++ sources, and `yapf -i <files>` for
   Python. When a compilation database exists, run `clang-tidy <file> -- <compile flags>`.
-- Document every public/internal function with a Doxygen block (`@brief`, `@param`, `@return`,
-  and `@note` for caller requirements such as locking, call order or pointer lifetime). State units
-  when the type does not encode them, and align `@param` names.
 - Includes: use angle-bracket form resolved from configured include roots, never paths relative to
   the current file; group includes by category with one blank line between groups; `clang-format`
   sorts within each group.
 - Do not restyle third-party or generated code; keep formatting-only changes separate from
   functional changes.
+
+### Comments
+
+Comments fill exactly two roles: the authoritative interface text at the declaration, and a
+non-obvious why at the point of use. Everything else points to its single source instead of
+being repeated.
+
+- Every function carries a Doxygen block. The full block lives at the **declaration** in the
+  module header: `@brief`, `@tparam`, `@param` for every non-obvious parameter (names aligned),
+  `@return`, and `@note` for caller requirements - locking, call order, pointer lifetime,
+  preconditions, failure or discard semantics, and units the type does not encode (degC, RPM,
+  ms, percent duty).
+- The definition repeats only a one-line `/** @brief ... */` directly above the signature, with
+  no blank line between them; parameter and return text is never duplicated, so the declaration
+  stays the only authority. A function with no declaration (`static`, anonymous namespace,
+  file-local callback) carries the full block at its definition instead; `@param` or `@return`
+  text in a `.cpp` file is correct only for such functions.
+- Header members, constants and enumerators get a one-line `///<` trailing comment saying what
+  the value is: bounds, unit, subject; the sentence ends with a period. Units and coordinate
+  systems are mandatory for numeric members. The why is not derived there; point at this file
+  or the design section (`see design 2.6`). When a declaration no longer fits, fold it and keep
+  the trailing comment on the second line. Group class members by purpose, one intent comment
+  per group and a blank line between groups. A constant that exists only in a `.cpp` gets a
+  grouped `//` comment above its group instead, because the why rarely fits on one line.
+- A function with three or more logical steps (sample, validate, compute, apply, publish) opens
+  each blank-line-separated section with a one-line intent comment: verb first, capitalized,
+  period, same indentation (`// Get samples.`, `// Apply limits.`, `// Publish.`). Short
+  functions get none. An intent comment names the section and is therefore not a restatement of
+  the code.
+- Inline comments outside the intent lines carry only a non-obvious why, and it must be one of
+  four kinds: a timing constraint or invariant (why enqueueing precedes the wake, why a send
+  runs outside the lock); a unit or representation conversion; the origin of an index or offset
+  (the manual numbers fields from `dataID`); or a workaround for a specific defect, stating what
+  it works around and how to reproduce it.
+- Deliberate behavior is marked as deliberate (a NaN used as "sensor missing", a duplicated
+  write that is intentional), otherwise the next reader fixes it as a bug.
+- Never write: a line-by-line restatement of what the code does; a rationale already stated here
+  or in `docs/firmware-design.md` (point to the section instead); caller names, task numbers,
+  issue numbers, dates or "added for this change"; change history; dangling TODO promises.
+- Cross-function semantics (cadence, framing, scheduling) live in `docs/firmware-design.md`;
+  comments point at the section. A constraint the type system can enforce (`requires`, a bounds
+  check) is enforced there rather than documented, and a magic number becomes a `constexpr`
+  value or enum constant rather than a comment.
 
 ## Conventions
 
