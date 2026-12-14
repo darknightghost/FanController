@@ -127,6 +127,7 @@ Naming for C/C++ firmware code follows the same Rust-inspired conventions:
 | --- | --- | --- |
 | Functions, variables, parameters | `snake_case` | `fan_set_speed` |
 | Types (struct/union/enum/typedef) | `UpperCamelCase` | `FanChannel` |
+| Concepts | `UpperCamelCase` | `IsSame` |
 | Enum constants | `UpperCamelCase` | `FanStateReady` |
 | Constants, macros | `SCREAMING_SNAKE_CASE` | `FAN_CHANNEL_COUNT` |
 | Files | `snake_case` | `fan_control.c` |
@@ -138,6 +139,11 @@ Naming for C/C++ firmware code follows the same Rust-inspired conventions:
   sorts within each group.
 - Do not restyle third-party or generated code; keep formatting-only changes separate from
   functional changes.
+- Template type parameters are constrained with concepts in the template head; `enable_if` SFINAE
+  and an unconstrained parameter whose template body relies on the property are defects.
+- A concept that combines several requirements, or that more than one template uses, is declared
+  separately at namespace scope beside the types it constrains and documented at its declaration;
+  a short one-off constraint may stay inline in a `requires` clause.
 
 ### Comments
 
@@ -145,11 +151,19 @@ Comments fill exactly two roles: the authoritative interface text at the declara
 non-obvious why at the point of use. Everything else points to its single source instead of
 being repeated.
 
-- Every function carries a Doxygen block. The full block lives at the **declaration** in the
-  module header: `@brief`, `@tparam`, `@param` for every non-obvious parameter (names aligned),
-  `@return`, and `@note` for caller requirements - locking, call order, pointer lifetime,
-  preconditions, failure or discard semantics, and units the type does not encode (degC, RPM,
-  ms, percent duty).
+- Every function and every user-defined type carries a Doxygen block. The full block lives at
+  the **declaration** in the module header as a `/** ... */` block comment above the
+  declaration, one command group per paragraph separated by a blank line, in this order:
+  `@brief`; body prose when the brief needs context; `@note` for caller requirements -
+  locking, call order, pointer lifetime, preconditions, failure or discard semantics, and
+  units the type does not encode (degC, RPM, ms, percent duty); `@tparam`; `@param` for every
+  parameter with its direction - `[in]`, `[out]` or `[in, out]` - and names aligned; `@return`
+  last. A type block uses `@brief`, body prose and `@note` only.
+- Function and type comments are `/** ... */` blocks above the declaration, never line
+  comments. A function-pointer type and a functor type count as functions: they carry the
+  same block and document the call contract (`@param`, `@return`, call context) their
+  signature implies. Member, constant, enumerator and plain `using`/`typedef` alias comments
+  are line comments (`///<` after the declaration), never the reverse.
 - The definition repeats only a one-line `/** @brief ... */` directly above the signature, with
   no blank line between them; parameter and return text is never duplicated, so the declaration
   stays the only authority. A function with no declaration (`static`, anonymous namespace,
