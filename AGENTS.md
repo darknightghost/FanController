@@ -76,6 +76,12 @@ area at the supply current limit.
   record per line, and open the project in the editor afterwards to verify it.
 - When available, the `easyeda-pro-cli` agent skill can drive the desktop editor through EasyEDA
   Pro's built-in CLI (open/query projects, run DRC, export netlist/BOM/Gerber/STEP).
+- DRC does not check silkscreen. A designator whose text overlaps a neighboring footprint (pads,
+  outline or another designator) still passes, so review designator placement against the parts
+  next to it, not only against its own part, and zoom in to confirm after moving or replicating
+  parts. Replicated channels inherit the source channel's designator offsets verbatim: a
+  designator placed in one channel must be given the same offset and rotation in every copy, and
+  each copy checked separately.
 - Documents have been saved by EasyEDA Pro 3.2.175 and 4.1.60 (see each `DOCHEAD`). Open and save
   only with a client at least as new as the newest version used; an older client may downgrade or
   reject the format. Prefer one current client for all documents.
