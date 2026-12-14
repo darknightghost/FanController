@@ -1,6 +1,6 @@
 # Fan Controller Firmware - Design
 
-**Status:** Draft v0.85 for review. This document does not approve implementation.
+**Status:** Draft v0.87 for review. This document does not approve implementation.
 **Date:** 2026-12-14
 **Target board:** `BoardController`, GD32F330CBT6
 **Scope:** controller firmware only. Hardware changes are out of scope.
@@ -232,9 +232,9 @@ Floating-point rules: [C]
   1 ms paths, the safety path (PA15 handling, EN/PWM cutoff, watchdog) and
   every other task. Values cross task and module interfaces as integers
   (1/16 degC, RPM, percent, Q8/Q16); the exceptions stay inside one task:
-  the group reading callback between `sensors` and the temperature code, and
-  the console's local conversion of the integer snapshots for printing.
-  Neither stores a float in shared state or hands one to another task.
+  the `Reading` payload of the `sensors::Event::ReadingDone` event, and the
+  console's local conversion of the integer snapshots for printing. Neither
+  stores a float in shared state or hands one to another task.
 - Compile-time `F32` arithmetic that folds to integers
   (`constexpr`/`consteval`) is unrestricted because it emits no code, also
   outside the whitelist.
@@ -336,9 +336,10 @@ through the `WaitPort` interface, which `schedule` implements; this is the
 only route from the wait framework to task switching.
 
 The event type is a 16-bit `enum class`, so every service owns a distinct,
-type-checked set of events. Beside its event enumeration, each service
-specializes `EventCallbackRegister` once per event value; the nested `type`
-is the plain function-pointer type that value delivers:
+type-checked set of events. A value may also deliver a payload: the service
+specializes `EventPayloadRegister` once per value that carries data, and the
+primary declares none, so `EventPayload<Event>` is `void` for the values
+without one:
 
 ```cpp
 namespace uart
@@ -356,44 +357,41 @@ enum class Event : U16
 } // namespace uart
 
 /**
- * @brief Callback type of `uart::Event::RxData`: none.
+ * @brief Maps `one_wire::Event::ResetDone` to its payload (Section 2.4).
  */
 template <>
-struct base::EventCallbackRegister<uart::Event::RxData>
+struct base::EventPayloadRegister<one_wire::Event::ResetDone>
 {
-    /**
-     * @brief Delivers `RxData`: no parameter and no return.
-     *
-     * @note Runs in the owning task's dispatch; must not block.
-     */
-    using type = void (*)();
-};
-
-/**
- * @brief Callback type of `uart::Event::TxDone`: none.
- */
-template <>
-struct base::EventCallbackRegister<uart::Event::TxDone>
-{
-    /**
-     * @brief Delivers `TxDone`: no parameter and no return.
-     *
-     * @note Runs in the owning task's dispatch; must not block.
-     */
-    using type = void (*)();
+    using type = one_wire::Presence; ///< Presence the reset sampled.
 };
 ```
 
-`base::EventCallback<Event>` is the constrained alias of that `type`, so a
-registration names the value and must pass exactly the pointer type the
-service declared; a value without a specialization fails the build at the
-alias. Callbacks are function pointers, not closures: a callback that needs
-state reads it from its task or from a module object, and no type-erased
-callable, capture or allocation exists on this path. `IWatchedImpl` is the
-non-template implementation that keeps the service's node table and the post
-function; `IWatched<Event>` binds a service to its enumeration, so a post or a
-registration that names a value of another service's enumeration fails the
-build.
+Callbacks are functors: a lambda captures exactly the state its callback
+needs, so a callback reaches its owner without module-level state and
+without a parameter reserved for it. `add<Event>()` takes the service and
+the callback and returns a move-only RAII `WatchHandle`; the two overloads
+enforce the payload, so a value whose `EventPayload` is `void` accepts a
+nullary callable and a value that carries a payload accepts a callable
+taking that payload:
+
+```cpp
+template <auto Event, typename F>
+    requires IsEnum<decltype(Event)> && IsVoid<EventPayload<Event>> &&
+             CallableWith<F>
+WatchHandle add(IWatched<decltype(Event)>& service, F&& callback) noexcept;
+
+template <auto Event, typename F>
+    requires IsEnum<decltype(Event)> && (!IsVoid<EventPayload<Event>>) &&
+             CallableWith<F, EventPayload<Event>>
+WatchHandle add(IWatched<decltype(Event)>& service, F&& callback) noexcept;
+```
+
+The two constraints are disjoint and together exact, so a callable that
+matches no overload - wrong arity or wrong payload type - fails the build.
+`IWatchedImpl` is the non-template implementation that keeps the service's
+node table and the post function; `IWatched<Event>` binds a service to its
+enumeration, so a post or a registration that names a value of another
+service's enumeration fails the build.
 
 A service posts from its interrupt or worker path:
 
@@ -404,25 +402,27 @@ void Port::on_rx_data()
 }
 ```
 
-A value whose register declares one pointer parameter carries that payload;
-the payload must be trivially copyable and at most 8 bytes, which covers a
-status structure or a small index, and a failure reason travels as the
-parameter of the event it belongs to instead of a generic detail field. The
-service passes the argument with the post, `set_event<Event>(value)`. The node
-stores the payload type-erased until the callback runs and the invoker
-reconstructs the argument through the bound pointer type; a repeated post
-replaces the stored payload, so coalescing keeps the latest. A value whose
-register declares `void (*)()` posts with no argument; UART's two events take
-no parameter, and the payload path exists for the services whose events report
-a result.
+A value whose `EventPayload` is not `void` carries that payload; it must be
+trivially copyable and at most 8 bytes, which covers a status structure or a
+small index, and a failure reason travels as the payload of the event it
+belongs to instead of a generic detail field. The service passes the argument
+with the post, `set_event<Event>(value)`. The node stores the payload
+type-erased until the callback runs, and the entry's invoke thunk
+reconstructs it through the event's payload type; a repeated post replaces
+the stored payload, so coalescing keeps the latest. A value with a `void`
+payload posts with no argument; UART's two events and `one_wire`'s
+`WriteDone` and `ReadDone` carry none, and the payload path exists for the
+services whose events report a result.
 
-A task owns one `Watcher`, registers any number of watched services, events and
-callbacks, and dispatches them in its own context:
+A task owns one `Watcher`, registers any number of watched services, events
+and callbacks, and dispatches them in its own context:
 
 ```cpp
 base::SharedPtr<uart::Port> console = uart::usart0();
-WatchHandle rx = watcher.add<uart::Event::RxData>(*console, on_rx_data);
-WatchHandle tx = watcher.add<uart::Event::TxDone>(*console, on_tx_done);
+WatchHandle rx = watcher.add<uart::Event::RxData>(
+    *console, [console] { on_rx(console); });
+WatchHandle tx = watcher.add<uart::Event::TxDone>(
+    *console, [&sent] { sent = true; });
 
 while (running)
 {
@@ -430,12 +430,14 @@ while (running)
 }
 ```
 
-`add<Event>()` returns a move-only RAII `WatchHandle`; destroying it removes
-the registration. `dispatch()` runs at most one callback per call, in the task
+`WatchHandle` owns the registration and the functor: destroying it removes
+the registration and destroys what the lambda captured, so the captures must
+stay valid until then and a callback may rely on them for the whole
+subscription. `dispatch()` runs at most one callback per call, in the task
 that owns the watcher, and returns; the callback runs with the watcher lock
 released, so it may post events, take other locks or register and remove
-watches. Callbacks are plain function pointers; there is no `std::function`,
-no closure and no dynamic allocation on this path. [P]
+watches. There is no `std::function`: the entry's invoke thunk is the whole
+adapter, and only `add` allocates, once per registration. [C]
 
 The same service may be registered by more than one watcher, and every watcher
 that registered the fired event is woken. In the normal design a service is
@@ -446,8 +448,8 @@ watched by one task, so posting costs one index lookup and one list append.
 A `Watcher` keeps two structures:
 
 - A pending list of watch entries that are ready to run. A watch entry is one
-  callback registration; it holds the callback pointer, its event node and
-  the pending link.
+  callback registration; it holds the callable's storage block with its
+  invoke thunk, its event node and the pending link.
 - A two-level index: watched service → event → the watch entries registered
   for that pair. Each `(service, event)` node carries a trigger flag, the
   stored payload and the count of its entries that are currently pending.
@@ -469,7 +471,8 @@ implementation in `schedule` runs the next ready task or switches to the idle
 task and its WFI loop. Otherwise `dispatch()` takes the head entry, clears its
 pending flag, unlinks it, clears the node's trigger flag when that was its last
 pending entry, releases the lock, reconstructs the argument from the node's
-payload through the entry's pointer type, invokes the callback and returns.
+payload through the event's payload type, calls the entry's invoke thunk with
+the storage block and the argument and returns.
 
 `wait_for(base::chrono::Milliseconds)` and
 `wait_until(base::chrono::TimePoint<base::chrono::Milliseconds>)` are the
@@ -503,8 +506,10 @@ The watcher lock is a short interrupt-disable critical section supplied by
 `WaitPort`, because providers post from ISRs. The watcher never calls a
 callback under the lock. Registrations are made during startup or from the
 owning task, and a handle is destroyed in the owning task, where no callback
-can be running. The entry pool is sized at compile time; running out is a
-startup configuration error. [P]
+can be running. Each registration owns one `base` allocator block holding
+its functor; `add` creates it and the handle's destruction frees it, so that
+allocation stays out of ISRs and off the control path. The entry pool is
+sized at compile time; running out is a startup configuration error. [P]
 
 #### 1.3.3 CPU and RAM statistics
 
@@ -2207,11 +2212,11 @@ void init() noexcept;
 } // namespace one_wire
 ```
 
-- Each event value carries its own callback type: `ResetDone` delivers the
+- Each event value carries its own payload: `ResetDone` delivers the
   `Presence`, `SearchDone` the written count, and `WriteDone` and `ReadDone`
-  no argument. Byte data and ROM IDs never travel through a payload, whose
-  bound is 8 bytes; a write reads the caller's span, a read fills it, a search
-  fills the caller's ROM array, and the caller keeps that span alive until the
+  none. Byte data and ROM IDs never travel through a payload, whose bound is
+  8 bytes; a write reads the caller's span, a read fills it, a search fills
+  the caller's ROM array, and the caller keeps that span alive until the
   completion event (Section 1.3.1). [C]
 - One operation per bus is in flight. A submit method stores the operation and
   its argument in the bus's request slot and posts one module-private request
@@ -2282,17 +2287,19 @@ void init() noexcept;
 
 `one_wire` moves bits and bytes; `sensors` is the DS18B20 protocol above it.
 The module enumerates both groups, converts, reads the scratchpads, checks
-CRC8, applies the pairwise consensus, filters the group value and delivers
-it through the reading callback. It is taskless: its code and all bus traffic
+CRC8, applies the pairwise consensus, filters the group value and posts it
+as the `ReadingDone` event. It is taskless: its code and all bus traffic
 run in the `control` task, which owns the watcher and obtained both buses
 from `one_wire::get_bus` when the task began (Section 1.5). One `Cycle`
-object per group holds the protocol state; the control entry owns both.
+object per group holds the protocol state; the control entry owns both and
+gives each its watcher.
 
 #### 2.5.1 Sensor cycle
 
 - The module owns no timer and no period: the `control` code calls `start()`
-  when it wants a cycle and receives the completion through the reading
-  callback. When cycles run, how often and whether they run back to back is
+  when it wants a cycle and receives the completed cycle as the
+  `ReadingDone` event. When cycles run, how often and whether they run back
+  to back is
   the `controller` module's scheduling decision, settled with the
   temperature control of Section 2.9; one cycle itself takes about 990 ms
   (below). [P]
@@ -2321,8 +2328,8 @@ object per group holds the protocol state; the control entry owns both.
   part of the same scheduling decision (Section 2.9). The factory sensor
   step waits for the next completed cycle and judges both groups from it
   instead of using a second code path. [P]
-- Before the first completed cycle the reading callback has not fired, so
-  the consumers' copies stay NaN and no status exists for that window; boot
+- Before the first completed cycle no `ReadingDone` has arrived, so the
+  consumers' copies stay NaN and no status exists for that window; boot
   cannot raise a sensor fault before a group was ever read. [P]
 
 #### 2.5.2 Commands, CRC8 and retries
@@ -2370,14 +2377,26 @@ The pairwise rule over the three used devices:
 
 The pairwise rule, the chain case and the two- and one-reading cases are
 confirmed. One proposal remains, the rounding of the console copy: the
-consensus average is exact in 1/48 degC steps, the reading callback carries
-it in degrees, and the console snapshot stores it rounded to 1/16 degC. [P]
+consensus average is exact in 1/48 degC steps, the `ReadingDone` payload
+carries it in degrees, and the console snapshot stores it rounded to
+1/16 degC. [P]
 
-- A completed cycle ends in the reading callback with the value and the
-  status. `Ok` and `Warning` deliver a value; `Severe` delivers NaN, so the
+- A completed cycle posts `ReadingDone` through `IWatched` with a `Reading`
+  payload. `Ok` and `Warning` deliver a value; `Severe` delivers NaN, so the
   temperature loop holds and the console snapshot prints `ctrl_temp` and
   `env_temp` empty (`has_value` false, Section 4). The snapshot also carries
-  the valid and total counts. [P]
+  the valid and total counts. The control code registers once through
+  `watcher.add<sensors::Event::ReadingDone>(*cycle, callback)`, where the
+  callback is a lambda capturing the temperature state it updates; the
+  payload is five bytes, so it travels by value (Section 1.3.1). [C]
+- The cycle owns no task and therefore no watcher of its own: its constructor
+  takes the `base::Watcher&` of the `control` task that creates it and
+  registers the four `one_wire` completion events of its bus with lambdas
+  that capture `this`, so each callback reaches its own cycle and neither a
+  controller-side forwarder nor a group value in a payload is needed. The
+  handles are cycle members, so a destroyed cycle drops its subscriptions in
+  one place, in the task where no callback can be running; the lambdas die
+  with the handles before the cycle's storage is released. [C]
 - Filtering happens here: the delivered value is a 30 s exponential moving
   average over the actual interval between published values, so the loop
   sees the thermal lag rather than the 1/16 degC quantization. The first
@@ -2389,72 +2408,57 @@ namespace sensors
 {
 
 /**
- * @brief Delivers the reading of one completed sensor cycle.
- *
- * Invoked once per completed cycle in the `control` task's context, after
- * the consensus and the filter.
- *
- * @param[in] value Filtered group temperature, degC; NaN when the cycle
- *                  published no value.
- * @param[in] status Consensus status of the completed cycle.
+ * @brief Events posted by one sensor cycle.
  */
-using ReadingCallback = void (*)(base::F32 value, SensorGroupStatus status);
+enum class Event : U16
+{
+    ReadingDone, ///< The cycle finished; the payload is the `Reading`.
+};
+
+/**
+ * @brief Filtered reading of one completed sensor cycle.
+ */
+struct Reading
+{
+    base::F32         value;  ///< degC; NaN when the cycle published no value.
+    SensorGroupStatus status; ///< Consensus status of the completed cycle.
+};
 
 /**
  * @brief The protocol driver of one DS18B20 group.
  *
  * Runs entirely in the `control` task and advances through the bus completion
  * events and one conversion deadline; it owns no task, no shared interface
- * object and no cadence - the `controller` module decides when a cycle
- * starts (Section 2.9).
+ * object and no cadence - the `controller` module decides when a cycle starts
+ * (Section 2.9). The constructor registers the bus callbacks with the task's
+ * watcher as lambdas capturing `this`, and every completed cycle posts
+ * `ReadingDone` through `IWatched` (Section 2.5.3).
  */
-class Cycle
+class Cycle : public base::IWatched<Event>
 {
 public:
     /**
-     * @brief Creates the driver of one group.
+     * @brief Creates the driver of one group and registers its callbacks.
      *
-     * @note Called once, by the control entry, with the bus it fetched from
-     * `one_wire::get_bus` when the task began.
+     * @note Called once, by the control entry, with the task's watcher and
+     * the bus it fetched from `one_wire::get_bus` when the task began.
      *
+     * @param[in] watcher Watcher of the owning `control` task.
      * @param[in] which Group served by this driver.
      * @param[in] bus Bus of the group; the driver keeps the copy.
-     * @param[in] callback Reading callback invoked after every completed
-     *                    cycle.
      */
-    Cycle(one_wire::Which which, base::SharedPtr<one_wire::Bus> bus,
-          ReadingCallback callback) noexcept;
+    Cycle(base::Watcher& watcher, one_wire::Which which,
+          base::SharedPtr<one_wire::Bus> bus) noexcept;
 
     /**
      * @brief Starts one cycle with a ROM search.
      *
-     * @note The cycle then advances only through the `on_*` handlers and the
-     * task's conversion deadline.
+     * @note The cycle then advances only through its bus completion callbacks
+     * and the task's conversion deadline.
      *
      * @return False while the previous cycle is still running.
      */
     bool start() noexcept;
-
-    /**
-     * @brief Handles a search completion and submits the next request.
-     *
-     * @param[in] count Devices the search wrote.
-     */
-    void on_search_done(U8 count) noexcept;
-    /**
-     * @brief Handles a reset completion.
-     *
-     * @param[in] presence Presence the reset sampled.
-     */
-    void on_reset_done(one_wire::Presence presence) noexcept;
-    /**
-     * @brief Handles a write completion.
-     */
-    void on_write_done() noexcept;
-    /**
-     * @brief Handles a read completion; the cycle advances or ends.
-     */
-    void on_read_done() noexcept;
 
     /**
      * @brief Ends the conversion wait and starts the scratchpad reads.
@@ -2482,6 +2486,15 @@ public:
 };
 
 } // namespace sensors
+
+/**
+ * @brief Maps `sensors::Event::ReadingDone` to its payload.
+ */
+template <>
+struct base::EventPayloadRegister<sensors::Event::ReadingDone>
+{
+    using type = sensors::Reading; ///< Filtered value and consensus status.
+};
 ```
 
 Recovery:
@@ -2868,9 +2881,9 @@ Inputs:
 
 Output: one `FanCommand` for the fan control layer.
 
-The group values arrive through the sensor reading callbacks, one per
-completed cycle, already filtered by the sensor module's 30 s exponential
-moving average (Section 2.5.3). A NaN value means the last cycle published
+The group values arrive as `ReadingDone` events, one per completed cycle,
+already filtered by the sensor module's 30 s exponential moving average
+(Section 2.5.3). A NaN value means the last cycle published
 nothing: it is not a fault, and the loop holds its state and skips the
 threshold tests until a value arrives. [P]
 
@@ -3887,7 +3900,7 @@ advance in parallel underneath it (Section 2.5.1).
 | `Convert` | reset and skip-ROM `Convert T` on each group; each records its conversion deadline | Last `Convert T` written → `Wait` |
 | `Wait` | Other events are dispatched; the previous cycle's readings stay published | The later deadline → `Read` |
 | `Read` | Per group and used ROM ID: reset, match ROM, scratchpad read, CRC8, at most one immediate retry | All devices done → `Publish` |
-| `Publish` | Consensus per group, filter, reading callbacks, status-transition log | → `Idle`; the `controller` module decides the next `start()` (Section 2.9) |
+| `Publish` | Consensus per group, filter, `ReadingDone` post, status-transition log | → `Idle`; the `controller` module decides the next `start()` (Section 2.9) |
 
 ### 3.4 Self-test state
 
@@ -4206,33 +4219,23 @@ public:
 };
 
 /**
- * @brief Maps one event value to the function-pointer type it delivers.
+ * @brief Maps one event value to the payload type it delivers.
  *
- * A service specializes it once per value of its event enumeration
- * (Section 1.3.1).
+ * The primary declares no payload, so `EventPayload` is `void` and the
+ * callback takes no argument; a service specializes it once per value that
+ * carries data (Section 1.3.1).
  */
 template <auto Event>
     requires IsEnum<decltype(Event)>
-struct EventCallbackRegister;
+struct EventPayloadRegister
+{
+    using type = void; ///< No payload; the callback takes no argument.
+};
 
-/**
- * @brief The callback pointer type of one event value.
- *
- * The signature is the one the value's register declares: a register with
- * one pointer parameter forwards that payload, `void (*)()` takes none
- * (Section 1.3.1).
- *
- * @note Runs in the owning task's dispatch, not in the posting context;
- * must not block.
- *
- * @tparam Event Event value whose callback type is selected.
- *
- * @param[in] payload The stored payload, for a register that declares one.
- */
 template <auto Event>
-    requires IsEnum<decltype(Event)> &&
-             IsVoidFunctionPointer<typename EventCallbackRegister<Event>::type>
-using EventCallback = typename EventCallbackRegister<Event>::type;
+    requires IsEnum<decltype(Event)>
+using EventPayload =
+    typename EventPayloadRegister<Event>::type; ///< Payload; `void` when none.
 
 } // namespace base
 
@@ -4726,20 +4729,17 @@ are UpperCamelCase concepts (`IsSame`, `IsIntegral`, `IsPointer`,
 (`RemoveCv`, `RemoveReference`, `RemoveCvref` and `Conditional`), with no `_v`
 or `_t` suffix, plus the class template `TypeIdentity<T>`, whose nested
 `Type` names `T` unchanged and makes a template argument non-deduced; the
-`requires` clauses of the formatter and of the event callback alias are
-written over these names. Two further traits classify callbacks and live
-here for the same reason, because they judge a type rather than describe one
-module's data: `FunctionResult<F>` takes a function-pointer type
-`R (*)(A...)` and names `R` as its nested `Type`, and the
-`IsVoidFunctionPointer<F>` constraint holds only for a function pointer
-that returns `void`; it is written as a requires-expression over
-`FunctionResult`, because GCC provides no builtin for it. A trait the
-compiler implements as a builtin is taken from it
-directly (`__is_same`, `__is_pointer`, `__is_object`, `__is_function`,
-`__is_array`, `__is_enum`, `__is_convertible`, `__remove_cv`,
-`__remove_reference` and `__remove_cvref`); the others are explicit
-specializations written the way libstdc++ writes them, without including it.
-No libstdc++ header enters the build and `-freflection` stays off.
+`requires` clauses of the formatter and of the two `add` overloads are
+written over these names. One constraint judges a callable instead of a
+type, because GCC provides no builtin for it: `CallableWith<F, A...>` holds
+when an `F` can be called with `A...`, and it is written as a
+requires-expression. A trait the compiler implements as a builtin is taken
+from it directly (`__is_same`, `__is_pointer`, `__is_object`,
+`__is_function`, `__is_array`, `__is_enum`, `__is_convertible`,
+`__remove_cv`, `__remove_reference` and `__remove_cvref`); the others are
+explicit specializations written the way libstdc++ writes them, without
+including it. No libstdc++ header enters the build and `-freflection` stays
+off.
 
 Enumerations are formatted through a function call, not reflection. An
 enumeration that is passed to `format` has
@@ -4823,14 +4823,15 @@ Interfaces:
   perform the persistent operations. `recorder::is_busy()` reports an active
   recorder write.
 - The `control` task creates one `sensors::Cycle` per group when it begins,
-  advances each cycle from `one_wire` watcher callbacks and the conversion
-  deadline, and receives every completed cycle through the reading callback
-  as an `F32` value and a status (Section 2.5.3).
+  hands each the task's watcher so it registers its own `one_wire`
+  completion callbacks, advances each cycle from those callbacks and the
+  conversion deadline, and receives every completed cycle as a `ReadingDone`
+  event whose payload carries an `F32` value and a status (Section 2.5.3).
 - `base::Watcher` is the only task-wait primitive; a service posts through
-  `IWatched<Event>`, each event value registers as an
-  `EventCallbackRegister` specialization, and a task binds
-  `EventCallback<Event>` function pointers with `add<Event>()` and dispatches
-  them one per call. `dispatch()`
+  `IWatched<Event>`, a value with data declares its payload through an
+  `EventPayloadRegister` specialization, and a task registers any callable
+  that matches - in practice a lambda capturing its state - with
+  `add<Event>()` and dispatches the functors one per call. `dispatch()`
   parks the task through the `WaitPort` implementation in `schedule`
   (Section 1.3.2); `wait_for(base::chrono::Milliseconds)` and
   `wait_until(base::chrono::TimePoint<base::chrono::Milliseconds>)` bound
@@ -5109,6 +5110,8 @@ dynamic allocation is allowed in the control path.
 | 0.83 | 2026-12-14 | Rewrite Section 2.5 as the `sensors` module proposal: taskless, its code and bus traffic run in the `control` task over the two `one_wire::Bus` copies fetched when the task begins, with one `sensors::Cycle` per group holding the protocol state; a 1 s sensor tick starts each cycle and skips the tick whose previous cycle is still running, so the period is 1 s nominal and best-effort; each cycle searches both buses, broadcasts skip-ROM `Convert T` (`0xCC 0x44`), waits 750 ms from the later write, then per used ROM ID runs reset and match ROM (`0x55` plus eight bytes) and reads the nine scratchpad bytes, checks the Dallas CRC8 and applies the pairwise consensus; the budget with three devices per bus is about 990 ms (searches ~150 ms, `Convert T` ~5 ms, the wait 750 ms, six transactions ~85 ms), and an FMC stall of up to 322 ms or extra devices stretch one cycle past its tick, which is skipped once (OI-43 measures it); the cycle keeps running during self-test, factory test and undervoltage, and the factory sensor step triggers one cycle and judges both groups from its published result; before the first complete cycle a group reports the new zero enumerator `SensorGroupStatus::Unknown` (the fault layer ignores it; the console prints the `unknown` token); `sensors` publishes the unfiltered S16 1/16 degC average, and the 30 s EMA filter moves into the temperature control code of Section 2.9.1, whose loop holds and skips its threshold tests while a group is `Unknown`; the command set is three groups (skip-ROM `Convert T`, match ROM, read scratchpad), a failed transaction or CRC8 mismatch is retried once inside the same cycle before it counts, failures count per ROM ID and a valid reading clears the counter, the +85 degC power-on scratchpad value is accepted as a normal reading (a 1 degC outlier against two plausible devices, and all three resetting together is not credible), more than three devices use the three lowest ROM IDs and raise the group to `Warning` at least, and fewer than three enumerated devices are `Severe` at once; consensus keeps the confirmed pairwise rule and proposes the two-reading (consistent pair `Warning`, otherwise `Severe`), one-reading (`Severe`) and third-consecutive-failure (`Severe`) cases, with the average rounding from 1/48 degC to 1/16 degC; add the `sensors::Cycle` class listing in the dictated comment form, the new Section 3.3 sensor cycle state table and the OI-43 bench item; update Sections 1.5, 1.6, 2.3.4, 2.9.1, 4, 5 and 6 |
 | 0.84 | 2026-12-14 | Apply the review answers to `sensors` (Section 2.5): the group reading is delivered through an async callback that returns the value and the status, and a missing value is NaN as directed (`sensors::ReadingCallback`, `F32` degC; NaN when the completed cycle published no value), which replaces the proposed `Unknown` status - `SensorGroupStatus` keeps `Ok`/`Warning`/`Severe`, the console rows lose the `unknown` token, and `SensorGroupReading` gains `has_value` for the console copy (the consoles still never format `F32`); the float policy follows the directive: the `sensors` sources join the whitelist and the group reading callback is the one module boundary inside the `control` task that carries `F32` (Sections 1.2.1 and 5, requirements NFR-013); the two- and one-reading consensus cases and the immediate in-cycle retry are confirmed (`[C]`), while the chain case (OI-28) and the rounding stay proposals; the filter stays in the sensor module as answered (`6b`), so the delivered value is a 30 s exponential moving average over the actual interval between published values, the first value initializes it, and a cycle without a value neither updates it nor delivers a value (Section 2.9.1 now only consumes the callbacks); the fixed 1 s sensor tick is removed after the review question about a period in a taskless module - the module owns no timer, the control entry starts the first cycle, every `Publish` starts the next one, and the pace is set by the 750 ms conversion (~990 ms per cycle, OI-43); Section 3.3 now runs `Publish` -> `Search`, the `control` task row loses the sensor tick, and Section 5 records the continuous cycle; the factory sensor step waits for the next completed cycle; update Sections 1.2.1, 1.5, 1.6, 2.3.4, 2.5, 2.9.1, 2.15, 3.3, 4, 5, 6 and `docs/requirements.md` NFR-013 |
 | 0.85 | 2026-12-14 | Apply the follow-up `sensors` review answers: the console may use single-precision floating point for output as directed, because it has to print the values - the `firmware/source/console/` files that format numeric output join `FLOAT_ALLOWED_SOURCES`, the console converts the integer status snapshots to `F32` degC locally, and no float is stored in shared state or crosses a task boundary (Sections 1.2.1 and 5, requirements NFR-013); the chain case (two consistent pairs) is confirmed as answered (`3A`: use the common median device and report `Warning`), which closes OI-28 and leaves only the console-copy rounding as a proposal in Section 2.5.3; the sensor cycle period moves out of the sensor module into the `control` module review as directed - Section 2.5.1 now states that the module owns no timer or period, one cycle takes about 990 ms, and the `controller` module decides when a cycle starts (Section 2.9), so Section 3.3 returns `Publish` to `Idle`, the factory step keeps waiting for the next completed cycle, and OI-43 measures the cycle duration without the pace; update Sections 1.2.1, 1.5, 2.5.1, 2.5.3, 3.3, 5, 6 and `docs/requirements.md` NFR-013 |
+| 0.86 | 2026-12-14 | Give `sensors` an asynchronous interface as directed: each completed cycle posts `Event::ReadingDone` through `base::IWatched<Event>` with a five-byte `Reading` payload (the filtered `F32` degC value, NaN when the cycle published no value, and the consensus status), the `ReadingCallback` alias and constructor parameter are removed, `Cycle` inherits `IWatched<Event>`, and `base::EventCallbackRegister<sensors::Event::ReadingDone>` declares `void (*)(sensors::Reading)`; the control watcher registers once with `add<Event::ReadingDone>(*cycle, ...)`, so the reading arrives like every other service completion; state that the cycle owns no task and no watcher and that the control code binds it to its own watcher in both directions (it registers `ReadingDone` on the cycle and forwards each bus's `one_wire` completions into the matching cycle), with the handles dropped before the cycles are destroyed; update Sections 1.2.1, 2.5, 2.9.1, 3.3 and 5 |
+| 0.87 | 2026-12-14 | Replace the function-pointer callback model with functors as directed, so a callback carries its state in its captures and needs no reserved parameter: `base::EventPayloadRegister<Event>` maps an event value to its payload (`EventPayload` is `void` when the value carries none), the two `add<Event>()` overloads accept any callable that matches the payload and are constrained by the new `base::CallableWith<F, A...>` concept, and the watch entry stores the functor in one `base` allocator block with an invoke thunk, so `add` allocates once and dispatch never; the sensor `Cycle` constructor takes the task's watcher and registers its four `one_wire` completion callbacks as lambdas capturing `this`, which removes the controller-side forwarding and the group payload; the `EventCallbackRegister`/`EventCallback` pair, `FunctionResult` and `IsVoidFunctionPointer` are removed; update Sections 1.3.1, 1.3.2, 2.4, 2.5 and 4 |
 
 ---
 
