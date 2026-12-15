@@ -1,7 +1,7 @@
 # Fan Controller Firmware - Design
 
-**Status:** Draft v0.87 for review. This document does not approve implementation.
-**Date:** 2026-12-14
+**Status:** Draft v1.06 for review. This document does not approve implementation.
+**Date:** 2026-12-15
 **Target board:** `BoardController`, GD32F330CBT6
 **Scope:** controller firmware only. Hardware changes are out of scope.
 **Companion documents:** [requirements.md](requirements.md) contains the firmware requirements and system context; [hardware-design.md](hardware-design.md) describes the hardware.
@@ -44,7 +44,8 @@ Section numbers refer to this document. A reference of the form
 | console | led | sensors | fan_control | recorder                   |
 +---------------------------- services ------------------------------+
 | schedule: tasks, tick entry, critical sections, CPU/stack stats    |
-| log: leveled RAM log ring, snapshot for console read-out           |
+| log: leveled live forwarding to registered line devices            |
+| error_status: active conditions and the errors command body        |
 | base: containers, ring buffers, async wait, memory, RAM statistics |
 +---------------------------- drivers -------------------------------+
 | uart | one_wire | timer | gpio | flashrom | clock                  |
@@ -65,10 +66,11 @@ Dependency rules:
   supervisor; `flashrom` only performs FMC operations.
 - `console` reads published snapshots and submits write requests; it never
   touches hardware directly.
-- `base` owns the asynchronous wait framework (`IWatched`/`Watcher`), the
+- `base` owns the asynchronous wait framework (`IWatched`/`Watcher`,
+  including one-shot deadline watches), the
   minimal freestanding chrono (`Duration` and `TimePoint` templates with
   the `Seconds`, `Milliseconds` and `Microseconds` aliases), containers
-  and ring buffers. `dispatch()` parks the calling task through a `WaitPort`
+  and ring buffers. `wait()` parks the calling task through a `WaitPort`
   interface declared in `base` and implemented by `schedule`, so a driver
   that raises events includes only `base`, never `schedule`.
 - `schedule` keeps the CPU statistics and `base` keeps the RAM statistics;
@@ -85,9 +87,18 @@ Dependency rules:
 - Every module enables its own peripheral clock gates in its `init`; the clock
   plan and the frequency switch stay in `platform::init`, which opens no
   peripheral gate.
-- `log` keeps a bounded volatile history. Tasks log through it in their own
-  context; drivers return status to the caller, which logs the event. Nothing
-  in `log` is persisted.
+- `error_status` owns the current active warnings, protections and faults and
+  the `errors` command body, including its field tokens and fixed messages.
+  Owning modules set and clear their own entries at the state transition that
+  owns the condition; `error_status` makes no fault decision, keeps no history
+  and is never persisted. The console only parses the command and frames the
+  response.
+- `log` forwards leveled lines live to registered devices and keeps no
+  history, ring or cache. Tasks log through it in their own context; drivers
+  return status to the caller, which logs the event. Nothing in `log` is
+  persisted. `log` and `error_status` do not call each other: updating an
+  active condition does not log it and a log call never adds or clears an
+  active condition.
 
 ### 1.2 Build and runtime environment
 
@@ -232,7 +243,7 @@ Floating-point rules: [C]
   1 ms paths, the safety path (PA15 handling, EN/PWM cutoff, watchdog) and
   every other task. Values cross task and module interfaces as integers
   (1/16 degC, RPM, percent, Q8/Q16); the exceptions stay inside one task:
-  the `Reading` payload of the `sensors::Event::ReadingDone` event, and the
+  the argument pack of the `sensors::Event::ReadingDone` event, and the
   console's local conversion of the integer snapshots for printing. Neither
   stores a float in shared state or hands one to another task.
 - Compile-time `F32` arithmetic that folds to integers
@@ -271,7 +282,8 @@ Floating-point rules: [C]
   worker task; the consuming task sleeps in its `Watcher` until the event
   arrives. Operations that complete in the caller's context, such as a GPIO
   write, a timer compare update or a status read, are plain synchronous calls
-  and do not use the watcher. Tasks do not poll peripherals. [C]
+  and do not use the watcher. Tasks do not poll peripherals; a timed step is
+  a one-shot deadline watch on the task's `Watcher`, not a polling loop. [C]
 - When no task is ready the scheduler runs the idle task. The idle task is
   the boot context: the orchestration in `main` continues in it, every module
   registers its worker task in its own `init`, and `schedule::start_tasks()`,
@@ -316,8 +328,10 @@ Floating-point rules: [C]
 
 #### 1.3.1 Asynchronous wait model
 
-The wait model covers only I/O with latency: 1-wire transactions, UART DMA
-transfers and similar operations that must wait for hardware. Register-level
+The wait model covers I/O with latency — 1-wire transactions, UART DMA
+transfers and similar operations that must wait for hardware — and one-shot
+deadlines: a task that needs a callback at a future point arms a deadline
+watch on its watcher instead of polling. Register-level
 accesses that complete immediately — a GPIO write, a timer compare update, a
 peripheral status read — are ordinary synchronous driver calls; they never
 take the watcher lock, allocate an entry or cause a context switch. Flash
@@ -329,69 +343,98 @@ The wait side has a provider half and a consumer half:
 | Half | Type | Role |
 | --- | --- | --- |
 | Provider | `IWatched<Event>` on `IWatchedImpl` | A service posts one of its event values |
-| Consumer | `Watcher` | A task waits for any of its services, events and callbacks |
+| Consumer | `Watcher` | A task waits for any of its services, events, callbacks and deadlines |
 
-Both halves live in `base`. `Watcher::dispatch()` crosses into the scheduler
-through the `WaitPort` interface, which `schedule` implements; this is the
-only route from the wait framework to task switching.
+Both halves live in `base`. `Watcher` crosses into the scheduler through the
+`WaitPort` interface, which `schedule` implements: the port supplies the
+interrupt-mask lock, the current millisecond point, and the blocking park and
+wake operations; it is the only route from the wait framework to task
+switching.
 
 The event type is a 16-bit `enum class`, so every service owns a distinct,
-type-checked set of events. A value may also deliver a payload: the service
-specializes `EventPayloadRegister` once per value that carries data, and the
-primary declares none, so `EventPayload<Event>` is `void` for the values
-without one:
+type-checked set of events. Each value maps to a callback type through
+`EventCallbackRegister<Event>`: the primary maps an event without arguments
+to `EventCallback<>`, and a service specializes it once per event that
+delivers data to name the callback alias it declares beside the event, such
+as `one_wire::ResetDoneCallback`:
 
 ```cpp
-namespace uart
+namespace one_wire
 {
 
 /**
- * @brief Events posted by one port.
+ * @brief Events posted by one bus.
  */
 enum class Event : U16
 {
-    RxData, ///< The RX ring holds new bytes.
-    TxDone, ///< The line is out; its buffer waits in the sent slot.
+    ResetDone,  ///< The reset cycle finished and sampled `Presence`.
+    WriteDone,  ///< The write ended; the request slot is free.
+    ReadDone,   ///< The byte span is filled; the request slot is free.
+    SearchDone, ///< The search ended with the written count.
 };
 
-} // namespace uart
-
 /**
- * @brief Maps `one_wire::Event::ResetDone` to its payload (Section 2.4).
+ * @brief Called when one reset/presence cycle completes.
+ *
+ * @note Runs in the consuming task's dispatch context with the watcher lock
+ * released; must not block (Section 1.3.1).
+ *
+ * @param[in] presence Presence sampled by the reset cycle.
  */
+using ResetDoneCallback = base::EventCallback<Presence>;
+
+} // namespace one_wire
+
 template <>
-struct base::EventPayloadRegister<one_wire::Event::ResetDone>
+struct base::EventCallbackRegister<one_wire::Event::ResetDone>
 {
-    using type = one_wire::Presence; ///< Presence the reset sampled.
+    using type = one_wire::ResetDoneCallback; ///< Reset completion callback.
 };
 ```
 
-Callbacks are functors: a lambda captures exactly the state its callback
-needs, so a callback reaches its owner without module-level state and
-without a parameter reserved for it. `add<Event>()` takes the service and
-the callback and returns a move-only RAII `WatchHandle`; the two overloads
-enforce the payload, so a value whose `EventPayload` is `void` accepts a
-nullary callable and a value that carries a payload accepts a callable
-taking that payload:
+Callbacks are type-erased movable functors: `base::EventCallback<Args...>`
+stores any callable whose signature matches `Args...`, so a lambda captures
+exactly the state its callback needs and reaches its owner without module-level
+state and without a parameter reserved for it. Copying is deleted because the
+stored callable owns one allocator block; moving transfers the block and
+leaves the source empty. `Watcher::add<Event>()` takes the service and the
+callable and returns a move-only RAII `WatchHandle`; its constraint checks the
+callable against the argument pack of the event's registered callback type,
+so a callable with the wrong arity or argument type fails the build:
 
 ```cpp
 template <auto Event, typename F>
-    requires IsEnum<decltype(Event)> && IsVoid<EventPayload<Event>> &&
-             CallableWith<F>
-WatchHandle add(IWatched<decltype(Event)>& service, F&& callback) noexcept;
-
-template <auto Event, typename F>
-    requires IsEnum<decltype(Event)> && (!IsVoid<EventPayload<Event>>) &&
-             CallableWith<F, EventPayload<Event>>
+    requires IsEnum<decltype(Event)> &&
+             MatchesEventCallback<Event, F>
 WatchHandle add(IWatched<decltype(Event)>& service, F&& callback) noexcept;
 ```
 
-The two constraints are disjoint and together exact, so a callable that
-matches no overload - wrong arity or wrong payload type - fails the build.
-`IWatchedImpl` is the non-template implementation that keeps the service's
-node table and the post function; `IWatched<Event>` binds a service to its
-enumeration, so a post or a registration that names a value of another
+`MatchesEventCallback<Event, F>` holds when `F` satisfies `CallableWith` for
+the argument types of `EventCallbackRegister<Event>::type`. `IWatchedImpl` is
+the non-template implementation that keeps the service's node table and the
+post function; `IWatched<Event>` binds a service to its enumeration, so a
+post, a registration or a callback alias that names a value of another
 service's enumeration fails the build.
+
+A timed callback is registered with `add_deadline()`, which takes an
+absolute deadline on the same `base::chrono` millisecond point that
+`wait_until()` accepts and a nullary callable; the callable carries no
+payload because its state travels in its captures:
+
+```cpp
+template <typename F>
+    requires CallableWith<F>
+WatchHandle add_deadline(
+    chrono::TimePoint<chrono::Milliseconds> deadline, F&& callback) noexcept;
+```
+
+The deadline watch is one-shot: once the deadline passes, its entry becomes
+pending like an event and the callback runs from the next `dispatch()` in
+the owning task, after which it cannot fire again. It returns the same
+`WatchHandle`, and destroying the handle before the callback runs cancels
+it. The `TemperatureReader` of Section 2.5 arms its 750 ms conversion wait
+this way, so the control task never reads or advances the reader's
+deadline. [C]
 
 A service posts from its interrupt or worker path:
 
@@ -402,20 +445,20 @@ void Port::on_rx_data()
 }
 ```
 
-A value whose `EventPayload` is not `void` carries that payload; it must be
-trivially copyable and at most 8 bytes, which covers a status structure or a
-small index, and a failure reason travels as the payload of the event it
-belongs to instead of a generic detail field. The service passes the argument
-with the post, `set_event<Event>(value)`. The node stores the payload
-type-erased until the callback runs, and the entry's invoke thunk
-reconstructs it through the event's payload type; a repeated post replaces
-the stored payload, so coalescing keeps the latest. A value with a `void`
-payload posts with no argument; UART's two events and `one_wire`'s
-`WriteDone` and `ReadDone` carry none, and the payload path exists for the
-services whose events report a result.
+A value whose registered callback takes arguments posts them directly as a
+parameter pack, `set_event<Event>(args...)`; every argument is trivially
+copyable and the whole pack is at most 8 bytes, which covers a status enum, a
+small index or an `F32` plus a status byte, and a failure reason travels as
+its own event argument instead of a generic detail field. The node stores the
+argument pack type-erased until the callback runs, and the callback type
+reconstructs the arguments when `dispatch()` invokes it; a repeated post
+replaces the stored pack, so coalescing keeps the latest. A value with no
+arguments posts with no argument and `EventCallback<>` takes none; UART's two
+events, `one_wire`'s `WriteDone` and `ReadDone`, and `fan_control`'s
+`TestDone` use the empty pack.
 
 A task owns one `Watcher`, registers any number of watched services, events
-and callbacks, and dispatches them in its own context:
+and callbacks, and waits for and dispatches them in its own context:
 
 ```cpp
 base::SharedPtr<uart::Port> console = uart::usart0();
@@ -426,18 +469,25 @@ WatchHandle tx = watcher.add<uart::Event::TxDone>(
 
 while (running)
 {
+    watcher.wait();     // block until an entry is pending
     watcher.dispatch(); // run at most one callback, then return
 }
 ```
 
-`WatchHandle` owns the registration and the functor: destroying it removes
-the registration and destroys what the lambda captured, so the captures must
-stay valid until then and a callback may rely on them for the whole
-subscription. `dispatch()` runs at most one callback per call, in the task
-that owns the watcher, and returns; the callback runs with the watcher lock
-released, so it may post events, take other locks or register and remove
-watches. There is no `std::function`: the entry's invoke thunk is the whole
-adapter, and only `add` allocates, once per registration. [C]
+`WatchHandle` owns the registration, and the watch entry owns the
+`EventCallback` with its callable: destroying the handle removes the
+registration and destroys the callback, so the captures must stay valid until
+then and a callback may rely on them for the whole subscription. `wait()`
+blocks the task that owns the watcher until an entry is pending, and
+`dispatch()` runs at most one callback per call and returns without waiting;
+the callback runs with the watcher lock released, so it may post events, take
+other locks or register and remove watches, and it must not block the task.
+There is no `std::function`: `EventCallback<Args...>` is the type-erased
+functor itself, holding one `base` allocator block with the stored callable
+and an invoke thunk, and only `add` and `add_deadline` allocate, once per
+registration. `EventCallback` is move-only: moving transfers the block and
+leaves the source empty, and calling an empty (default-constructed or
+moved-from) callback does nothing. [C]
 
 The same service may be registered by more than one watcher, and every watcher
 that registered the fired event is woken. In the normal design a service is
@@ -445,71 +495,104 @@ watched by one task, so posting costs one index lookup and one list append.
 
 #### 1.3.2 Watcher internals
 
-A `Watcher` keeps two structures:
+A `Watcher` keeps three structures:
 
 - A pending list of watch entries that are ready to run. A watch entry is one
-  callback registration; it holds the callable's storage block with its
-  invoke thunk, its event node and the pending link.
+  callback registration; it holds the move-only `EventCallback` with its
+  stored callable and invoke thunk, its link into the pending list and either
+  its event node or its deadline.
 - A two-level index: watched service → event → the watch entries registered
   for that pair. Each `(service, event)` node carries a trigger flag, the
-  stored payload and the count of its entries that are currently pending.
-  `IWatchedImpl` keeps the service side of the index in an intrusive list, so
-  posting needs no global search.
+  stored type-erased argument pack and the count of its entries that are
+  currently pending. `IWatchedImpl` keeps the service side of the index in an
+  intrusive list, so posting needs no global search.
+- A deadline-ordered list of armed deadline entries. Each entry holds the
+  `TimePoint<Milliseconds>` it was created with, and the earliest deadline
+  stays at the head.
 
 `set_event<Event>(...)` takes the watcher lock, finds the service's node for
-the value, stores the payload over any earlier one and returns while the
+the value, stores the argument pack over any earlier one and returns while the
 node's trigger flag is set: a repeated event coalesces into the notification
-that is already pending, with the latest payload. Otherwise it sets the flag,
+that is already pending, with the latest arguments. Otherwise it sets the flag,
 appends every watch entry of the node to the pending list, wakes the owning
 task through `WaitPort` and releases the lock. When the same service is
 registered by more than one watcher, these steps run once per watcher.
 
-`dispatch()` takes the lock. If the pending list is empty, it marks the task
-blocked and calls `WaitPort::park()` in the same critical section, so a post
-from an interrupt between the check and the park cannot be lost. The port
-implementation in `schedule` runs the next ready task or switches to the idle
-task and its WFI loop. Otherwise `dispatch()` takes the head entry, clears its
-pending flag, unlinks it, clears the node's trigger flag when that was its last
-pending entry, releases the lock, reconstructs the argument from the node's
-payload through the event's payload type, calls the entry's invoke thunk with
-the storage block and the argument and returns.
+`add_deadline` allocates one entry and inserts it into the deadline list in
+deadline order; the entry fires once. The watcher reads the current
+millisecond point through `WaitPort` and collects expired deadlines whenever
+it takes the lock in `wait()`, `dispatch()` or a bounded wait: every armed
+entry whose deadline has passed leaves the deadline list and joins the
+pending list in deadline order, so a task that was busy when a deadline
+passed runs the callback at its next dispatch. Expiry is a comparison under
+the lock, not an interrupt callback.
+
+`wait()` takes the lock, collects expired deadlines and returns at once when
+the pending list is non-empty; otherwise it marks the task blocked and calls
+`WaitPort::park()` in the same critical section, so a post from an interrupt
+between the check and the park cannot be lost. With a deadline watch armed,
+the park passes the earliest armed deadline to `WaitPort` as its wake limit,
+the same path a bounded wait uses, so the scheduler's sleeper list wakes the
+task when that deadline passes; with no deadline watch armed the park is
+unbounded. The port implementation in `schedule` runs the next ready task or
+switches to the idle task and its WFI loop; the task returns from `wait()`
+once a post or an expired deadline has made an entry pending, after
+collecting expired deadlines again. `wait()` runs no callback and consumes no
+entry.
+
+`dispatch()` takes the lock, collects expired deadlines and returns at once
+when the pending list is empty; it never waits. Otherwise it takes the head
+entry, clears its pending flag, unlinks it, clears the event node's trigger
+flag when that was its last pending entry, releases the lock, reconstructs
+the argument pack from the node for an event entry (a deadline entry has
+none), invokes the entry's `EventCallback` with those arguments and returns. A dispatched deadline entry
+is spent: it leaves every list, and its handle frees the block when
+destroyed.
 
 `wait_for(base::chrono::Milliseconds)` and
 `wait_until(base::chrono::TimePoint<base::chrono::Milliseconds>)` are the
-bounded forms: they block until an entry is pending or until the deadline
-in the `SteadyClock` domain passes, then return `WaitResult::Event` or
-`WaitResult::Timeout`. `Milliseconds` is a signed 64-bit count of 1 ms
-ticks and `TimePoint<Milliseconds>` a count since the epoch; the wait and
-sleep interfaces accept the duration and point of that unit only, because
-the scheduler's granularity is the 1 ms tick and `base::chrono` provides no
-lossy conversion, so a microsecond quantity cannot silently become an early
-deadline. `base::chrono` orders points and tests expiry by the wrapped
-difference, which stays correct across the counter wrap for any pair less
-than 2^63 ms (about 3 x 10^8 years) apart, so no special case exists. The
-relative form passes the duration and the absolute form the time point
-through `WaitPort`; `schedule` computes `now() + duration` with the same
-modular addition, and a zero duration means an immediate poll. A deadline
-is not a sentinel: there is no `forever` value, and an unbounded wait is
-`dispatch()`. A timed-out wait leaves any later event pending for the next
-`dispatch()`, and a pending entry never disappears before its callback
-runs, so the two steps cannot lose an event. [P]
+bounded forms: they block until an entry is pending or until the caller's
+deadline in the `SteadyClock` domain passes, then return `WaitResult::Event`
+or `WaitResult::Timeout`. An armed deadline watch that expires first makes
+its entry pending, so the wait returns `WaitResult::Event`; only the caller's
+own deadline running out with no pending entry returns `WaitResult::Timeout`.
+The park's wake limit is the earlier of the caller's deadline and the
+earliest armed watch deadline. `Milliseconds` is a signed 64-bit count of
+1 ms ticks and `TimePoint<Milliseconds>` a count since the epoch; the wait
+and sleep interfaces accept the duration and point of that unit only,
+because the scheduler's granularity is the 1 ms tick and `base::chrono`
+provides no lossy conversion, so a microsecond quantity cannot silently
+become an early deadline. `base::chrono` orders points and tests expiry by
+the wrapped difference, which stays correct across the counter wrap for any
+pair less than 2^63 ms (about 3 x 10^8 years) apart, so no special case
+exists. The relative form passes the duration and the absolute form the time
+point through `WaitPort`; `schedule` computes `now() + duration` with the
+same modular addition, and a zero duration means an immediate poll. A
+deadline is not a sentinel: there is no `forever` value, and an unbounded
+wait is `wait()`. A timed-out wait leaves any later event or deadline
+pending for the next `wait()` or `dispatch()`, and a pending entry never
+disappears before its callback runs, so the two steps cannot lose an event.
+[P]
 
 `schedule::sleep_for(clock::SteadyClock::Duration)` and
 `schedule::sleep_until(clock::SteadyClock::TimePoint)` park the calling
 task for time only: no watcher, no callback, and an already-expired deadline
-returns immediately. Both bounded waits and sleeps join the scheduler's
-deadline-ordered sleeper list; an unbounded `dispatch()` park does not. An
-event post wakes a watcher wait immediately and unlinks its deadline;
-expiry is detected in the scheduler's switch path, not in the tick ISR. [P]
+returns immediately. Both bounded waits and sleeps, and a `wait()` while a
+deadline watch is armed, join the scheduler's deadline-ordered sleeper list;
+an unbounded `wait()` park does not. An event post wakes a watcher wait
+immediately and unlinks its deadline; expiry is detected in the scheduler's
+switch path, not in the tick ISR. [P]
 
 The watcher lock is a short interrupt-disable critical section supplied by
 `WaitPort`, because providers post from ISRs. The watcher never calls a
 callback under the lock. Registrations are made during startup or from the
-owning task, and a handle is destroyed in the owning task, where no callback
-can be running. Each registration owns one `base` allocator block holding
-its functor; `add` creates it and the handle's destruction frees it, so that
-allocation stays out of ISRs and off the control path. The entry pool is
-sized at compile time; running out is a startup configuration error. [P]
+owning task; a handle is replaced or destroyed in the owning task, never
+from inside its own running callback, because the callback block holds the
+captures that callback is using. Each `EventCallback` owns one `base`
+allocator block holding its callable and invoke thunk; `add` and
+`add_deadline` create it and the handle's destruction frees it, so that
+allocation stays out of ISRs and off the control path. The entry pool is sized at compile time; running out is a
+configuration error. [P]
 
 #### 1.3.3 CPU and RAM statistics
 
@@ -561,8 +644,8 @@ stale while an ISR is using the MSP stack. [P]
 | PA15 EXTI, both edges | On low: force all EN high and PWM duty 0; set an atomic undervoltage flag; post event | Recorder debounces, owns the gate and blocks writes; fan and control stop |
 | SysTick | Increment the 64-bit tick counter; call the scheduler tick entry with `EXC_RETURN` | Tick entry samples CPU usage and pends PendSV; the switch path wakes expired sleepers |
 | PWM timers | No interrupt; the `fan` task writes compare values synchronously | Fan task handles ramps |
-| FG edges, F1/F2/F3/F5 | Stage 1 reads the extended `TIMER14` timestamp and posts the edge | Fan task computes the period and runs the speed loop; samples spanning an FMC freeze are discarded |
-| FG counter, F4 | No edge interrupt; `TIMER2` counts pulses in hardware and interrupts only after a 65536-pulse wrap | Fan task samples the count against `TIMER14` every control period |
+| FG edges, F1/F2/F3/F5 | Read the extended `TIMER14` timestamp and uptime, discard an interval whose uptime and `TIMER14` difference exceeds 5 ms (a core freeze), and update the channel's edge-period statistics | Fan task snapshots the statistics every 100 ms and runs the speed loop |
+| FG counter, F4 | No interrupt; `TIMER2_CH0` counts pulses in hardware | Fan task samples the 16-bit counter every 100 ms, takes its modulo-65536 difference against `TIMER14` and rejects an implausible delta |
 | TIMER14 update | Increments the wrap count of the 64-bit microsecond time | None; readers extend the 16-bit counter |
 | USART0/1 IDLE, TC | On IDLE, copy the new RX bytes out of the DMA staging area and post `RxData`; on TC, move the sent line to the sent slot and post `TxDone` | Console task parses and formats |
 | DMA0 ch2, ch4 | RX wrap copies the received block into the ring; the TX channels run with their interrupt disabled | Console task parses and formats |
@@ -574,7 +657,7 @@ Interrupt priorities, 0 is the highest: [C]
 | --- | --- |
 | 0 | IRQ7 `EXTI4_15`: the PA15 undervoltage line first, then the F1 (EXTI7) and F2 (EXTI4) FG edges |
 | 1 | SysTick |
-| 3 | IRQ5 `EXTI0_1`: the F3 (EXTI0) and F5 (EXTI1) FG edges; TIMER2 (F4 counter wrap); TIMER14 (time-base wrap) |
+| 3 | IRQ5 `EXTI0_1`: the F3 (EXTI0) and F5 (EXTI1) FG edges; TIMER14 (time-base wrap) |
 | 4 | USART0/1 (`IDLE`, `TC`) and DMA0 channels 2 and 4 |
 | 15 | PendSV, the lowest |
 
@@ -586,11 +669,16 @@ reset value, which leaves all implemented bits in the preemption field, so the
 ordering is strict with no subpriorities; each driver programs its IRQ
 priority from a named constant in this table and priorities never change at
 runtime. PA15 preempts every other handler; within its shared vector the
-dispatcher checks line 15 before the two fan lines, and the fan stage 1 is
-sized to finish in under 1 us, so an undervoltage edge never waits a
-measurable time for a fan edge. Only the 1-wire bit critical sections mask it,
-for at most 100 us (OI-38). PendSV is the lowest exception so a context switch
-never preempts any handler.
+dispatcher checks line 15 before the two fan lines, and the fan edge handler
+does only a timestamp read, freeze check and ring update with a bounded
+duration, so an undervoltage edge never waits a measurable time for a fan
+edge. The 1-wire bit critical sections raise `BASEPRI` for at most 100 us,
+which leaves priority 0 unmasked and can delay only the priority 3 F3/F5
+edges, whose period at 20000 RPM is at least 1.5 ms (OI-38). The `log`
+format-and-deliver section uses the same priority-2 threshold and is bounded
+by one 512-byte message row and at most four prompt device calls, leaving
+PA15 and SysTick live (Section 2.17). PendSV is the lowest exception so a
+context switch never preempts any handler.
 
 The exception table is the part's native vector table, relocated to SRAM. [C]
 `platform` defines it as an 84-entry array of handler pointers, aligned to 512
@@ -612,7 +700,7 @@ namespace platform
  */
 enum class Irq : U8
 {
-    Timer2, Timer14, DmaUsart0, DmaUsart1,
+    Timer14, DmaUsart0, DmaUsart1,
     Usart0, Usart1, SysTick,
     Exti0, Exti1, Exti4, Exti7, Exti15,
 };
@@ -649,9 +737,9 @@ so the F1/F2 edges cannot drift away from PA15's level 0. `register_isr`
 programs the priority and enables the vector. The interface is register-only:
 no allocation, no lock and no runtime priority change.
 
-DMA is used only for the two USART consoles. PWM raises no interrupt; the FG
-edges and the TIMER2/TIMER14 interrupts are the only timer-domain interrupts.
-No timer uses DMA.
+DMA is used only for the two USART consoles. PWM raises no interrupt and the
+F4 `TIMER2` pulse counter raises none either; the FG edge handlers and the
+TIMER14 wrap are the only timer-domain interrupts. No timer uses DMA.
 
 Every device interrupt in the table posts its deferral through the owning
 service's `IWatched` part; the task runs the work in a `Watcher` callback.
@@ -740,9 +828,9 @@ and stack-usage reports are available.
 | `fault` | 1 | Runtime fault events, startup state changes | Runtime fault aggregation, system state machine, watchdog monitoring |
 | `recorder` | 2 | Write requests, undervoltage events | Undervoltage supervisor (debounce, recovery gate, write blocking), block/cluster writes, recovery, parameter persistence |
 | `one_wire` | 3 | Bus operation requests | Reset/presence, bit/byte timing and the ROM search on both buses; posts results as events; no DS18B20 protocol |
-| `fan` | 4 | 100 ms timer, FG edges, command changes | FG period and count processing, fan channel state machines, per-fan speed loops, sequential ramps, self-test ramp/measure |
+| `fan` | 4 | 100 ms timer, command changes | FG statistics snapshot and F4 counter sampling, fan channel state machines, per-fan speed loops, mandatory sequential anti-inrush ramps, self-test ramp/measure |
 | `led` | 5 | 100 ms sleep | READY/FAULT blink patterns |
-| `control` | 6 | Conversion deadline, `one_wire` completions, 30 s control timer, fault events, `test factory` request, console input, step timers | Sensor readings, temperature filter, adaptive outer loop, `Off`/`Percent`/`Full` request; DS18B20 sensor cycles (Section 2.5); self-test and factory test sequencing |
+| `control` | 6 | Conversion deadline watch, `one_wire` completions, 30 s control timer, fault events, `test factory` request, console input, step timers | Sensor readings, temperature filter, adaptive outer loop, `Off`/`Percent`/`Full` request; DS18B20 sensor cycles (Section 2.5); self-test and factory test sequencing |
 | `console` | 7 | USART IDLE, TC and DMA events | Line parsing, command execution, status formatting |
 | `idle` | 8 | Always ready | Loop executing WFI only |
 
@@ -759,7 +847,7 @@ a normal shutdown (Section 1.7) reaches it like a regular event. [C]
 A task that serves other tasks retires only when nobody can call it any
 more. Every task-serviced module creates its interface objects in its
 `init`, keeps each in a module-private `base::SharedPtr` and hands out
-copies through plain getters — `base::SharedPtr<IFan> get_fan(U32 index)`,
+copies through plain getters — `base::SharedPtr<fan_control::Tester> get_tester()`,
 `base::SharedPtr<one_wire::Bus> get_bus(Which)` — and every operation
 of the service is a member of the interface class. A consumer obtains the
 pointers it needs when its task begins and keeps the copies as part of its
@@ -797,17 +885,25 @@ floating-point instructions - the console only for output formatting
 completion, and the gaps between slots have no timing limit, so reusing the
 caller's watcher costs nothing.
 
-The `log` module has no task of its own. A log call copies one entry in the
-calling task's context under a short critical section, and the `console` task
-reads a snapshot in its own context. No ISR and no fault routine logs.
+The `log` and `error_status` modules have no tasks of their own. A log call
+runs in one bounded critical section: it stamps the entry in a fixed
+module-private workspace and, when a matching device is registered, formats one
+row there and offers it to each matching line device; with no matching device
+it is dropped without formatting. The `console` provides its line device and
+decides its own notification. An error-status update changes the fixed active
+table under a short critical section, and the `console` task reads a snapshot
+and obtains the `errors` row fields through `error_status::render`. No ISR and
+no fault routine logs or updates error status.
 
 The registered tasks have distinct priorities (Section 1.5), so the ready set
 never holds two tasks of the same priority and no same-priority selection
 policy exists. Should two tasks ever share a priority, the one that became
 ready first runs first: the order is FIFO. [C]
 
-While factory mode is active, the `fan` task hands the fan outputs to the
-`control` task and does not drive them. [P]
+While factory mode is active, normal temperature control and fan-fault
+arbitration are suspended, but every upward fan output change still passes
+through `fan_control`'s bottom-layer anti-inrush scheduler; the `fan` task
+remains the only writer of the fan GPIOs. [P]
 
 ### 1.6 Module map
 
@@ -820,22 +916,24 @@ While factory mode is active, the `fan` task hands the fan outputs to the
 | `uart` | USART0/1 and DMA0: two `Port` services over the wait framework, created by the getters through per-port weak handles and freed on the last release (the constructor enables, the destructor disables), pin and register setup, the RX staging copy and the TX ownership handoff; no task | platform, gpio, base, schedule |
 | `one_wire` | Bit-banged 1-wire master; two `Bus` services over the wait framework, created by `init` and fetched through `get_bus(Which)`; owns the free-running TIMER16 at 1 MHz; the `one_wire` task executes reset/presence, bit/byte and search requests and posts completion events | gpio, platform, base, schedule |
 | `sensors` | DS18B20 protocol: cycle sequencing, commands, CRC8, group consensus, the 30 s group filter; runs in the `control` task | one_wire, clock, log, base |
-| `fan_control` | EN/PWM/FG channel driver with its own pin configuration (EN outputs and FG EXTI inputs), the four FG edge handlers (EXTI7/EXTI4/EXTI0/EXTI1), FG measurement (periods from edge timestamps, the F4 count window, the FMC-freeze discard), per-fan speed loop, ramps, self-test support, the `IFan` interface objects and the channel cut at task retirement | gpio, timer, log, base, schedule |
+| `fan_control` | EN/PWM/FG channel driver with its own pin configuration (EN outputs and FG EXTI inputs), the four FG edge handlers (EXTI7/EXTI4/EXTI0/EXTI1) updating per-channel period statistics, F4 `TIMER2` counter sampling, freeze discard, per-fan speed loops, the bottom-layer anti-inrush scheduler for every upward PWM change, asynchronous `Tester`, global channel setters, the `set_parameters` runtime parameter input, learned-value read-modify-write, and the channel cut at task retirement | gpio, timer, clock, recorder, error_status, log, base, schedule |
 | `led` | READY/FAULT patterns | gpio, schedule |
-| `console` | Command parser, status formatting, write-lock client | uart, controller, recorder, log, base, schedule |
-| `recorder` | Undervoltage supervisor; record/block/cluster/superblock layout, write and recovery | flashrom, log, base, schedule |
+| `console` | Command parser, status formatting, response framing, write-lock client | uart, controller, recorder, error_status, log, base, schedule |
+| `recorder` | Undervoltage supervisor; record/block/cluster/superblock layout, write and recovery | flashrom, error_status, log, base, schedule |
 | `flashrom` | FMC ownership (`BPEN`, lock), the zero-based `Reader`/`Writer` over the recorder region, synchronous page erase and word programming with error status | platform, base |
-| `controller` | System state, fault arbitration, temperature control, self-test and factory sequencing, parameter manager (staging, validation, published snapshot) | sensors, fan_control, recorder, led, log, base, schedule, clock |
+| `controller` | System state, fault arbitration, temperature control, self-test and factory sequencing, parameter manager (staging, validation, published snapshot) | sensors, fan_control, recorder, led, error_status, log, base, schedule, clock |
 | `schedule` | Scheduler core: task registration and `start_tasks`, task control blocks and stacks, ready selection, the exit service (`IWatched`), the normal reboot `schedule::reboot()` and task retirement, the idle task and its WFI loop with the shutdown return, tick entry, deadline-ordered sleeper list, `WaitPort` implementation and task sleep, critical sections, stack painting and CPU usage statistics | platform, clock, base |
-| `log` | Leveled log ring in RAM: fixed-size entries, bounded formatting, snapshot read-out for the console; no persistence | schedule, clock, base |
-| `base` | The fixed-width type aliases (`U8`-`U64`, `S8`-`S64`, `UintPtr`, `IntPtr`, `Size`, `F32`, `F64`) and `Byte`, the freestanding equivalent of `std::byte` (a scoped enumeration over `unsigned char` with the standard bitwise and shift operators and `to_integer`; Section 1.2.1), the minimal freestanding chrono (`Duration`/`TimePoint` templates, the `Seconds`/`Milliseconds`/`Microseconds` aliases, exact `duration_cast`, wrapped-difference comparison), the async wait framework (`IWatched`/`Watcher`/`WaitPort`), containers, ring buffers (`RingBuffer`), the linear byte buffer (`LinearBuffer` with a capacity and a used length and its `Span` views), the text types (`StringView`, a non-owning `char` view with a string-literal constructor and text equality, and `String`, which owns text over a `LinearBuffer`), the text sink (`Writer` over either buffer, with inline `Formatter` specializations, the `to_text` hook that formats enumerations and a literal-only `FormatString` checked at compile time), allocator wrapper, smart pointers (`SharedPtr` with atomic counts, `WeakPtr` with atomic `lock` and control blocks kept alive by the weak handles, `UniquePtr` in the move-only array form with a fixed allocator deleter), utility code, the freestanding type-trait subset that classifies template arguments, RAM statistics | 3rdparty/tinyalloc |
+| `error_status` | Current active warning, protection and fault table and the `errors` command body (field tokens, fixed messages, row rendering): fixed entries, set and clear by the owning modules, snapshot read-out; no history or persistence | schedule, base |
+| `log` | Leveled live line forwarding: fixed transient entry and row workspace, base-formatted CSV row, registered line devices with RAII handles, level filtering; no cache or persistence | schedule, clock, base |
+| `base` | The fixed-width type aliases (`U8`-`U64`, `S8`-`S64`, `UintPtr`, `IntPtr`, `Size`, `F32`, `F64`) and `Byte`, the freestanding equivalent of `std::byte` (a scoped enumeration over `unsigned char` with the standard bitwise and shift operators and `to_integer`; Section 1.2.1), the minimal freestanding chrono (`Duration`/`TimePoint` templates, the `Seconds`/`Milliseconds`/`Microseconds` aliases, exact `duration_cast`, wrapped-difference comparison), the async wait framework (`IWatched`/`Watcher`/`WaitPort`, `EventCallback` and `EventCallbackRegister`, including one-shot deadline watches), containers, ring buffers (`RingBuffer`), the linear byte buffer (`LinearBuffer` with a capacity and a used length and its `Span` views), the text types (`StringView`, a non-owning `char` view with a string-literal constructor and text equality, and `String`, which owns text over a `LinearBuffer`), the text sink (`Writer` over either buffer, with inline `Formatter` specializations, the `to_text` hook that formats enumerations and a literal-only `FormatString` checked at compile time), allocator wrapper, smart pointers (`SharedPtr` with atomic counts, `WeakPtr` with atomic `lock` and control blocks kept alive by the weak handles, `UniquePtr` in the move-only array form with a fixed allocator deleter), utility code, the freestanding type-trait subset that classifies template arguments, RAM statistics | 3rdparty/tinyalloc |
 | `3rdparty/tinyalloc` | C11 heap allocator, used only inside `base` | none |
 
 The wait framework lives in `base`: a service inherits `IWatched` and posts
 from its interrupt or worker path, while its buffers, control blocks and
 other state stay in the owning module. A task waits through
-`Watcher::dispatch()`, which reaches `schedule` only through the `WaitPort`
-interface (Section 1.3.2), so a driver that only raises events includes `base`
+`Watcher::wait()` and runs one pending callback per `Watcher::dispatch()`;
+the wait reaches `schedule` only through the `WaitPort` interface
+(Section 1.3.2), so a driver that only raises events includes `base`
 and never `schedule`, while a module that owns a worker task registers it in
 its `init` and includes `schedule` as well (Section 1.5). Only services with
 latency raise events; a register-level driver returns its result directly, and
@@ -930,10 +1028,12 @@ peripheral gate. [C]
    gate is opened. Then `clock::init()` programs SysTick from `CPU_HZ` and starts the
    1 ms tick. Then `schedule::init()` registers the tick entry and makes the
    boot context the idle task; no ready task exists yet, and between
-   `clock::init()` and this registration the ISR counts only. Many modules
-   need scheduling for their blocking waits, so the rest of the boot sequence
-   runs from this point with the scheduler up, in the same context and on the
-   same stack. [C]
+   `clock::init()` and this registration the ISR counts only. Then
+   `log::init()` reserves the fixed log workspace `base::LinearBuffer`s once
+   (Section 2.17), so no later log call allocates. Many modules need scheduling
+   for their blocking waits, so the rest of the boot sequence runs from this
+   point with the scheduler up, in the same context and on the same stack.
+   [C]
 4. No central pin initialization: each module opens the pins of its own
    function in its `init`, writing the output latch to its safe level
    (EN high, PWM low, LED high) before the pin becomes an output. The fans
@@ -958,30 +1058,32 @@ peripheral gate. [C]
    its `init`; the first registration of a shared EXTI vector installs the
    platform dispatcher. `flashrom::init` runs before the recorder and
    registers no interrupt (Section 2.12). The consoles are initialized at the
-   driver level but the command service remains disabled. Write one `boot`
-   log entry with the reset cause.
+   driver level but the command service remains disabled.
 9. Load the newest valid parameter record. If none is valid, use build
    defaults and raise a warning.
-10. Run the automatic self-test. All fans are off at this point. The test
-    follows the sequential procedure in Section 2.8.
-11. If the self-test passed or only warned, mark the system ready and make
-    the consoles available; if it failed severely, keep the fans at `Full`,
-    light FAULT solid and remain in the fault state. Enable the watchdog.
-12. Mask interrupts (`PRIMASK`) and call `schedule::start_tasks()`: it
+10. Mask interrupts (`PRIMASK`) and call `schedule::start_tasks()`: it
     paints the stacks of the registered tasks, marks the whole set ready and
     pends the first switch. Unmask; the pending PendSV is taken immediately,
     so no interrupt can observe or preempt a partially started task set.
     `main` then enters `schedule::idle_task()`, the WFI loop. It returns
     only after a normal shutdown has retired every task (the shutdown
-    paragraph below). Until this point a pended switch selected the idle
+    paragraph below). Until this step a pended switch selected the idle
     task itself and changed nothing.
+11. The `control` task's first action starts the automatic power-on test by
+    calling `Tester::test_all()`; all fans are off at that point. The test
+    follows the sequential procedure in Section 2.8, and the console service
+    stays disabled while it runs.
+12. When the `TestDone` event arrives, complete startup: a pass or warning
+    marks the system ready, a severe result enters `FaultFull` with the fans
+    at `Full` and FAULT solid; enable the watchdog and make the consoles
+    available. Until this point console input is discarded.
 13. If undervoltage occurs at any point, abort the current operation, cut all
     fans, and return to the gate state after release. The 600 ms release wait
     satisfies the gate; do not wait twice. Do not resume the previous speed or
     the interrupted self-test.
 
-After step 12 the orchestration is complete. The boot context has been the
-idle task since step 3; the switch pended in step 12 lets the ready tasks
+After step 10 the boot orchestration is complete. The boot context has been
+the idle task since step 3; the switch pended in step 10 lets the ready tasks
 enter, and when idle is selected again the boot context resumes only to drop
 into the idle loop (`WFI`, Section 1.3). `main` returns only through a
 normal shutdown and never on its own.
@@ -997,8 +1099,8 @@ interface pointer; it drops its own pointers and waits until every
 interface object it created has been destroyed. The last release destroys
 the object and its destructor posts the provider's `Released` event
 (Section 1.5). `fan_control` cuts the fans at that point — after
-`control` has returned and dropped its `IFan` pointers — by driving the
-five EN latches high and the PWM latches low; the destroyed objects are
+`control` has returned and dropped its `Tester` pointer — by driving the
+five EN latches high and the PWM latches low; the destroyed `Tester` is
 the only route into the service, so no call can race the cut.
 `schedule` retires each task
 as it exits; when the last registered task has been retired, the idle loop
@@ -1015,28 +1117,39 @@ that never exits cannot stall the shutdown.
 | Priority | Condition | Fan command | READY | FAULT | Recovery |
 | --- | --- | --- | --- | --- | --- |
 | 1 | Undervoltage | `Off` (hardware path) | Blink | Shows other faults; off if none | `POWER_LOW` high for about 600 ms, then self-test |
-| 2 | Factory test active (`test factory`) | Test steps drive EN/PWM directly; fans off otherwise | Solid | Off during the test; solid after a failed or canceled test | `reboot`, watchdog reset or undervoltage |
+| 2 | Factory test active (`test factory`) | Test steps drive outputs through the bottom-layer scheduler; fans off otherwise | Solid | Off during the test; solid after a failed or canceled test | `reboot`, watchdog reset or undervoltage |
 | 3 | Severe non-fan fault: sensor group damaged | `Full` | Solid | Solid | Sensor: next valid complete read |
 | 4 | Overtemperature | `Full` | Solid | Off; only other faults show | Temperature falls below `overheat_temp - 2 degC` |
-| 5 | Self-test running | Test override; overrides fan-related faults | Solid | Existing non-fan fault pattern | Test completes, is canceled or aborts on undervoltage |
-| 6 | Fan-related fault: damaged fan, under-speed below 70% of the target (nominal in `Full`), self-test severe | `Full` | Solid | Solid | Successful self-test that includes the affected channel: `test fan N` for one, `test fan all` or the power-on test for all |
+| 5 | Self-test running | Tested channel detached from speed control with its fan fault cleared; the other four keep normal command and global `Full` | Solid | Existing non-fan fault pattern | Test completes, is canceled or aborts; completed rows stay committed |
+| 6 | Fan-related severe fault: no FG, under-speed below 70% of the target (nominal in `Full`), full-speed test outside 100-20000 RPM, or self-test severe | `Full` for all five channels | Solid | Solid | Completed self-test result replaces the channel's fault; `test fan N` affects one channel, `test fan all` and the power-on test apply the same rule to each channel; a canceled test restores the pre-test fault |
 | 7 | Normal temperature command | `Off` or `Percent(p)` | Solid | Warning blink if a warning exists | Warning clears on the next consistent read or successful test |
 
 Fault details:
 
-- A warning does not stop normal control. It only blinks FAULT.
+- A warning does not stop normal control. It only blinks FAULT. Each
+  channel's fan fault keeps its exact reason in `FaultState.fan[i]`: no FG,
+  under-speed, early aging, replacement, unstable speed or full-speed RPM
+  outside 100-20000 RPM.
 - A severe fault overrides a normal `Off` or `Percent` command with `Full`.
 - Undervoltage overrides a fault-induced `Full` with `Off`.
 - Fault state is retained while the cause is present. It clears only by the
   recovery rule above.
-- A self-test overrides fan-related faults so a replaced fan can be verified.
-  Non-fan faults, overtemperature and undervoltage remain above it. The fan
-  fault state is retained and re-applied afterwards unless the tested channel
-  passes; a passing single-channel test clears only that channel's fault. [C]
+- A channel under test is detached from speed-control logic and its fan fault
+  is cleared at test start; the other four channels keep normal temperature
+  control and global `Full` arbitration. A completed result adjusts control
+  parameters and determines the channel's new fault. Overtemperature and a
+  severe non-fan fault abort the test with a canceled row for the fan in
+  progress; completed rows stay committed and only they update fan faults.
+  Canceling or aborting restores the in-progress channel's saved command and
+  pre-test fault state. [C]
+- A channel with no valid FG detection data has no fan fault by itself; a
+  speed request is materialized as `Full` with status `DefaultFull` until the
+  next setter call (Section 2.7.1).
 - Overtemperature forces `Full` but does not light FAULT by itself; it is a
   protection condition, not a fault indication. [C]
 - A factory test is not a fault while it runs: it suspends normal control and
-  fan-fault arbitration, and only undervoltage overrides it. A failed or
+  fan-fault arbitration, and only undervoltage overrides it. Every upward PWM
+  change still passes the bottom-layer anti-inrush scheduler. A failed or
   canceled factory test after confirmation raises the severe `factory_test`
   fault and keeps the system in factory mode with fans off until reset. A
   `no` at the confirmation prompt changes nothing and raises no fault. [P]
@@ -1155,11 +1268,12 @@ The counter is a plain modulo-2^64 counter and wraps after about 5.8 x 10^8
 years. `base::chrono` keeps the millisecond epoch count in a signed 64-bit
 field and computes point arithmetic and comparisons modulo 2^64, so a
 comparison is the wrapped-difference test of Section 1.3.2 and the wrap
-needs no handling by construction; no raw value is a special marker. The console
-casts the epoch count to `U64` only when it renders a `status` or `log`
-timestamp; nothing else handles raw milliseconds. The value lives as two
-`volatile U32` halves: the ISR increments the low word and carries into the
-high word under a short PRIMASK section, so even a priority-0 handler can
+needs no handling by construction; no raw value is a special marker. The
+`status` renderer and the log row formatter cast the epoch count to `U64` when
+they print a timestamp; nothing else handles raw milliseconds. The value
+lives as two `volatile U32` halves: the ISR increments the low word and
+carries into the high word under a short PRIMASK section, so even a
+priority-0 handler can
 never observe the pair between the two stores, and readers sample high, low
 and high again and retry when the high word changed — a normal tick leaves
 the high word untouched, so the loop runs once except on the wrap tick.
@@ -1547,11 +1661,13 @@ void init() noexcept;
   executed. [C]
 - Keywords, parameter names and subcommand words are case-insensitive. Tokens
   are separated by whitespace. [C]
-- Outside factory mode the firmware sends no prompt, boot banner, unsolicited
-  line or broadcast; the host polls `status` for progress. In factory mode only,
-  it prints one plain-text question on the control console for each active
-  `factory_prompt` and, during the UART step, a fixed test string on the other
-  console. Section 2.15 defines these lines. [C]
+- Outside factory mode and an active `log` stream, the firmware sends no
+  prompt, boot banner, unsolicited line or broadcast; the host polls `status`
+  for progress. In factory mode only, it prints one plain-text question on the
+  control console for each active `factory_prompt` and, during the UART step,
+  a fixed test string on the other console. Section 2.15 defines these lines.
+  A `log` stream sends only the rows requested by its `log` command
+  (Section 2.3.7). [C]
 - The console service is unavailable until startup completes. The power-on
   self-test is part of startup and is not cancelable from a console. Input
   received before the console service starts is discarded and produces no
@@ -1715,14 +1831,14 @@ E_CHECKSUM,checksum mismatch#4D846279
 | `discard` | `discard {NAME\|all}` | W | Drop the staged value of one parameter, or the whole staged set |
 | `reset` | `reset {all\|NAME}` | W | Stage build defaults for all parameters or one parameter; `update` is required |
 | `update` | `update` | W | Validate the staged set, write and verify a record, publish it and clear the staged set |
-| `test fan` | `test fan {1\|2\|3\|4\|5\|all}` | W | Run the blocking self-test; `all` updates `min_pwm` and all fan faults, a single channel updates only that channel's fan fault |
+| `test fan` | `test fan {1\|2\|3\|4\|5\|all}` | W | Run a self-test through the asynchronous `Tester` while the issuing console waits for the framed rows; every tested channel is detached from speed control and its fault cleared, and its completed result updates control parameters and its new fault; single-channel and `all` have the same per-channel effect |
 | `test factory` | `test factory` | W | Start the interactive factory hardware test; its printed questions are answered with `yes`, `no` or `abort`, which are not commands; Section 2.15 |
 | `test led` | `test led {ready\|fault} {on\|off\|blink\|untest}` | W | Force one front-panel LED for bench testing, or return it to automatic control; Section 2.10 |
 | `reboot` | `reboot` | none | Turn all fans off, return the pins to their power-on state and reset the MCU |
 | `version` | `version` | R | Print firmware version and build information |
 | `status` | `status` | R | Print the system, settings, CPU and RAM statistics, temperature, fan, fault, test, factory and recorder state |
-| `errors` | `errors` | R | Print current active warnings, protections and faults only |
-| `log` | `log {error\|warning\|info\|debug}` | R | Print every retained log entry at or above the given level, oldest first; Section 2.17 |
+| `errors` | `errors` | R | Print the body owned by `error_status`: current active warnings, protections and faults only; Section 2.18 |
+| `log` | `log {error\|warning\|info\|debug}` | R | Stream live rows at or above the given level on the issuing console; no replay; Section 2.17 |
 | `help` | `help [COMMAND]` | R | Print the command overview, or the syntax of one command |
 | `echo` | `echo {on\|off}` | local | Enable or disable local echo on this console |
 
@@ -1734,10 +1850,12 @@ response and starts the normal shutdown. [C]
 Every command in this table may carry the optional `#<CRC32>` suffix defined
 in Section 2.3.2; the syntaxes above omit it. [C]
 
-The user parameter names are `name`, `nominal_rpm`, `max_rpm`, `target_temp`,
-`stop_temp` and `overheat_temp`. The read-only names accepted only by `get`
-are `min_pwm`, `ctrl_temp`, `env_temp`, `fan1_rpm` to `fan5_rpm`, `cpu_usage`,
-`ram_used` and `ram_total`. RPM
+The user parameter names are `name`, `nominal_rpm`, `max_rpm`,
+`min_speed_percent`, `target_temp`, `stop_temp` and `overheat_temp`. The
+read-only names accepted only by `get` are `fan1_min_pwm` to
+`fan5_min_pwm`, `fan1_min_pwm_learned` to
+`fan5_min_pwm_learned`, `ctrl_temp`, `env_temp`, `fan1_rpm` to
+`fan5_rpm`, `cpu_usage`, `ram_used` and `ram_total`. RPM
 values are decimal integers. Temperature values are decimal degrees
 Celsius, rounded to the nearest 1/16 degC; `get` prints four decimal places.
 `name` is a single case-sensitive token of 1-16 visible ASCII characters
@@ -1752,19 +1870,24 @@ The command is rejected with `E_BUSY` while a self-test is running or in
 factory mode, and with `E_STATE` during undervoltage. [P]
 
 Appendix A consolidates the usage, success body and a CRC-valid example for
-every command. Section 2.3 remains normative.
+every command. Sections 2.3 and the module sections it references are
+normative.
 
 #### 2.3.4 Parameter commands
 
 `get` returns a `name,value,staged` body. Each row holds the active value and
 the staged value, or an empty staged field when none exists; live values never
 have a staged field.
-`get all` prints the six user parameters in the order `name`, `nominal_rpm`,
-`max_rpm`, `target_temp`, `stop_temp`, `overheat_temp`, then the learned
-`min_pwm`, then `ctrl_temp`, `env_temp` and `fan1_rpm` to `fan5_rpm` in
-channel order, and finally `cpu_usage`, `ram_used` and `ram_total`.
+`get all` prints the seven user parameters in the order `name`, `nominal_rpm`,
+`max_rpm`, `min_speed_percent`, `target_temp`, `stop_temp`, `overheat_temp`,
+then the per-fan learned values in channel order, each followed by its learned
+flag: `fan1_min_pwm`, `fan1_min_pwm_learned`, `fan2_min_pwm`,
+`fan2_min_pwm_learned`, and so on through `fan5_min_pwm_learned`, then
+`ctrl_temp`, `env_temp` and `fan1_rpm` to `fan5_rpm` in channel order, and
+finally `cpu_usage`, `ram_used` and `ram_total`.
 `get NAME...` prints the named values in the order given; user parameters,
-`min_pwm` and live values may be mixed. `all` cannot be combined with names,
+each per-fan learned name and live values may be mixed. `all` cannot be
+combined with names,
 duplicate or unknown names are rejected, and `get` without an argument is an
 error. `get` is a read command and uses a published snapshot without the write
 lock. [P]
@@ -1776,10 +1899,12 @@ The parameter names and the commands that accept them:
 | `name` | `yes` | `yes` | `yes` | `yes` | 1-16 visible ASCII characters, no `#`; empty only as default |
 | `nominal_rpm` | `yes` | `yes` | `yes` | `yes` | 500-20000 RPM |
 | `max_rpm` | `yes` | `yes` | `yes` | `yes` | 500 to `nominal_rpm` RPM |
+| `min_speed_percent` | `yes` | `yes` | `yes` | `yes` | 0-100 percent of `max_rpm` |
 | `target_temp` | `yes` | `yes` | `yes` | `yes` | -20 to 100 degC |
 | `stop_temp` | `yes` | `yes` | `yes` | `yes` | -20 degC to `target_temp` |
 | `overheat_temp` | `yes` | `yes` | `yes` | `yes` | `target_temp` to 125 degC |
-| `min_pwm` | `no` | `yes` | `no` | `no` | 0-100 percent, learned and read-only |
+| `fan1_min_pwm` to `fan5_min_pwm` | `no` | `yes` | `no` | `no` | 0-100 percent, per-fan learned and read-only |
+| `fan1_min_pwm_learned` to `fan5_min_pwm_learned` | `no` | `yes` | `no` | `no` | `0` or `1`; whether that channel's `min_pwm` is learned |
 | `ctrl_temp` | `no` | `yes` | `no` | `no` | CTRL average, degC, four decimal places, empty when invalid |
 | `env_temp` | `no` | `yes` | `no` | `no` | ENV average, degC, four decimal places, empty when invalid |
 | `fan1_rpm` to `fan5_rpm` | `no` | `yes` | `no` | `no` | Measured RPM, decimal |
@@ -1790,31 +1915,36 @@ The parameter names and the commands that accept them:
 
 `set` takes exactly one user parameter and one value. `get` takes `all` or one
 or more readable names. `reset` and `discard` take `all` or exactly one user
-parameter. The read-only names `min_pwm`, `ctrl_temp`, `env_temp`,
-`fan1_rpm` to `fan5_rpm`, `cpu_usage`, `ram_used` and `ram_total` are rejected
-by `set`, `reset` and `discard`; `all`
+parameter. The read-only names `fan1_min_pwm` to `fan5_min_pwm`,
+`fan1_min_pwm_learned` to `fan5_min_pwm_learned`, `ctrl_temp`,
+`env_temp`, `fan1_rpm` to `fan5_rpm`, `cpu_usage`, `ram_used` and `ram_total`
+are rejected by `set`, `reset` and `discard`; `all`
 is rejected by `set`. Live rows always have an empty `staged` field. [P]
 
 Parameter changes use this staged transaction:
 
 - `set` checks the individual type and absolute range and never changes running
-  control. It rejects unknown or read-only names (`min_pwm` included),
-  malformed values and out-of-range values. Success has no body. [C]
-- `reset all` stages build defaults for all six user parameters; `reset NAME`
+  control. It rejects unknown or read-only names (the per-fan learned names
+  included), malformed values and out-of-range values.
+  Success has no body. [C]
+- `reset all` stages build defaults for all seven user parameters; `reset NAME`
   stages the build default for one. `reset` without an argument is an
-  error, and a read-only name such as `min_pwm` is rejected. Staged defaults do
+  error, and a read-only name such as `fan1_min_pwm` or
+  `fan1_min_pwm_learned` is rejected. Staged defaults do
   not take effect until `update`. Success has no body. [C]
-- A successful `update` validates the whole staged set, writes a record,
-  verifies the read-back and publishes the new snapshot. Success has no body.
-  Failure returns `FAILED,E_RANGE` or `FAILED,E_STORAGE`, keeps the old active
-  set and retains the staged set for a retry. [C]
+- A successful `update` validates the whole staged set, passes the candidate
+  to `recorder::set`, and the console calls `recorder::save` once; after the
+  read-back succeeds the controller publishes the new snapshot. Success has no
+  body. Failure returns `FAILED,E_RANGE` or `FAILED,E_STORAGE`, keeps the old
+  active set and retains the staged set for a retry. [C]
 - If no staged value differs from the active set, `update` writes nothing and
   clears the staged set. [C]
 - `discard all` drops the whole staged set; `discard NAME` drops only that
   parameter's staged value. Neither changes the active set or running control.
   A named discard with no staged value returns `OK` with a `message` body row
   `no staged value#<CRC32>`. `discard` without an argument, a read-only name
-  such as `min_pwm`, and multiple names are errors. [P]
+  such as `fan1_min_pwm` or `fan1_min_pwm_learned`, and multiple names are
+  errors. [P]
 - Cross-parameter rules are checked at `update`, not at `set` or `reset`, so
   values can be staged in any order. The rules are `max_rpm <= nominal_rpm`,
   `stop_temp < target_temp < overheat_temp` and the 2 degC gaps in
@@ -1825,40 +1955,54 @@ Parameter changes use this staged transaction:
 
 #### 2.3.5 Self-test command
 
-`test fan {1|2|3|4|5|all}` blocks the issuing console until the selected fans
-have been tested or the test is aborted. The response is:
+`test fan {1|2|3|4|5|all}` asks the controller to start a self-test through
+the asynchronous `Tester`; the issuing console keeps its response open and the
+write lock held until the test finishes. The response is:
 
 1. The `OK` header.
 2. The `fan,result,detail,rpm,start_pwm` column-name row, sent immediately.
-3. One data row for each fan as that fan completes.
-4. The terminating blank line.
+3. One data row for each fan as that fan's result is committed.
+4. The terminating blank line after `TestDone`.
 
 `result` is `pass`, `warning`, `severe` or `canceled`. `detail` is `ok`,
-`early_aging`, `replace`, `no_fg`, `unstable`, `undervoltage` or `canceled`.
+`early_aging`, `replace`, `no_fg`, `unstable`, `out_of_range`, `undervoltage`
+or `canceled`.
 `rpm` is the measured stable speed, or 0 when none was obtained. `start_pwm` is
-the first PWM duty that produced stable FG, or 0 when no stable FG was found.
-The column-name row is sent even if the test is canceled before the first fan
-completes. [P]
+the first PWM duty that produced stable FG, or 0 when no stable FG was found;
+a canceled or aborted row reports `rpm` 0 and the `start_pwm` found so far or
+0. The column-name row is sent even if the test is canceled before the first
+fan completes. [P]
 
 While the command is running, the issuing console is logically blocked and its
 write lock is held; the console task still services both UARTs, so the other
 console remains responsive. The other console may use `get`, `status`,
 `errors`, `log`, `version`, `help` and `echo`; another write command is
 rejected with `FAILED,E_BUSY` instead of waiting behind the test. Ctrl-C on
-either console cancels the test. A cancel while a fan is in progress emits a
-`canceled` row for that fan and no rows for untested fans. Undervoltage aborts
-the test, emits a `canceled` row with detail `undervoltage` if a fan is in
-progress, and ends the response. If the command cannot start because factory
-mode, a pending factory confirmation, or another test is active, the header is
+either console requests cancellation through `Tester::cancel()`. A cancel
+while a fan is in progress emits a `canceled` row for that fan and no rows for
+untested fans; the tested channel's saved command is restored to its pre-test
+or latest global-set request, its pre-test fault is restored, and its per-fan
+learned values are unchanged. Overtemperature
+or a severe non-fan fault aborts the active test the same way, with detail
+`canceled`; undervoltage emits detail `undervoltage` if a fan is in progress.
+Completed rows stay committed and only those rows update fan faults and their
+own channel's learned values; the in-progress and untested channels keep their
+previous learned values.
+If the command cannot start because factory mode, a pending factory
+confirmation, or another test is active, the header is
 `FAILED` with `E_BUSY`; if undervoltage is active, it is `FAILED` with
 `E_STATE`. [C]
 
-Every test updates the tested channels' fan faults: a pass clears them, a
-warning or severe sets them. A single-channel test updates only that channel
-and never `min_pwm`. `test fan all` updates all five and may update `min_pwm`.
-For an all-channel test, the terminating blank line is sent after the
-`min_pwm` decision and any resulting recorder write complete, so the host can
-read the new value with `get min_pwm` as soon as the response ends. The
+Every completed test row replaces the tested channel's fan fault: a pass clears
+it, a warning or severe sets its level and exact reason. A single-channel test
+and each fan of `test fan all` use the same per-channel procedure and have the
+same effect; every completed test row updates only that channel's learned
+`min_pwm[i]` and `min_pwm_learned[i]` (Section 2.8.3). Completed rows in a
+canceled or aborted test stay committed, including their learned update; the
+in-progress channel's earlier learned values remain unchanged. The terminating blank line
+is sent after `TestDone` and any parameter record write triggered by committed
+rows complete, so the host can read the new per-fan values with
+`get fan1_min_pwm` to `fan5_min_pwm` as soon as the response ends. The
 power-on test is not a console command and does not produce a response body.
 [P]
 
@@ -1925,10 +2069,12 @@ unless stated otherwise.
 | `name` | Device name, possibly empty |
 | `nominal_rpm` | Nameplate speed, decimal RPM |
 | `max_rpm` | Normal-operation maximum, decimal RPM |
+| `min_speed_percent` | Minimum target speed while modulating, percent of `max_rpm`, 0 to 100 |
 | `target_temp` | Control target, degC, four decimal places |
 | `stop_temp` | Stop threshold, degC, four decimal places |
 | `overheat_temp` | Overheat threshold, degC, four decimal places |
-| `min_pwm` | Learned minimum start PWM, 0 to 100 |
+| `fan1_min_pwm` to `fan5_min_pwm` | Per-fan learned minimum start PWM, 0 to 100 |
+| `fan1_min_pwm_learned` to `fan5_min_pwm_learned` | `0` or `1`; whether that channel's `min_pwm` is learned |
 | `test_active` | `0` or `1` |
 | `test_kind` | `none`, `power_on` or `fan` |
 | `test_state` | `idle`, `prepare`, `search`, `ramp`, `settle`, `measure`, `restore`, `done` or `canceled` |
@@ -1950,38 +2096,37 @@ unless stated otherwise.
 | `env_total` | Enumerated devices, 0 to 8 |
 | `fault_undervoltage`, `fault_sensor_ctrl`, `fault_sensor_env`, `fault_factory`, `fault_fan` | `none`, `warning` or `severe` |
 | `fault_overtemperature` | `0` or `1` |
-| `fan1_cmd` to `fan5_cmd` | `off`, `percent:<0-100>` or `full` |
-| `fan1_pwm` to `fan5_pwm` | Commanded duty, 0 to 100 |
+| `fan1_cmd` to `fan5_cmd` | Effective normalized command: `off`, `percent:<0-100>` or `full` |
+| `fan1_pwm` to `fan5_pwm` | Applied duty from the bottom-layer scheduler, 0 to 100 |
 | `fan1_rpm` to `fan5_rpm` | Measured RPM |
 | `fan1_en` to `fan5_en` | `0` or `1`; 1 means the channel is enabled |
 | `fan1_fg` to `fan5_fg` | `0` or `1`; 1 means FG edges are currently valid |
 | `fan1_fault` to `fan5_fault` | `none`, `warning` or `severe` |
+| `fan1_fault_reason` to `fan5_fault_reason` | `none`, `no_fg`, `under_speed`, `early_aging`, `replace`, `unstable` or `out_of_range` |
 
 The settings keys report the active values; staged values are visible with
 `get`.
 
-`errors` returns a `type,level,device,message` body with one row per
-current active condition. `type` is the kind of condition, a stable English
-token such as `early_aging`, `no_fg`, `undervoltage` or `overtemperature`.
-`level` is `warning`, `severe` or
-`protection`; `protection` is used for overtemperature, which forces `Full`
-but does not light FAULT by itself. `device` names the affected device or
-subsystem: `power`, `fan1` to `fan5`, `sensor_ctrl`, `sensor_env`, `flash`,
-`ready_led`, `fault_led`, `usart0`, `usart1` or `none`. `message` is a short
-English description. The fields are operator-facing text, not firmware
-identifiers and not a way to locate source code. The command never prints
-history or a cleared condition; with no active condition the body has only the
-column-name row. [C]
+`errors` prints the body owned by the `error_status` module (Section 2.18):
+a `type,level,device,message` column-name row followed by one row per active
+condition, and only the column-name row when none is active. It takes no
+argument and no write lock. [C]
 
-`log {error|warning|info|debug}` returns a `time_ms,level,module,message`
-body with one row per retained log entry at or above the requested level,
-oldest first. Levels are ordered `error` > `warning` > `info` > `debug`.
-`time_ms` is the entry's uptime in milliseconds; `module` is a short stable
-token such as `boot`, `power`, `fan`, `sensor`, `control`, `console`,
-`recorder`, `selftest` or `factory`. An invalid or missing level is
-`E_ARGUMENT`; with no matching entry the body has only the column-name row.
-The command takes no write lock and reads a snapshot. The history is volatile
-and every reset clears it; Section 2.17 defines the module. [P]
+`log {error|warning|info|debug}` starts a live log stream on the issuing
+console. The console registers its line device with minimum level equal to the
+requested level (Section 2.17), prints the `time_ms,level,module,message`
+column-name row, and emits one row for each matching log call while the
+subscription is active. Nothing is replayed: entries logged before
+registration or while no console is subscribed are lost. Levels are ordered
+`error` > `warning` > `info` > `debug`. `time_ms` is the entry's uptime in
+milliseconds; `module` is the logging namespace's own `LOG_MODULE_NAME`
+token: `controller`, `fan_control`, `sensors`, `console` or `recorder`. An
+invalid or missing level is `E_ARGUMENT`. The `log` module supplies a complete CSV row
+without column-name row, checksum or CRLF; the console owns the device,
+notification, stream framing, checksum, termination rule and line buffer, and
+those console details are settled in the console review. The command takes no
+write lock. Every reset clears the registration table and restarts the
+sequence, and nothing is persisted; Section 2.17 defines the module. [P]
 
 `version` returns a `key,value` body with `fw_version`, `build_date`,
 `build_id` and `protocol` rows. [P]
@@ -2011,7 +2156,8 @@ flushes the console. The command is available during a self-test or factory
 test and cancels them. [C]
 
 The command set has no manual fan override. `test fan` and `test factory` are
-the only commands that drive fans directly.
+the only commands that command fan tests, and every fan output change still
+passes through `fan_control`'s bottom-layer anti-inrush scheduler.
 
 ### 2.4 1-wire bus and DS18B20
 
@@ -2091,10 +2237,10 @@ namespace one_wire
  */
 enum class Event : U16
 {
-    ResetDone,   ///< The reset cycle finished; the payload is the `Presence`.
-    WriteDone,   ///< The write ended; the request slot is free.
-    ReadDone,    ///< The byte span is filled; the request slot is free.
-    SearchDone,  ///< The search ended; the payload is the written count.
+    ResetDone,  ///< The reset cycle finished and sampled `Presence`.
+    WriteDone,  ///< The write ended; the request slot is free.
+    ReadDone,   ///< The byte span is filled; the request slot is free.
+    SearchDone, ///< The search ended with the written count.
 };
 
 /**
@@ -2123,6 +2269,42 @@ struct RomId
 {
     U64 value; ///< Family code in the low byte, CRC8 in the top byte.
 };
+
+/**
+ * @brief Called when one reset/presence cycle completes.
+ *
+ * @note Runs in the consuming task's dispatch context with the watcher lock
+ * released; must not block (Section 1.3.1).
+ *
+ * @param[in] presence Presence sampled by the reset cycle.
+ */
+using ResetDoneCallback = base::EventCallback<Presence>;
+
+/**
+ * @brief Called when an asynchronous byte write completes.
+ *
+ * @note Runs in the consuming task's dispatch context with the watcher lock
+ * released; must not block (Section 1.3.1).
+ */
+using WriteDoneCallback = base::EventCallback<>;
+
+/**
+ * @brief Called when an asynchronous byte read completes.
+ *
+ * @note Runs in the consuming task's dispatch context with the watcher lock
+ * released; must not block (Section 1.3.1).
+ */
+using ReadDoneCallback = base::EventCallback<>;
+
+/**
+ * @brief Called when a ROM search completes.
+ *
+ * @note Runs in the consuming task's dispatch context with the watcher lock
+ * released; must not block (Section 1.3.1).
+ *
+ * @param[in] count Number of ROM IDs written to the caller's array.
+ */
+using SearchDoneCallback = base::EventCallback<U8>;
 
 /**
  * @brief The service interface of one 1-wire bus.
@@ -2210,14 +2392,33 @@ base::SharedPtr<Bus> get_bus(Which which) noexcept;
 void init() noexcept;
 
 } // namespace one_wire
+
+/**
+ * @brief Maps `one_wire::Event::ResetDone` to its callback type.
+ */
+template <>
+struct base::EventCallbackRegister<one_wire::Event::ResetDone>
+{
+    using type = one_wire::ResetDoneCallback; ///< Reset completion callback.
+};
+
+/**
+ * @brief Maps `one_wire::Event::SearchDone` to its callback type.
+ */
+template <>
+struct base::EventCallbackRegister<one_wire::Event::SearchDone>
+{
+    using type = one_wire::SearchDoneCallback; ///< Search completion callback.
+};
 ```
 
-- Each event value carries its own payload: `ResetDone` delivers the
+- Each event value maps to its callback signature: `ResetDone` delivers the
   `Presence`, `SearchDone` the written count, and `WriteDone` and `ReadDone`
-  none. Byte data and ROM IDs never travel through a payload, whose bound is
-  8 bytes; a write reads the caller's span, a read fills it, a search fills
-  the caller's ROM array, and the caller keeps that span alive until the
-  completion event (Section 1.3.1). [C]
+  take no arguments through the primary template. Byte data and ROM IDs never
+  travel through an event argument pack, whose bound is 8 bytes; a write
+  reads the caller's span, a read fills it, a search fills the caller's ROM
+  array, and the caller keeps that span alive until the completion event
+  (Section 1.3.1). [C]
 - One operation per bus is in flight. A submit method stores the operation and
   its argument in the bus's request slot and posts one module-private request
   event that the task watches; both run in the submitting task's context, and
@@ -2290,13 +2491,13 @@ The module enumerates both groups, converts, reads the scratchpads, checks
 CRC8, applies the pairwise consensus, filters the group value and posts it
 as the `ReadingDone` event. It is taskless: its code and all bus traffic
 run in the `control` task, which owns the watcher and obtained both buses
-from `one_wire::get_bus` when the task began (Section 1.5). One `Cycle`
-object per group holds the protocol state; the control entry owns both and
-gives each its watcher.
+from `one_wire::get_bus` when the task began (Section 1.5). One
+`TemperatureReader` object per group holds the protocol state; the control
+entry owns both and gives each its watcher.
 
 #### 2.5.1 Sensor cycle
 
-- The module owns no timer and no period: the `control` code calls `start()`
+- The module owns no timer and no period: the `control` code calls `read()`
   when it wants a cycle and receives the completed cycle as the
   `ReadingDone` event. When cycles run, how often and whether they run back
   to back is
@@ -2308,7 +2509,8 @@ gives each its watcher.
   1. a ROM search on each bus (Section 2.4.2);
   2. a reset followed by the skip-ROM `Convert T` broadcast (`0xCC 0x44`)
      on each bus;
-  3. a 750 ms wait from the later `Convert T` write;
+  3. a 750 ms wait from each group's `Convert T` write, ending at the later
+     deadline;
   4. per bus and per used ROM ID: reset, match ROM (`0x55` and the eight ROM
      bytes), then the nine scratchpad bytes;
   5. consensus per group (Section 2.5.3) and publication.
@@ -2377,26 +2579,41 @@ The pairwise rule over the three used devices:
 
 The pairwise rule, the chain case and the two- and one-reading cases are
 confirmed. One proposal remains, the rounding of the console copy: the
-consensus average is exact in 1/48 degC steps, the `ReadingDone` payload
+consensus average is exact in 1/48 degC steps, the `ReadingDone` argument
 carries it in degrees, and the console snapshot stores it rounded to
 1/16 degC. [P]
 
-- A completed cycle posts `ReadingDone` through `IWatched` with a `Reading`
-  payload. `Ok` and `Warning` deliver a value; `Severe` delivers NaN, so the
-  temperature loop holds and the console snapshot prints `ctrl_temp` and
-  `env_temp` empty (`has_value` false, Section 4). The snapshot also carries
-  the valid and total counts. The control code registers once through
-  `watcher.add<sensors::Event::ReadingDone>(*cycle, callback)`, where the
-  callback is a lambda capturing the temperature state it updates; the
-  payload is five bytes, so it travels by value (Section 1.3.1). [C]
-- The cycle owns no task and therefore no watcher of its own: its constructor
-  takes the `base::Watcher&` of the `control` task that creates it and
-  registers the four `one_wire` completion events of its bus with lambdas
-  that capture `this`, so each callback reaches its own cycle and neither a
-  controller-side forwarder nor a group value in a payload is needed. The
-  handles are cycle members, so a destroyed cycle drops its subscriptions in
-  one place, in the task where no callback can be running; the lambdas die
-  with the handles before the cycle's storage is released. [C]
+- A completed cycle posts `ReadingDone` through `IWatched` with the filtered
+  value and status as its argument pack. `Ok` and `Warning` deliver a value;
+  `Severe` delivers NaN, so the temperature loop holds and the console
+  snapshot prints `ctrl_temp` and `env_temp` empty (`has_value` false,
+  Section 4). The snapshot also carries the valid and total counts. The
+  control code registers once through
+  `watcher.add<sensors::Event::ReadingDone>(*reader, callback)`, where the
+  callback takes `(base::F32, SensorGroupStatus)` and is a lambda capturing
+  the temperature state it updates; the argument pack is five bytes, so it
+  travels by value (Section 1.3.1). [C]
+- The reader owns no task and therefore no watcher of its own: its
+  constructor takes the `base::Watcher&` of the `control` task that creates
+  it, keeps the reference for the deadline watches, and registers the four
+  `one_wire` completion events of its bus with lambdas that capture `this`,
+  so each callback reaches its own reader and neither a controller-side
+  forwarder nor a shared group value is needed. The event handles and
+  the live deadline handle are reader members, so a destroyed reader drops
+  its subscriptions in one place, in the task where no callback can be
+  running; the lambdas die with the handles before the reader's storage is
+  released. [C]
+- The 750 ms conversion wait is the reader's own one-shot deadline watch:
+  when its `Convert T` write completes, the `WriteDone` callback arms a
+  deadline 750 ms ahead through `add_deadline()` with a lambda capturing
+  `this` and stores the handle over the previous, spent one; when the
+  deadline passes, the control task's `dispatch()` runs the callback, which
+  starts that group's scratchpad reads. Neither the wait nor the deadline
+  state is visible to the control task, which only calls `read()` and
+  dispatches `ReadingDone`; each group arms its own deadline, so the cycle's
+  wait ends at the later one. The deadline callback never replaces its own
+  handle: the next arming happens in the `WriteDone` callback of the next
+  cycle or at reader destruction. [C]
 - Filtering happens here: the delivered value is a 30 s exponential moving
   average over the actual interval between published values, so the loop
   sees the thermal lag rather than the 1/16 degC quantization. The first
@@ -2407,78 +2624,70 @@ carries it in degrees, and the console snapshot stores it rounded to
 namespace sensors
 {
 
+inline constexpr base::StringView LOG_MODULE_NAME =
+    "sensors"; ///< Log module token.
+
 /**
- * @brief Events posted by one sensor cycle.
+ * @brief Events posted by one temperature reader.
  */
 enum class Event : U16
 {
-    ReadingDone, ///< The cycle finished; the payload is the `Reading`.
+    ReadingDone, ///< The cycle finished with a value and status.
 };
 
 /**
- * @brief Filtered reading of one completed sensor cycle.
+ * @brief Called when one sensor cycle completes.
+ *
+ * @note Runs in the consuming task's dispatch context with the watcher lock
+ * released; must not block (Section 1.3.1).
+ *
+ * @param[in] value Filtered temperature in degC; NaN when the cycle
+ * published no value.
+ * @param[in] status Consensus status of the completed cycle.
  */
-struct Reading
-{
-    base::F32         value;  ///< degC; NaN when the cycle published no value.
-    SensorGroupStatus status; ///< Consensus status of the completed cycle.
-};
+using ReadingDoneCallback =
+    base::EventCallback<base::F32, SensorGroupStatus>;
 
 /**
- * @brief The protocol driver of one DS18B20 group.
+ * @brief The temperature reader of one DS18B20 group.
  *
  * Runs entirely in the `control` task and advances through the bus completion
- * events and one conversion deadline; it owns no task, no shared interface
- * object and no cadence - the `controller` module decides when a cycle starts
- * (Section 2.9). The constructor registers the bus callbacks with the task's
- * watcher as lambdas capturing `this`, and every completed cycle posts
- * `ReadingDone` through `IWatched` (Section 2.5.3).
+ * events and a one-shot conversion deadline watch armed after `Convert T`; it
+ * owns no task, no shared interface object and no cadence - the `controller`
+ * module decides when a cycle starts (Section 2.9). The constructor registers
+ * the bus callbacks with the task's watcher as lambdas capturing `this`, and
+ * every completed cycle posts `ReadingDone` through `IWatched`
+ * (Section 2.5.3).
  */
-class Cycle : public base::IWatched<Event>
+class TemperatureReader : public base::IWatched<Event>
 {
 public:
     /**
-     * @brief Creates the driver of one group and registers its callbacks.
+     * @brief Creates the reader of one group and registers its callbacks.
      *
      * @note Called once, by the control entry, with the task's watcher and
-     * the bus it fetched from `one_wire::get_bus` when the task began.
+     * the bus it fetched from `one_wire::get_bus` when the task began; the
+     * reader keeps the watcher reference to arm its conversion deadline
+     * watches, so the watcher must outlive it.
      *
      * @param[in] watcher Watcher of the owning `control` task.
-     * @param[in] which Group served by this driver.
-     * @param[in] bus Bus of the group; the driver keeps the copy.
+     * @param[in] which Group served by this reader.
+     * @param[in] bus Bus of the group; the reader keeps the copy.
      */
-    Cycle(base::Watcher& watcher, one_wire::Which which,
-          base::SharedPtr<one_wire::Bus> bus) noexcept;
+    TemperatureReader(base::Watcher& watcher, one_wire::Which which,
+                      base::SharedPtr<one_wire::Bus> bus) noexcept;
 
     /**
      * @brief Starts one cycle with a ROM search.
      *
-     * @note The cycle then advances only through its bus completion callbacks
-     * and the task's conversion deadline.
+     * @note The reader then advances only through its bus completion
+     * callbacks and the conversion deadline watch it arms after the
+     * `Convert T` write.
      *
      * @return False while the previous cycle is still running.
      */
-    bool start() noexcept;
+    bool read() noexcept;
 
-    /**
-     * @brief Ends the conversion wait and starts the scratchpad reads.
-     *
-     * @note Called by the control task when `conversion_deadline()` expires.
-     */
-    void on_conversion_done() noexcept;
-
-    /**
-     * @brief True while a conversion wait is running.
-     */
-    bool waiting_conversion() const noexcept;
-    /**
-     * @brief The deadline of the running conversion wait.
-     *
-     * @note Valid only while `waiting_conversion()`.
-     *
-     * @return 750 ms after the `Convert T` write, on the millisecond time base.
-     */
-    clock::SteadyClock::TimePoint conversion_deadline() const noexcept;
     /**
      * @brief True while a cycle is in flight.
      */
@@ -2488,12 +2697,12 @@ public:
 } // namespace sensors
 
 /**
- * @brief Maps `sensors::Event::ReadingDone` to its payload.
+ * @brief Maps `sensors::Event::ReadingDone` to its callback type.
  */
 template <>
-struct base::EventPayloadRegister<sensors::Event::ReadingDone>
+struct base::EventCallbackRegister<sensors::Event::ReadingDone>
 {
-    using type = sensors::Reading; ///< Filtered value and consensus status.
+    using type = sensors::ReadingDoneCallback; ///< Cycle completion callback.
 };
 ```
 
@@ -2540,47 +2749,49 @@ FG:
 - The MCU-side signal is inverted relative to the fan's open-collector FG, so
   a rising edge is the fan pulling FG low, one pulse. [C]
 - Four channels use EXTI on that rising edge: F1 = EXTI7, F2 = EXTI4 (both in
-  IRQ7), F3 = EXTI0 and F5 = EXTI1 (both in IRQ5). The handler is stage 1
-  only: it reads the extended TIMER14 microsecond value and the uptime,
-  stores the pair in the channel's edge slot and posts the edge; the `fan`
-  task computes each period between successive timestamps. At most one
-  TIMER14 wrap fits between two edges
+  IRQ7), F3 = EXTI0 and F5 = EXTI1 (both in IRQ5). The handler reads the
+  extended TIMER14 microsecond value and the uptime, computes the period
+  against the previous edge, discards the interval when the uptime and
+  TIMER14 differences disagree by more than 5 ms, and updates the channel's
+  fixed four-period ring. At most one TIMER14 wrap fits between two edges
   (the shortest period is 1.5 ms at 20000 RPM, the longest 60 ms at
   500 RPM, both below 65.536 ms), so the extended value never misses a wrap
-  inside a period. [C]
+  inside a period. The `fan` task wakes on its own 100 ms timer and takes one
+  coherent snapshot of each channel's statistics and valid-edge count under a
+  short interrupt-mask critical section; no per-edge event is posted. [C]
 - F4 is the only FG net that can clock a timer: TIMER2_CH0 runs in external
   clock mode 0 (`SMC = 111`, `TRGS = 101` CI0FE0, `CH0MS = 01`, input with
-  filter) and counts pulses in hardware. There is no edge interrupt; the
-  update interrupt fires only when the 16-bit counter wraps after 65536
-  pulses, which no real fan reaches inside a 1 s window (the wrap takes 98 s
-  at 20000 RPM), so it is a backstop that flags a glitch storm rather than
-  part of the measurement. [C]
+  filter) and counts pulses in hardware without any interrupt. Every 100 ms
+  the `fan` task samples the 16-bit counter and `TIMER14` together, takes
+  the modulo-65536 counter difference, and accumulates a sliding 1 s window.
+  At 20000 RPM the delta is about 67 counts per 100 ms, so a delta above 100
+  counts is an implausible glitch: the sample is discarded, the window is
+  cleared and the counter reference is reset for the next sample. [C]
 - The speed loop keeps an edge-channel period as
   `base::chrono::Microseconds`, one TIMER14 count per microsecond, and
-  derives RPM from it. F4 samples `(count, TIMER14)` every control period
-  and slides a 1 s window; `RPM = 30 * delta_count * 1e6 / delta_us`,
-  evaluated in 64 bits because the product exceeds 32.
+  derives RPM from the four-period average. F4's 1 s window gives
+  `RPM = 30 * delta_count * 1e6 / delta_us`, evaluated in 64 bits because
+  the product exceeds 32.
   One count of quantization is 30 RPM at 1 s, so F4 cannot hold the 5 RPM
   deadband of the edge channels: its loop uses a 30 RPM hold floor
   (Section 2.7.2), and below about 6000 RPM its steady-state accuracy is
   coarser than 0.5% of the target. This is the accepted cost of hardware
   counting on the one pin with a timer input. [C]
-- The counting path is immune to an FMC freeze: the pulse count and the
-  TIMER14 window run in the same timer domain, so the ratio is correct
-  whether the timers keep running while the core is frozen or stop with it.
-- An edge channel is not immune. Its timestamps are TIMER14 counts, which
-  keep running while the SysTick-based uptime pauses; the discard rule
-  compares the TIMER14 interval with the `SteadyClock` interval of the same
-  sample. A mismatch above 5 ms means the core was frozen during the
-  interval (premise OI-21), so the sample is discarded and its timestamp
-  becomes the new reference. A freeze whose duration lands within 5 ms above
-  a whole number of TIMER14 wraps produces a small mismatch and a
+- F4's pulse count and the TIMER14 window run in the same timer domain, so
+  the ratio is correct whether the timers keep running while the core is
+  frozen or stop with it.
+- An edge channel compares the TIMER14 interval with the `SteadyClock`
+  interval of the same edge sample. A mismatch above 5 ms means the core was
+  frozen during the interval (premise OI-21): the ISR discards that period
+  and resets its edge reference. A freeze whose duration lands within 5 ms
+  above a whole number of TIMER14 wraps produces a small mismatch and a
   plausible-looking period; only bench data on the real erase and program
   durations can bound that case. [P]
 - A channel with no valid pulse for `max(1 s, 5 * last period)` while
   commanded to run is stale, evaluated in `base::chrono::Microseconds`;
-  during startup the grace period is 3 s, or 5 s for a 150 mm fan. For F4
-  the same rule reads a zero count over a full window. [P]
+  during startup the grace period is `FAN_STARTUP_GRACE_MS`, a build
+  configuration value of 3 s for the 120 mm fan and 5 s for the 150 mm fan
+  [P]. For F4 the same rule reads a zero count over a full window. [P]
 - Convert period to RPM with `RPM = 60 * f_FG / 2`, using the two pulses per
   revolution defined by the four-wire fan standard.
 
@@ -2594,7 +2805,16 @@ Safe state:
 
 #### 2.7.1 Interface
 
-The temperature layer sees only:
+The controller drives the fan layer through three global command setters,
+`set_parameters` and one asynchronous tester service. There is no per-channel
+interface object, no direct command setter and no telemetry getter; status and
+telemetry reach the console through the controller snapshot. `fan_control`
+keeps the parameter fields it uses in a module-local copy updated by
+`set_parameters`, and applies its learned updates in place. For a learned
+update it loads the recorder image with `recorder::load`, changes
+`min_pwm[i]`/`min_pwm_learned[i]` in the loaded image, writes it with
+`recorder::set`, and applies the same change to its copy; it never calls
+`recorder::save` (Section 2.13.8).
 
 ```cpp
 /**
@@ -2602,43 +2822,329 @@ The temperature layer sees only:
  */
 enum class FanMode : U8
 {
-    Off,
-    Percent,
-    Full,
+    Off,     ///< Channel disabled: EN high, PWM 0.
+    Percent, ///< Closed-loop speed percentage of `max_rpm`.
+    Full,    ///< 100% PWM open loop, bypassing the speed loop.
 };
 
 /**
- * @brief One fan mode request.
+ * @brief One normalized fan mode request.
+ *
+ * @note `percent` is 0 for `Off`, 100 for `Full` and 0-100 for `Percent`;
+ * every command stored or returned by `fan_control` is normalized.
  */
 struct FanCommand
 {
-    FanMode mode;
-    U8  percent; ///< 0..100, valid only for `FanMode::Percent`.
+    FanMode mode;    ///< Requested operating mode.
+    U8      percent; ///< 0-100 percent; meaningful only for `Percent`.
+};
+
+/**
+ * @brief Reason attached to one channel's fan fault.
+ */
+enum class FanFaultReason : U8
+{
+    None,       ///< No active fault.
+    NoFg,       ///< No tach feedback while the channel is commanded to run.
+    UnderSpeed, ///< Running fan is below its target speed.
+    EarlyAging, ///< Self-test early-aging warning.
+    Replace,    ///< Self-test degradation or replacement warning/fault.
+    Unstable,   ///< Self-test speed did not stabilize.
+    OutOfRange, ///< Full-speed RPM outside the valid 100-20000 RPM range.
+};
+
+/**
+ * @brief Level and reason of one channel's fan fault.
+ */
+struct FanFault
+{
+    FaultLevel     level;  ///< `None`, `Warning` or `Severe`.
+    FanFaultReason reason; ///< Cause; `None` when no fault is active.
+};
+
+namespace fan_control
+{
+
+inline constexpr base::StringView LOG_MODULE_NAME =
+    "fan_control"; ///< Log module token.
+
+/**
+ * @brief Outcome class of one tested fan.
+ */
+enum class TestResult : U8
+{
+    Pass,     ///< Healthy fan.
+    Warning,  ///< Fan runs but is aging or degraded.
+    Severe,   ///< Fan damaged or unable to run.
+    Canceled, ///< Test stopped before this fan's result was committed.
+};
+
+/**
+ * @brief Detail token accompanying one test result.
+ */
+enum class TestDetail : U8
+{
+    Ok,           ///< Healthy result.
+    EarlyAging,   ///< 90% to below 95% of `nominal_rpm`.
+    Replace,      ///< 70% to below 90%, or severe below 70% or start only at 100%.
+    NoFg,         ///< No tach feedback appeared during the search.
+    Unstable,     ///< Speed did not settle within the test limit.
+    Undervoltage, ///< The test was aborted by undervoltage.
+    Canceled,     ///< The test was canceled or aborted by another protection.
+    OutOfRange,   ///< Full-speed RPM outside 100-20000 RPM.
+};
+
+/**
+ * @brief Events posted by the tester.
+ */
+enum class Event : U16
+{
+    FanTested, ///< One fan's result row is ready.
+    TestDone,  ///< All rows are posted and the test has restored the outputs.
+};
+
+/**
+ * @brief Called when one fan's test step commits a result.
+ *
+ * @note Runs in the consuming task's dispatch context with the watcher lock
+ * released; must not block (Section 1.3.1). A canceled or aborted fan reports
+ * `rpm` 0 and the `start_pwm` found so far or 0.
+ *
+ * @param[in] fan Fan number, 1 to 5.
+ * @param[in] result Outcome class of the fan.
+ * @param[in] detail Detail of the outcome.
+ * @param[in] rpm Stable measured speed, or 0 when none was obtained.
+ * @param[in] start_pwm First PWM duty that produced stable FG, or 0 when none.
+ */
+using FanTestedCallback =
+    base::EventCallback<U8, TestResult, TestDetail, U16, U8>;
+
+/**
+ * @brief Called when the whole test sequence has finished.
+ *
+ * @note Runs in the consuming task's dispatch context with the watcher lock
+ * released; must not block (Section 1.3.1). Posted after the last
+ * `FanTested` and after the tested channel's saved command has been restored
+ * or committed; `busy()` is false once it is posted.
+ */
+using TestDoneCallback = base::EventCallback<>;
+
+/**
+ * @brief Per-channel outcome of a global setter call.
+ */
+enum class FanSetStatus : U8
+{
+    Applied,     ///< The requested command took effect.
+    DefaultFull, ///< No detection data: a speed request was replaced by `Full`.
+    FaultFull,   ///< A severe fan fault forces `Full` over the request.
+    Off,         ///< A stop request took effect.
+};
+
+/**
+ * @brief Effective command and outcome for one channel.
+ */
+struct FanSetResult
+{
+    FanCommand   command; ///< Effective normalized command.
+    FanSetStatus status;  ///< Why that command resulted.
+};
+
+/**
+ * @brief Effective command and outcome for all five channels.
+ */
+struct FanSetResults
+{
+    FanSetResult fan[board::FAN_COUNT]; ///< One result per fan, F1 to F5.
+};
+
+/**
+ * @brief Service interface for asynchronous fan self-testing.
+ *
+ * @note Created by `init()` and handed to the controller through
+ * `get_tester()`; calls come from the `control` task, events are posted from
+ * the `fan` task. The last release retires the fan task and cuts the fans
+ * (Sections 1.5 and 1.7).
+ */
+class Tester : public base::IWatched<Event>
+{
+public:
+    /**
+     * @brief Creates the service object.
+     *
+     * @note Only `init()` calls it; consumers receive a copy through
+     * `get_tester()`.
+     */
+    Tester() noexcept;
+
+    /**
+     * @brief Releases the caller's reference.
+     *
+     * @note The last release posts the provider's `Released` event.
+     */
+    ~Tester() noexcept;
+
+    /**
+     * @brief Starts an asynchronous test of one fan.
+     *
+     * @note Returns immediately; completion arrives as `FanTested` and then
+     * `TestDone` on `*this`. The caller must keep the tester alive and
+     * dispatch until `TestDone`.
+     *
+     * @param[in] fan Fan number, 1 to 5.
+     *
+     * @return False when a test is already active or `fan` is out of range.
+     */
+    bool test_one(U8 fan) noexcept;
+
+    /**
+     * @brief Starts an asynchronous test of all five fans.
+     *
+     * @note Returns immediately; five `FanTested` rows arrive in fan order,
+     * then `TestDone`.
+     *
+     * @return False when a test is already active.
+     */
+    bool test_all() noexcept;
+
+    /**
+     * @brief Requests cancellation of the active test.
+     *
+     * @note The fan in progress reports a `Canceled` row with `rpm` 0, the
+     * saved commands are restored (Section 2.8.4), and `TestDone` follows.
+     *
+     * @return False when no test is active or cancellation is already pending.
+     */
+    bool cancel() noexcept;
+
+    /**
+     * @brief Reports whether a test sequence is active.
+     *
+     * @return True from an accepted `test_one`/`test_all` until `TestDone` is
+     * posted.
+     */
+    bool busy() const noexcept;
+};
+
+/**
+ * @brief Replaces the parameter values used by the fan layer.
+ *
+ * @note Controller context when the active set changes at boot, on a
+ * successful `update` or on factory defaults; not called for learned updates
+ * the fan layer makes itself. The copy is replaced atomically under a short
+ * critical section and takes effect on the next fan task step.
+ *
+ * @param[in] parameters Validated current parameter set; the fan layer keeps
+ * `nominal_rpm`, `max_rpm`, and the per-channel `min_pwm` and
+ * `min_pwm_learned`.
+ */
+void set_parameters(const Parameters& parameters) noexcept;
+
+/**
+ * @brief Stops all fans.
+ *
+ * @note Updates all five stored commands and wakes the `fan` task.
+ *
+ * @return Per-channel results for the new stored commands.
+ */
+FanSetResults set_stop() noexcept;
+
+/**
+ * @brief Requests the same closed-loop speed on all fans.
+ *
+ * @note Values above 100 are clamped to 100. Updates all five stored
+ * commands and wakes the `fan` task.
+ *
+ * @param[in] percent Target percentage of `max_rpm`, 0 to 100 after clamping.
+ *
+ * @return Per-channel results for the new stored commands.
+ */
+FanSetResults set_speed(U8 percent) noexcept;
+
+/**
+ * @brief Requests 100% PWM on all fans.
+ *
+ * @note Updates all five stored commands and wakes the `fan` task.
+ *
+ * @return Per-channel results for the new stored commands.
+ */
+FanSetResults set_full() noexcept;
+
+/**
+ * @brief Returns the tester interface.
+ *
+ * @note Task context only; `init()` has created it.
+ *
+ * @return A copy of the tester interface.
+ */
+base::SharedPtr<Tester> get_tester() noexcept;
+
+/**
+ * @brief Initializes the fan channels and creates the tester.
+ *
+ * @note Init phase only; opens EN, PWM handover and FG resources, registers
+ * the fan task and the FG edge interrupts.
+ */
+void init() noexcept;
+
+} // namespace fan_control
+
+/**
+ * @brief Maps `fan_control::Event::FanTested` to its callback type.
+ */
+template <>
+struct base::EventCallbackRegister<fan_control::Event::FanTested>
+{
+    using type = fan_control::FanTestedCallback; ///< Fan result callback.
 };
 ```
 
-Semantics:
+`TestDone` uses the primary `EventCallbackRegister`, which maps it to the
+nullary `TestDoneCallback`. `FanTested` and `TestDone` are posted from the
+`fan` task; the test steps take seconds, so the `control` task dispatches each
+row before the next one is posted.
 
-- `Off`: EN off, PWM 0, no FG supervision.
-- `Percent(0)`: EN remains enabled, PWM 0, no FG fault. The fan may stop.
-- `Percent(1..min_pwm-1)`: while the fan is running, clamp the target to
-  `min_pwm`. If the fan is stopped, stay stopped until the command reaches
-  `min_pwm + 5` percentage points. [P]
-- `Percent(100)`: closed-loop target `max_rpm`.
-- `Full`: 100% PWM open loop, bypass the speed loop and the `max_rpm` cap; FG is
-  used only for damage detection. The actual speed may exceed `max_rpm`.
-- The self-test also drives 100% PWM and may exceed `max_rpm`; it compares the
-  result against `nominal_rpm` for health and aging.
+Setter and command semantics:
 
-`Percent(0)` is not `Off`: the enable stays on so the next start can be
-controlled, but the PWM is 0. `Percent(100)` is not `Full`: the closed loop may
-settle below or at 100% PWM, while `Full` always drives 100%.
+- `set_parameters` stores the fan-layer fields of the validated active set
+  under a short critical section shared with the fan task's reads, so the fan
+  task sees one consistent set on its next 100 ms cycle or test step. A
+  self-test learned update changes the same copy in place (Section 2.8.3).
+- `FanCommand` is normalized at every boundary: `Off` carries 0, `Full`
+  carries 100 and `Percent` carries 0-100. `set_speed` clamps its argument to
+  100.
+- Each channel stores a requested command. Setters update all five requests
+  under a short critical section and wake the `fan` task. The returned
+  `FanSetResults` resolves each channel against the current fault and
+  detection state; the `command` field is the effective normalized command.
+- `Off` stops the channel: PWM 0 and EN high, with no FG supervision.
+  `Percent(0)` keeps EN enabled with PWM 0 and raises no FG fault.
+- Every `Percent(p)` with `p > 0` starts the fan; there is no extra restart
+  threshold. Running and stopped duties clamp up to that channel's effective
+  start floor: `min_pwm[i]` once `min_pwm_learned[i]` is true, or the
+  conservative build value `FAN_DEFAULT_START_PWM` (50% [P]) while unlearned.
+- A channel with no valid detection data (no valid FG measurement since boot)
+  cannot take a speed request. A `Percent(p)` request, including `Percent(0)`,
+  is replaced by `Full` and stored as `Full`, reported as
+  `DefaultFull`; the channel stays `Full` until the next setter call, even if
+  valid FG data arrives in between. `set_stop` still stores `Off` with status
+  `Off`, and `set_full` stores `Full` with status `Applied`.
+- A severe fan fault on any channel forces all five effective commands to
+  `Full`. A request other than `Full` on any channel reports `FaultFull`,
+  with effective command `Full`; a `set_full` request reports `Applied`.
+- `Percent(100)` is a closed-loop target of `max_rpm`; `Full` drives 100% PWM
+  open loop and may exceed `max_rpm`. The self-test also drives 100% PWM and
+  may exceed `max_rpm`.
+- During a self-test a global setter still updates the tested channel's saved
+  command so a cancel or completion restores the latest request; the tested
+  channel's result row resolves that saved normal command, while its actual
+  output remains under test control until restore (Section 2.8). The other
+  four channels apply their setters live under normal arbitration.
 
 #### 2.7.2 Target and per-fan loop
 
 The global target percentage is the same for all fans. Each fan has its own
-measured RPM and its own PWM, because fan-to-fan variation and aging are real.
-The target RPM is:
+measured RPM and its own applied PWM, because fan-to-fan variation and aging
+are real. The target RPM is:
 
 ```text
 target_rpm = percent * max_rpm / 100
@@ -2657,16 +3163,28 @@ pwm         = feedforward + Kp * error + Ki * integral
   maximum, so the feedforward and the settled PWM are below 100%.
 - `nominal_rpm` is the feedforward and health reference, not the normal target
   at 100% unless `max_rpm` equals it.
-- `Full` bypasses this loop and drives 100% PWM.
-- Clamp `pwm` to `[min_pwm, 100]` while running.
-- Freeze the integrator when the output is saturated in the direction of the
-  error (anti-windup).
+- `Full` bypasses this loop and drives 100% PWM through the bottom-layer
+  staircase; FG is monitored only for damage.
+- Clamp `pwm` to `[effective floor, 100]` while running.
+- Starting holds the effective start floor (already set before EN goes low)
+  and does not run PI until valid FG arrives within the startup grace; then
+  it enters `Running` or `Full`. Entering `Percent` from `Starting` or from
+  `Full` is bumpless: initialize the integral term so the PI output equals
+  the currently applied duty at that moment; a downward change is then
+  allowed immediately.
+- During `Percent`, the PI output is a requested duty. Every upward change
+  passes the bottom-layer scheduler of Section 2.7.4 at that scheduler's
+  FG-feedback or FG-less rate; downward changes apply immediately. While an
+  upward step is pending, freeze the integrator and anti-windup logic.
+- Use the actual applied duty, not the PI-requested duty, for saturation
+  anti-windup and the deadband hold. Freeze the integrator when the applied
+  duty is saturated in the direction of the error.
 - Filter `measured_rpm` before the loop uses it. An edge channel averages
-  the last four periods, so edge jitter and PWM quantization do not drive the
-  loop; the F4 count window is a 1 s average by construction and needs no
-  further filter. [P]
+  the last four valid periods from the ISR-maintained ring, so edge jitter and
+  PWM quantization do not drive the loop; the F4 count window is a 1 s average
+  by construction and needs no further filter. [P]
 - Deadband hold: while `abs(error)` is at most 0.5% of `target_rpm` or 5 RPM,
-  whichever is larger, keep the current duty unchanged and freeze the
+  whichever is larger, hold the applied duty unchanged and freeze the
   integrator; the proportional term is not applied inside the deadband.
   Leave the hold when the error exceeds 1.0% of `target_rpm` or 10 RPM,
   whichever is larger, so the deadband has hysteresis. F4 adds its
@@ -2674,92 +3192,124 @@ pwm         = feedforward + Kp * error + Ki * integral
   band is `max(0.5% of target, 30 RPM)` and its exit band is
   `max(1.0% of target, 60 RPM)`, and below about 6000 RPM it settles only
   to within 30 RPM (Section 2.6). [P]
-- Update the duty in whole-percent steps; a computed change smaller than one
-  percentage point is not applied.
+- Update applied duty in whole-percent steps; a computed change smaller than
+  one percentage point is not submitted.
 - At a constant target the loop converges to a fixed duty. The deadband stops
   noise-driven updates, and the integrator holds the difference between the
   feedforward estimate and the duty the fan actually needs. A periodic duty
   reversal is a tuning defect, not a normal limit. [C]
-- If the measured RPM is stale during startup, use the open-loop start ramp
-  until valid FG edges are available.
-- The exact `Kp`/`Ki` values, the deadband values and the loop period are
-  tuning parameters. [P]
+- If valid FG has not appeared within `FAN_STARTUP_GRACE_MS`, the channel is
+  marked severe `NoFg`, and the effective `Full` command is reached through
+  the scheduler's FG-less staircase because FG is unavailable (Section 2.7.4).
+- The exact `Kp`/`Ki` values, deadband values and loop period are tuning
+  parameters. [P]
 
 #### 2.7.3 Start, stop and restart
 
-1. `Off` -> `Percent(p > 0)`:
-   - Set PWM to the learned `min_pwm` (or a conservative default on first boot
-     [P]).
-   - Pull EN low.
-   - Wait for FG. If no valid edge within the startup grace period, mark the fan
-     damaged (severe).
-   - Ramp from `min_pwm` to the target using the sequential step rules.
+1. `Off` or stopped channel -> `Percent(p > 0)` or `Full`:
+   - The bottom layer staggers the channel starts one at a time and sets the
+     start duty to the effective floor before pulling EN low.
+   - `Starting` holds that duty until valid FG appears; it then enters
+     `Running` (`Percent`) or `Full` with the bumpless handoff above.
+   - No valid FG within the startup grace marks the channel severe `NoFg`;
+     the effective `Full` is then reached by the FG-less staircase.
 2. `Percent(0)`:
-   - PWM 0, EN stays on.
-   - No FG fault.
-   - To restart, the command must reach at least `min_pwm + 5`.
-3. Running and the target falls below `min_pwm`:
-   - Clamp to `min_pwm` while running.
-   - If the target is 0, PWM 0; the fan may stop and then needs the restart
-     threshold.
+   - PWM 0, EN stays low.
+   - No FG fault; channel is stopped and any later `Percent(p > 0)` starts it
+     again through the same start path.
+3. Running and the target falls below the effective floor:
+   - Clamp to the effective floor while running.
+   - If the target is 0, PWM 0; the fan may stop and any later positive
+     request restarts without an extra threshold.
 4. `Off`:
    - PWM 0, EN high, no FG supervision.
 5. `Full`:
-   - 100% PWM open loop.
-   - Ramp upward with the same sequential rules.
-   - FG is monitored only for damage.
+   - Requests 100% PWM open loop; the bottom-layer staircase applies the
+     upward change and FG is monitored only for damage, never for speed
+     feedback.
+   - `Full` forced by overtemperature, a severe fault (including a channel
+     with bad FG) or default-full follows the same bottom-layer order.
 
-#### 2.7.4 Anti-inrush sequential ramp
+#### 2.7.4 Bottom-layer anti-inrush scheduler
 
-The requirement is to avoid a simultaneous current step across all five fans.
+Anti-inrush is the bottom layer of `fan_control`, below the speed loop, the
+command handler and the self-test. Every upward PWM change of every channel
+passes through one scheduler, including `Full`, default `Full`,
+fault-induced `Full`, self-test search/ramp and restore from a test; it never
+depends on FG being available. [C]
 
-Baseline for an upward change:
-
-- Use a 5% step and wait for the fan's speed change to settle, or 2 s, before
-  moving to the next fan. [P]
-- Round-robin order: FAN1, FAN2, FAN3, FAN4, FAN5. In each round, each fan that
-  is below its new target gets at most one step. After a step, wait for that
-  fan's RPM change to settle before stepping the next fan.
-- Repeat rounds until all fans reach the target.
-- If a new command arrives, recompute. A downward change is applied immediately
-  to all fans; an upward change restarts from the current duties.
+- One global scheduler owns all five channel targets and applied duties.
+  Upward changes advance in round-robin order F1, F2, F3, F4, F5; starting
+  from rest also staggers the initial enable/start duty one channel at a time
+  instead of enabling several channels together.
+- When FG is unavailable, invalid or unresponsive, the default is a fixed
+  time staircase of 1 percentage point per second for each fan: 10 percentage
+  points over 10 s. Every fan advances at that rate independently of the
+  number of active channels; round-robin phasing keeps channel steps from
+  coinciding. The scheduler never waits for FG, and this staircase covers a
+  bad-FG channel, a channel completing its startup grace, fault or default
+  `Full`, and every other upward path. [C]
+- When FG is valid, the scheduler adapts acceleration at runtime from that
+  channel's FG feedback. The size of the next upward step and the interval
+  before it are selected from the measured speed response to the previous
+  duty change: a prompt, settled response permits a larger step or a shorter
+  interval, while a slow or still-changing response holds or reduces the next
+  step. No fixed step size, fixed interval, acceleration table or per-mode
+  profile is compiled in. [C]
+- A channel with valid FG that shows no measurable speed response to a step
+  within the feedback window falls back to the 1%-per-second staircase so an
+  accelerating command never stalls on a frozen or disconnected tach. [P]
+- Downward changes are applied immediately to all channels, are not
+  sequenced and have no PWM slope limit; the TVS on each fan node absorbs
+  the inductive kick. [C]
+- A new command recomputes targets. A downward part applies immediately; the
+  upward part resumes from the current applied duties without restarting an
+  already-applied step. Multiple requests cannot bypass the scheduler.
 - `Full` due to overtemperature or a severe fault uses the same sequential
-  order. The step size/interval for this emergency path may be larger/shorter
-  than the normal path, but the sequential order is retained. [P]
-- The ramp adapts to the FG response. After each step, if the measured speed
-  changes slowly (the FG period takes longer than expected to settle), the load
-  impact is larger, so the next step is reduced or the settle time extended. A
-  fast, small response keeps the nominal 5% step. The exact criterion is a
-  tuning parameter. [P]
-- Downward changes are not sequenced and have no PWM slope limit. The TVS on
-  each fan node absorbs the inductive kick. [C]
+  order and runtime FG-adaptive acceleration on each channel; without
+  responsive FG it falls back to the 1%-per-second staircase. The sequential
+  order is never skipped. [P]
+- Self-test search, ramp and upward restore also pass this scheduler. While
+  FG is absent the search uses the 1%-per-second staircase; once FG appears,
+  the same runtime FG-adaptive scheduler governs every further upward step,
+  including the self-test ramp to 100%. A single changing channel gets no
+  separate hardcoded profile, and no upward step bypasses the scheduler. [C]
+- The adaptive response law mapping FG feedback to the next step and interval,
+  its stability and aggressiveness parameters, response thresholds and
+  fallback window are starting points for bench tuning, not fixed rates or
+  per-mode profiles. [O]
 
-The 5%/2 s profile is a starting point. It can make a large upward change slow.
-The emergency profile, the FG-based step adaptation and the exact settle
-criterion need bench tuning. [O]
+#### 2.7.5 FG loss and fan faults
 
-#### 2.7.5 FG loss and fan damage
-
-- While a channel is commanded to run (`Percent > 0` or `Full`), a missing FG
-  for `max(1 s, 5 * last period)` means the channel is damaged. For the
-  counted channel the same rule reads a zero count over a full window. [P]
-- During the startup grace period, FG loss is ignored.
-- While `Off` or `Percent(0)`, FG loss is not a fault.
+- A channel commanded to run (`Percent > 0` or `Full`) is stale when no valid
+  FG pulse arrives for `max(1 s, 5 * last period)`; for F4 the same rule reads
+  a zero count over a full 1 s window. During the startup grace period, FG
+  loss is ignored. While `Off` or `Percent(0)`, FG loss is not a fault. [P]
+- A stale channel raises severe `NoFg`. A channel that fails to produce
+  valid FG within its startup grace raises severe `NoFg` and the all-fan
+  `Full` arbitration still reaches it through the FG-less staircase.
 - Under-speed detection: with PWM at 100% and the target above the measured
   speed, wait until the filtered RPM has a peak-to-peak amplitude of at most
   2% of `max_rpm` over a 10 s window. There is no fixed timeout. If the RPM is
-  still below 95% of the target, the channel is under-speed. Report it as a
-  warning; below 70% of the target it is a severe fan fault. In `Full` the
-  target is `nominal_rpm`. The 2% window is a design choice and may be tuned
-  from bench data. [C]
-- Any damaged fan puts all five fans into `Full`, including the damaged
-  channel. [C]
-- Fan faults are tracked per channel. The aggregate fan fault is the worst level
-  across the five channels, and any severe channel forces all fans to `Full`. A
-  successful test of one channel clears only that channel's fault; the other
-  channels keep their faults. [P]
-- A channel's fan-damage fault clears after a successful self-test that
-  includes that channel, such as `test fan N` after replacement. [C]
+  still below 95% of the target, the channel reports `UnderSpeed` at warning
+  level (70% to below 95%); below 70% it is severe. In `Full` the target is
+  `nominal_rpm`. The 2% window is a design choice and may be tuned from bench
+  data. [C]
+- Each channel's fan fault is a `FanFault` level plus `FanFaultReason`.
+  Self-test result mapping uses the same reason set: warning `EarlyAging` or
+  `Replace`, severe `NoFg`, `Unstable`, `Replace` or `OutOfRange`
+  (Section 2.8.4). A fan with no detection data is not itself a fault; its
+  `DefaultFull` behavior is a setter status, not a fault level.
+- Any severe fan fault puts all five channels' effective commands into
+  `Full`, including the faulted channel. [C]
+- Fan faults are tracked per channel. The aggregate fan fault is the worst
+  level across the five channels, and any severe channel forces all fans to
+  `Full` unless a higher-priority protection overrides it. A completed test
+  replaces only the tested channel's fault; the other channels keep their
+  faults. [P]
+- A channel's fan fault is cleared when its self-test starts while the channel
+  is detached from speed control; the completed result determines its new
+  fault. A canceled or aborted test restores the pre-test fault. [C]
 
 ### 2.8 Self-test
 
@@ -2767,106 +3317,170 @@ criterion need bench tuning. [O]
 
 - Automatic at power-on, after the startup gate; it tests all five fans. [C]
 - Console command `test fan {1|2|3|4|5|all}` during normal operation. `all`
-  tests all five; a single number tests that channel. The command blocks the
-  issuing console and emits one result row per fan as that fan completes. [C]
-- A single-channel console test updates only that channel's fan fault and never
-  updates `min_pwm`. Its one result row reports the measured speed and
-  classification. The power-on test and `test fan all` update all five
-  channels' faults and may update `min_pwm`. [P]
+  tests all five; a single number tests that channel. The console request
+  reaches the `control` task, which starts the asynchronous
+  `Tester::test_all()` or `Tester::test_one(fan)`; the command blocks the
+  issuing console and emits one row per `FanTested` event as each fan
+  completes. [C]
+- `fan_control` does not decide when a self-test starts: the `control` task
+  owns the timing, calls the tester when the system is idle for it, and
+  receives `FanTested` and `TestDone`. The tester itself is the asynchronous
+  service that drives the test sequence in the `fan` task. [C]
+- A single-channel test and an all-channel test have the same per-channel
+  effect: every channel tested is detached from speed-control logic, its fan
+  fault cleared, tested, and then its completed result adjusts control
+  parameters and determines its new fault. `test fan all` simply repeats this
+  procedure for F1 to F5 sequentially. [C]
 - Tests run sequentially: the next fan is tested after the previous fan has
   reached a stable speed and has been measured. [C]
-- A console-triggered test is cancelable with Ctrl-C. The power-on test is part
-  of startup and is not cancelable from a console because the console is not
-  available yet. [C]
-- Undervoltage aborts the test immediately. [C]
+- A console-triggered test is cancelable with Ctrl-C on either console. The
+  power-on test is not cancelable from a console because the console is not
+  available yet. [P]
+- Undervoltage aborts the test immediately. Overtemperature or a severe
+  non-fan fault also aborts a running test. Completed fan rows and their
+  fault updates stay committed; the fan in progress emits a `Canceled` row,
+  with detail `Undervoltage` for undervoltage or `Canceled` for the other
+  aborts, and restores its pre-test fault. [C]
 - Starting a self-test clears both `test led` overrides, so the LEDs show the
   automatic patterns while the test runs. [C]
 - `test factory` is a separate factory mode (Section 2.15). It does not run
   this self-test and the two cannot run at the same time. [C]
-- A self-test has priority over fan-related faults because it is the means to
-  clear them. Fan-related faults do not force `Full` during the test; the test
-  drives the fan under test directly. Non-fan faults and overtemperature remain
-  above the test. A channel's fan fault is retained unless that channel is
-  tested and passes; a passing five-fan test can clear all five. [C]
+- The channel under test is detached from speed-control logic and has its fan
+  fault cleared so a replaced fan can be verified. The other four channels
+  keep the live temperature and fan-fault arbitration, including global `Full`
+  from a severe channel or from overtemperature. Non-fan severe faults and
+  overtemperature remain above the test and abort it. A completed test result
+  replaces the tested channel's fault with its new result, and an incomplete
+  test restores the pre-test fault. [C]
 
 #### 2.8.2 Per-fan procedure
 
-For each fan, the other channels keep the command they had before the test or
-the command from a non-fan fault. They are not stopped during the test, because
-stopping all five would remove cooling. [C]
+For each fan, the other four channels keep their live commands and
+arbitration. They are not stopped during the test, because stopping all five
+would remove cooling. The fan under test is detached from speed control. [C]
 
-1. Save the fan's prior command.
-2. Stop the fan under test: PWM 0, EN high.
-3. Set PWM to the search start; pull EN low. The search starts at 5% on
-   first boot, otherwise two 5% steps below the stored `min_pwm`
-   (`max(5, min_pwm - 10)`). Starting at the stored value itself would add the
-   5% margin again on every test and ratchet the learned value upward. [C]
-4. Wait for valid FG. If no FG appears, increase PWM in 5% steps, with a short
-   settle time, until FG appears or 100% is reached. Record the first PWM that
-   produced stable FG. [C]
-5. Ramp to 100% PWM. The fan under test is the only channel changing, so the
-   test may use a shorter settle interval than the normal five-fan ramp; the
-   exact interval is a tuning parameter. [C]
+1. Detach the fan from speed-control logic, save its current requested command
+   and pre-test fault, and clear its fan fault. A global setter that arrives
+   while this fan is under test updates the saved command, so restore uses
+   the latest request rather than a stale one. A cancel or abort restores the
+   pre-test fault.
+2. Stop the fan under test: PWM 0, EN high. Do not wait for FG to stop; an
+   FG coast-down check is unnecessary because the search begins from a known
+   PWM command. Immediately continue with the search. [C]
+3. Start the fan under test at the search start duty through the bottom-layer
+   scheduler, which applies that duty and pulls EN low. The search starts at
+   5% while `min_pwm_learned[i]` is false, otherwise at
+   `max(5, min_pwm[i] - 10)`. Starting at the stored value itself would add
+   the 5% margin again on every test and ratchet the learned value upward. [C]
+4. Wait for valid FG while increasing PWM through the bottom-layer scheduler
+   until FG appears or 100% is reached. While FG is absent the scheduler
+   applies the default 1 percentage point per second; once FG appears its
+   runtime FG feedback governs the upward rate. Record the first applied PWM
+   that produced stable FG. [C]
+5. Ramp to 100% PWM through the bottom-layer scheduler. With valid FG the
+   same runtime FG-adaptive scheduler from Section 2.7.4 decides every step
+   and interval; there is no self-test-specific fixed profile. If FG is lost
+   or unresponsive, the 1%-per-second default applies. [C]
 6. Wait for speed stability: the change over 1 s is less than 2% of
    `nominal_rpm`, held for 2 s. [C]
-7. Measure RPM for the stability window.
-8. Classify at 100% PWM against `nominal_rpm`:
-   - At least 95% of `nominal_rpm`: pass. The 5% allowance covers fan tolerance
-     and tach measurement error.
-   - 90% to below 95%: warning, early aging; plan a replacement.
-   - 70% to below 90%: warning, aged or degraded; replace the fan.
-   - Below 70%: severe.
-   - No FG after the start search, or no stable speed within 30 s after PWM
-     reaches 100%: severe. The 30 s limit is a tuning parameter and covers the
-     settle time of a large fan. [C]
-9. Restore the fan's prior command and move to the next fan.
+7. Measure RPM over the stability window.
+8. Classify at 100% PWM:
+   - First validate the full-speed RPM range: the measured speed must be
+     within 100-20000 RPM inclusive. Outside that range the fan is treated
+     as broken: severe, detail `out_of_range`. The same full-speed range is
+     used by the factory fan test (Section 2.15). [C]
+   - Starting only at 100% PWM is a severe failure, detail `replace`, even
+     if the measured speed is acceptable; it also blocks that channel from
+     updating its `min_pwm`. [C]
+   - Otherwise classify against `nominal_rpm`:
+     - At least 95%: pass.
+     - 90% to below 95%: warning, early aging; plan a replacement.
+     - 70% to below 90%: warning, aged or degraded; replace the fan.
+     - Below 70%: severe, replace the fan.
+   - No FG after the search: severe, detail `no_fg`. No stable speed within
+     30 s after PWM reaches 100%: severe, detail `unstable`. The 30 s limit
+     is a tuning parameter and covers the settle time of a large fan. [C]
+9. Restore the fan's saved command through the bottom-layer scheduler and
+   reattach it to speed control. A downward or stop restore is immediate, an
+   upward restore passes through the runtime FG-adaptive rate or the
+   1%-per-second FG-less default. [C]
 
-#### 2.8.3 Learning `min_pwm`
+#### 2.8.3 Learning per-fan `min_pwm`
 
-After all five fans:
+Each channel owns its learned minimum start PWM and learned flag:
+`min_pwm[i]` and `min_pwm_learned[i]` for channel `i` in F1-F5. After any
+completed test result for that channel with a stable start below 100% and
+full-speed RPM in 100-20000:
 
 ```text
-min_pwm_new = max(first_start_pwm[1..5]) + 5
+min_pwm_new[i] = clamp(first_start_pwm[i] + 5, 0, 100)
 ```
 
-- This learning runs only for the power-on test and `test fan all`. A
-  single-channel test does not run the formula and persists nothing. A
-  canceled or aborted all-channel test also does not update `min_pwm`. [P]
-- The search step is 5%, the margin is 5 percentage points, and a change is
-  persisted only when it is at least 5 points. [C]
-- Clamp to 0-100.
-- If a fan required 100% to start, that is a severe failure; do not persist a
-  meaningless value.
-- On first boot there is no stored value: the per-fan search in step 3-4 starts
-  at 5% and walks up in 5% steps until stable FG appears. [C]
-- On later tests the search starts two 5% steps below the stored value. This
-  lets a healthy fan reduce the learned value instead of forcing it upward by
-  the margin on every test. [C]
+- The characteristic values are stored per fan because fan environment,
+  tolerance and wear differ even within one fan model; only nominal
+  information such as `nominal_rpm` is common to all five channels.
+- `min_pwm_learned[i]` is a separate boolean stored with `min_pwm[i]`; zero is
+  a valid learned value and is never used as the "not learned" sentinel. [C]
+- Learning runs independently for every completed test row: a single-channel
+  test updates only that channel, and `test fan all` or the power-on test
+  updates each channel as its own test completes. A channel updates only when
+  it produced a valid stable start below 100% and a full-speed RPM inside the
+  100-20000 RPM range; a fan with no FG, a fan starting only at 100%, or an
+  out-of-range full speed leaves its own stored values unchanged. Other
+  channels' learned values are never modified by that channel's result. [P]
+- The search target rises in 5% stages; while FG is absent the scheduler
+  applies those stages at the default 1 percentage point per second and the
+  recorded start duty is the first applied duty that produced stable FG. The
+  learning margin is 5 percentage points and the result is clamped to
+  0-100. [C]
+- After a qualifying completed result `fan_control` loads the current recorder
+  image, changes that channel's `min_pwm[i]` and sets `min_pwm_learned[i]`
+  true in the loaded image, calls `recorder::set`, and updates its runtime
+  parameter copy to the same values. The controller reloads the image and
+  republishes the system snapshot. At the end of the test sequence (`Done` or
+  `Canceled`), the console writes one parameter record when any committed
+  completed result changed a channel's learned flag from false to true or its
+  new value differs from the stored value by at least 5 percentage points. [C]
+- On first boot `min_pwm[i]` is 0 and `min_pwm_learned[i]` is false for every
+  channel: each channel's runtime floor is the conservative
+  `FAN_DEFAULT_START_PWM` (50% [P]) and each per-fan search starts at 5%. [C]
+- On later tests with `min_pwm_learned[i]` true the search for that channel
+  starts 10 percentage points below its stored value, at
+  `max(5, min_pwm[i] - 10)`, in two 5% stages. This lets a healthy fan reduce
+  its own learned value instead of forcing it upward by the margin on every
+  test. [C]
 
 #### 2.8.4 Result mapping
 
-- These mappings apply to every self-test. A single-channel test updates only
-  the tested channel's fault and never `min_pwm`; the power-on test and
-  `test fan all` update all five channels and may update `min_pwm`. [P]
-- Pass: clears the tested channel's fan-related fault, including fan damage
+- These mappings apply to every self-test row. A single-channel test and each
+  fan of an all-channel test use the same mapping: the tested channel's
+  completed result adjusts control parameters (Section 2.8.3) and determines
+  its new fault. [C]
+- Pass: leaves the tested channel's fan fault cleared, including fan damage
   after replacement; no new fault. The result row is `pass,ok`.
-- Warning: warning for the tested channel. If no severe fault is active, FAULT
-  blinks and normal control continues. A result below 90% of `nominal_rpm` is
-  reported as aging and names replacement; a result below 95% is reported as a
-  marginal fan. The result row is `warning,early_aging` or
-  `warning,replace`.
-- Severe: severe fault for the tested channel, FAULT solid, all fans `Full`.
-  The result row is `severe,no_fg` or `severe,unstable`; a speed below 70% of
-  `nominal_rpm` uses `severe,replace`.
-- The worst result across the tested channels sets the aggregate test outcome;
-  each channel keeps its own fault level. The aggregate fan fault is the worst
-  level across all five channels. If another channel remains severe, the
-  aggregate stays severe and all fans remain `Full` even after this channel
-  clears.
-- Cancel: restore prior commands; do not create a new fault from the canceled
-  test; retain pre-existing faults, including the faults of channels that were
-  not tested. A fan in progress emits a `canceled,canceled` row; an
-  undervoltage abort emits a `canceled,undervoltage` row. [P]
+- Warning: sets or updates a warning for the tested channel. If no severe
+  fault is active, FAULT blinks and normal control continues. The result row
+  is `warning,early_aging` for a marginal fan (90% to below 95% of
+  `nominal_rpm`) or `warning,replace` for a fan below 90%. [C]
+- Severe: sets a severe fault for the tested channel, FAULT solid, and all
+  fans `Full`; another severe channel's effect is unchanged. The result row
+  is `severe,no_fg`, `severe,unstable`, `severe,replace` (below 70% of
+  `nominal_rpm` or start only at 100%), or `severe,out_of_range` (full speed
+  outside 100-20000 RPM). [C]
+- The worst result across the tested channels sets the aggregate test
+  outcome; each channel keeps its own fault level and reason. The aggregate
+  fan fault is the worst level across all five channels. If another channel
+  remains severe, the aggregate stays severe and all fans remain `Full`
+  even after this channel clears.
+- Cancel or abort: restore the latest saved commands and pre-test state for
+  the fan in progress, including restoring its pre-test fault cleared at test
+  start; do not create a new fault from an incomplete fan; other channels
+  retain their faults. Completed fan rows remain committed and only those rows
+  update faults and their own channel's learned values. The fan in progress
+  emits `canceled,canceled` (or `canceled,undervoltage` for undervoltage)
+  with `rpm` 0 and the `start_pwm` found so far or 0; untested fans emit no
+  rows. The in-progress channel's `min_pwm[i]` and `min_pwm_learned[i]` are
+  unchanged; completed rows keep their own learned updates. [P]
 
 ### 2.9 Temperature control
 
@@ -2877,9 +3491,12 @@ Inputs:
 - `T_ctrl`: filtered CTRL group average.
 - `T_env`: filtered ENV group average.
 - `target_temp`, `stop_temp`, `overheat_temp`, `nominal_rpm`, `max_rpm`,
-  `min_pwm`.
+  `min_speed_percent`, and the per-fan `min_pwm[i]`, `min_pwm_learned[i]` for
+  F1-F5.
 
-Output: one `FanCommand` for the fan control layer.
+Output: the global fan command through `fan_control::set_stop()`,
+`set_speed(percent)` and `set_full()`; the per-channel effective results and
+fault arbitration stay in `fan_control` (Section 2.7.1).
 
 The group values arrive as `ReadingDone` events, one per completed cycle,
 already filtered by the sensor module's 30 s exponential moving average
@@ -2913,55 +3530,75 @@ if state == OverheatFull and T_ctrl > overheat_temp - 2:
 if T_ctrl <= stop_temp:
     state = Off
     u = 0
-    output Off
+    output stop
     return
 
 if state == Off and T_ctrl < stop_temp + 2:
-    output Off
+    output stop
     return
 
 state = Modulate
 ```
 
-`Off` opens the EN switch. PWM 0 alone is not used for `stop_temp` because some
-fans do not stop cleanly at 0% duty. [C]
+`stop` calls `fan_control::set_stop()`, opening the EN switches. PWM 0 alone
+is not used for `stop_temp` because some fans do not stop cleanly at 0% duty.
+[C]
 
 `u` is the target speed percentage. In `Modulate`:
 
 ```text
+running_floor = max(effective_min_pwm, min_speed_percent)
 error = T_ctrl - target_temp
 trend = T_ctrl - T_ctrl_previous
 if abs(error) <= 0.5:
     error_previous = error
     trend_previous = trend
-    hold u
+    u = clamp(u, running_floor, 100)
 else:
     aggressiveness = clamp(1 + max(0, T_env - target_temp) / 10, 1.0, 2.0)
     du = Kp * (error - error_previous)
        + Ki * error * dt
        + Kd * (trend - trend_previous)
     du = clamp(du, -du_max, +du_max)
-    u = clamp(u + aggressiveness * du, min_pwm, 100)
-output Percent(round(u))
+    u = clamp(u + aggressiveness * du, running_floor, 100)
+output speed(round(u))
 ```
 
 - `dt` is the 30 s control period.
 - The deadband is +/-0.5 degC. [C]
-- While holding, `u` and the published percentage stay unchanged, and the
-  previous values are refreshed so that leaving the deadband does not apply a
-  stale derivative kick. Constant conditions therefore produce a constant
-  command; the loop must not limit-cycle. [C]
-- The published value is `round(u)`. Because `u` does not move inside the
-  deadband, rounding cannot toggle between two adjacent percentages.
+- While holding with an unchanged running floor, `u` and the published
+  percentage stay unchanged, and the previous values are refreshed so that
+  leaving the deadband does not apply a stale derivative kick. The floor clamp
+  applies in both branches, so a raised `running_floor` takes effect on the next
+  control cycle even inside the deadband. Constant conditions therefore produce
+  a constant command; the loop must not limit-cycle. [C]
+- The published value is `round(u)`. With an unchanged running floor, `u` does
+  not move inside the deadband, so rounding cannot toggle between two adjacent
+  percentages.
 - `stop_temp` and `overheat_temp` hysteresis is 2 degC. [C]
-- `min_pwm` is the learned lower clamp. The fan control layer also clamps.
-- Anti-windup: if `u` is at 0 or 100 and the error pushes further, freeze the
-  integrator.
+- `effective_min_pwm` is the highest of the five channels' effective floors.
+  Each channel's floor is its learned `min_pwm[i]` when `min_pwm_learned[i]`
+  is true, otherwise the conservative `FAN_DEFAULT_START_PWM` (50% [P]). The
+  fan control layer also applies each channel's own floor, and the outer loop
+  raises the shared command floor to the highest channel floor, so a channel
+  with a higher learned floor raises the shared floor for all five channels.
+  [C]
+- `min_speed_percent` is a shared user parameter, 0-100 percent of `max_rpm`,
+  default 0. It is an acoustic minimum running target speed, not a learned
+  floor: the running lower limit is
+  `running_floor = max(effective_min_pwm, min_speed_percent)`, so it can only
+  raise the shared lower limit set by the per-channel start floors and never
+  lowers it. Off due to `stop_temp`, overheat `Full`, fault `Full`, self-test
+  and factory tests bypass `running_floor`; the fan control layer still applies
+  each channel's own start floor. [C]
+- Anti-windup: if `u` is at `running_floor` or 100 and the error pushes
+  further, freeze the integrator.
 - The exact `Kp`, `Ki`, `Kd` and `du_max` values are tuning parameters. [P]
 - `u` is a percentage of `max_rpm`: the fan layer maps it to
   `target_rpm = u * max_rpm / 100`. `nominal_rpm` is the feedforward and health
   reference, not the normal 100% target.
-- `Full` bypasses `u` and drives 100% PWM.
+- Output `Full` calls `set_full()` and speed calls `set_speed(percent)`;
+  `Full` bypasses `u` and drives 100% PWM.
 
 #### 2.9.3 Adaptation
 
@@ -2984,7 +3621,7 @@ The baseline is deliberately simple and model-free:
   After the overheat hysteresis clears, modulation resumes from the current
   `u` (100% or the last value), then adapts down.
 - `Off` due to `stop_temp` resets `u` to 0. On restart, the loop begins at
-  `min_pwm` and adapts up.
+  `running_floor` and adapts up.
 
 The adaptation must be validated against step responses and sustained-load
 tests. The steady-state acceptance metric is requirements Section 4.2: with a
@@ -3400,13 +4037,16 @@ shrink. [P]
 | 10 | 2 B | `target_temp` (1/16 degC) |
 | 12 | 2 B | `stop_temp` (1/16 degC) |
 | 14 | 2 B | `overheat_temp` (1/16 degC) |
-| 16 | 1 B | `min_pwm` |
-| 17 | 1 B | `name` length, 0-16 |
-| 18 | 16 B | `name`, zero-padded to 16 B |
-| 34 | 14 B | Reserved, zero |
+| 16 | 5 B | `min_pwm[1..5]`, one byte per channel, percent |
+| 21 | 5 B | `min_pwm_learned[1..5]`, one byte per channel, 0 or 1 |
+| 26 | 1 B | `name` length, 0-16 |
+| 27 | 16 B | `name`, zero-padded to 16 B |
+| 43 | 1 B | `min_speed_percent` |
+| 44 | 4 B | Reserved, zero |
 
-The record is 48 B. Schema version 1 includes the `name` field from the start,
-because no firmware has shipped without it. The record has no separate CRC;
+The record is 48 B. Schema version 1 includes the `name`, `min_speed_percent`
+and per-fan `min_pwm`/`min_pwm_learned` fields from the start, because no
+firmware has shipped without them. The record has no separate CRC;
 the block CRC covers it. The user requirement is that CRC is a property of the
 block, not of the record. [C]
 
@@ -3553,18 +4193,62 @@ record. Rollback is only between blocks inside the active cluster. [C]
 | After new cluster commit, before old cluster erase | Two valid clusters; circular-newest sequence wins |
 | Old cluster erase/format | New cluster is valid and active |
 
-#### 2.13.8 Write triggers and locking
+#### 2.13.8 Parameter API, write triggers and locking
 
-- A `set`, `reset` or `discard` command only changes the staged set. The
-  `update` command writes a record, verifies the read-back and then publishes
-  the snapshot. [C]
-- An all-channel self-test persists a changed `min_pwm` if the change is at
-  least 5 percentage points; a single-channel test never updates it. [C]
+The recorder owns the current parameter image in RAM for the firmware as well
+as its persistence. The controller loads the image with `recorder::load` and
+passes the fan-layer fields to `fan_control::set_parameters`; the controller
+and `fan_control` update the image with `recorder::set`, and `fan_control`
+loads the image before a learned read-modify-write. Only the console calls
+`recorder::save`:
+
+- `recorder::load(Parameters&)` copies the current RAM parameter image into the
+  output. The first call after boot, made by the controller before tasks start,
+  performs the flash scan and recovery to fill the image; later calls copy the
+  image without accessing flash.
+- `recorder::set(const Parameters&)` replaces the image with one complete
+  parameter set in RAM only. It accesses no flash; repeated calls before `save`
+  coalesce to the last set. The controller passes validated user sets and build
+  defaults; `fan_control` passes the image with its updated learned
+  `min_pwm[i]`/`min_pwm_learned[i]` fields.
+- `recorder::save()` is called only by the console. It writes the image as one
+  record through the write sequence, verifies the read-back and returns the
+  outcome. It writes nothing when the image equals the last committed record.
+  On success the image is the committed record; on failure the image reverts to
+  the last committed record, so a later save cannot persist a rejected
+  candidate.
+
+Write triggers:
+
+- A console `set`, `reset` or `discard` only changes the staged set. For
+  `update`, the console asks the controller to validate the staged set and
+  build the candidate image through `recorder::set`; the console then calls
+  `recorder::save` once. Only after that save succeeds does the controller
+  publish the new active snapshot and call `fan_control::set_parameters` with
+  the saved image. One `update` therefore writes at most one record,
+  regardless of how many staged fields it contains. [C]
+- A completed self-test row (single channel or one fan of all) updates only
+  that channel's `min_pwm[i]` and `min_pwm_learned[i]`; `fan_control` loads the
+  current image, changes those fields in the loaded image and calls
+  `recorder::set`, which writes no flash, and updates its runtime parameter
+  copy to the same values. The controller reloads the image with
+  `recorder::load` after the row and republishes the system snapshot. A
+  canceled or aborted in-progress fan
+  leaves its values unchanged, while completed rows in a canceled test stay
+  committed. At test end (`Done` or `Canceled`), the
+  controller reports whether the persistence threshold is met and the console
+  calls `recorder::save` once only when any committed result changes a channel's
+  flag from false to true or its `min_pwm[i]` by at least 5 percentage points
+  from the stored record; no record is written when no committed result crosses
+  the threshold. [C]
 - Before programming a free block, check that it is erased. A block with
   non-`0xFF` content and an invalid CRC is retired (its bit cleared in both
   copies) and the write moves to the next free block. [C]
-- A single recorder write lock serializes `update`, self-test persistence and
-  the factory format.
+- A single recorder write lock serializes console `save()` calls and the
+  factory format. No module other than the console calls `save()`.
+  `recorder::set` accesses no flash and takes no recorder write lock; the
+  controller and `fan_control` update the image only while the console's
+  command flow serializes that change with any save.
 - Status reads do not take the recorder lock; they read the published
   parameter snapshot.
 - Undervoltage does not wait for the lock. It cuts the fans first, then lets the
@@ -3593,24 +4277,34 @@ runs `update`. [P]
 
 ### 2.14 Parameter manager
 
-- Holds the current parameter set, a staged set and a published immutable
-  snapshot.
+- Holds the staged set and a published immutable snapshot for console reads and
+  system status. The canonical current parameter set is the recorder RAM image;
+  the controller loads it with `recorder::load`, publishes a copy, and supplies
+  the fan-layer fields through `fan_control::set_parameters`. `fan_control`
+  updates its learned fields in the image with `recorder::set`
+  (Section 2.13.8).
 - `set` stages one user value; `reset {all|NAME}` stages build
   defaults; `discard all` drops the whole staged set and `discard NAME` drops
   one staged value. None of these changes running control. Every stage, reset
   or discard publishes a new snapshot so `get` can read without the write
   lock. [P]
-- On boot, loads the newest valid record. If none is valid, uses build defaults
-  and reports a warning.
+- On boot, calls `recorder::load`; this first load scans and recovers the newest
+  valid record into the recorder image and the active set. If none is valid,
+  uses build defaults, reports a warning and calls `recorder::set` with those
+  defaults so the recorder image matches the active set. In both cases it
+  passes the active set to `fan_control::set_parameters`.
 - A stage operation checks the value it is given:
-  - A `set` or `reset` target is one of the six user parameters (`name`,
-    `nominal_rpm`, `max_rpm`, `target_temp`, `stop_temp`, `overheat_temp`);
-    `min_pwm` is learned and read-only and is rejected.
+  - A `set` or `reset` target is one of the seven user parameters (`name`,
+    `nominal_rpm`, `max_rpm`, `min_speed_percent`, `target_temp`, `stop_temp`,
+    `overheat_temp`); `fan1_min_pwm` to `fan5_min_pwm` and
+    `fan1_min_pwm_learned` to `fan5_min_pwm_learned` are learned and read-only
+    and are rejected.
   - The value parses and is inside the absolute range for that parameter
-    (`nominal_rpm` and `max_rpm` 500-20000; temperatures -20 to 100 degC, or
-    125 degC for `overheat_temp`; `name` 1-16 visible ASCII characters as in
-    requirements Section 3.3). The tighter ordering and
-    `max_rpm <= nominal_rpm` rules are applied at persist, not here.
+    (`nominal_rpm` and `max_rpm` 500-20000; `min_speed_percent` 0-100;
+    temperatures -20 to 100 degC, or 125 degC for `overheat_temp`; `name`
+    1-16 visible ASCII characters as in requirements Section 3.3). The tighter
+    ordering and `max_rpm <= nominal_rpm` rules are applied at persist, not
+    here.
   - Cross-parameter constraints are not checked here, because a later stage
     operation may complete the change (for example, raising `target_temp`
     before raising `overheat_temp`).
@@ -3622,27 +4316,42 @@ runs `update`. [P]
     `overheat_temp` (the hysteresis bands). [C]
   - If the staged set is invalid, `update` is rejected; the active set is
     unchanged and the staged set is kept for correction.
-- A stage operation never changes the running control. `update` writes a
-  record, verifies the read-back and only then publishes the new snapshot. On a
-  flash failure, the old set remains active and the staged set is retained for
-  a retry.
+- A stage operation never changes the running control. For `update`, the
+  controller validates and builds the complete candidate and passes it to
+  `recorder::set`; the console calls `recorder::save` once, and only after that
+  save succeeds does the controller publish the new active snapshot and call
+  `fan_control::set_parameters` with the saved set. On a flash failure, the old
+  set remains active, the fan layer keeps its previous copy, the staged set is
+  retained for a retry and the recorder image reverts to the last committed
+  record.
 - `discard all` drops every staged value and publishes the active set;
   `discard NAME` drops only that parameter's staged value and leaves the rest
   of the staged set in place. A name with no staged value returns an `OK`
   `message` row. The active set and running control never change.
-- Persists `name`, `nominal_rpm`, `max_rpm`, `target_temp`, `stop_temp`,
-  `overheat_temp` and the learned `min_pwm`. The staged set contains only the
-  six user parameters; `min_pwm` is always taken from the latest learned value
-  when a record is written, so a persist cannot overwrite it with a stale copy.
-  The tach pulse rate is fixed by the fan standard and is not stored.
+- Persists `name`, `nominal_rpm`, `max_rpm`, `min_speed_percent`,
+  `target_temp`, `stop_temp`, `overheat_temp` and the per-fan learned
+  `min_pwm[i]` and `min_pwm_learned[i]`. The staged set contains only the seven
+  user parameters; per-fan learned values are always taken from the recorder
+  image when a record is written, so a persist cannot overwrite them with a
+  stale copy. `fan_control` updates those learned fields through
+  `recorder::load`/`recorder::set` and updates its runtime copy in place, and
+  the controller reloads and republishes the snapshot after the row. A
+  learned-value change is persisted only when any
+  channel's `min_pwm_learned[i]` changes from false to true or its `min_pwm[i]`
+  differs from the stored value by at least 5 percentage points. The tach pulse
+  rate is fixed by the fan standard and is not stored.
 - When the factory test is confirmed, clear the staged set, load build defaults
-  into the active set with `min_pwm = 0` and publish. The factory format clears
-  the recorder; no parameter record is written by the test, so the next normal
-  boot uses build defaults. All parameter writes are rejected during the
-  factory test and until the next reboot. [P]
+  into the active set with `min_speed_percent = 0`, `min_pwm[i] = 0` and
+  `min_pwm_learned[i] = false` for every channel, publish, pass the defaults
+  to `fan_control::set_parameters`, and pass them to `recorder::set` without
+  calling `save`. The factory format clears the
+  recorder; no parameter record is written by the test, so the next normal boot
+  uses build defaults. All parameter writes are rejected during the factory
+  test and until the next reboot. [P]
 - A factory-default build must define safe values for its fan model. The
-  temperature defaults are fixed at 10/27/35 degC; the `nominal_rpm` default
-  (the nameplate value for the build) is still open. [O]
+  temperature defaults are fixed at 10/27/35 degC, `min_speed_percent` defaults
+  to 0, and the `nominal_rpm` default (the nameplate value for the build) is
+  still open. [O]
 
 ### 2.15 Factory test
 
@@ -3669,10 +4378,13 @@ other console. These lines are the only unsolicited output. [C]
    with `factory_step = idle`, without changing anything. `abort`
    here is the same as `no`. [C]
 2. Enter factory mode: stop temperature control and any self-test; clear both
-   `test led` overrides; turn all fans off; clear the normal fault state; clear
-   the staged set; load build defaults with `min_pwm = 0`; publish. Normal
-   command arbitration and temperature protection are suspended except
-   undervoltage. The console that issued the start command is the control
+   `test led` overrides; turn all fans off; clear the normal fault state and
+   its `error_status` entries; clear
+   the staged set; load build defaults with `min_speed_percent = 0`,
+   `min_pwm[i] = 0` and `min_pwm_learned[i] = false` for all five channels;
+   publish and pass the defaults to `fan_control::set_parameters`. Normal
+   command arbitration and temperature protection are suspended
+   except undervoltage. The console that issued the start command is the control
    console; each prompt is answered on the console defined in Section 2.3.6,
    and any other console's answer is rejected with `FAILED,E_BUSY`. [P]
 3. Format: set `factory_step = format` and `factory_prompt = none`; format the
@@ -3696,20 +4408,24 @@ other console. These lines are the only unsolicited output. [C]
    `no` fails that port. A terminal or display on the other port is needed to
    observe the string; the answer is entered on the control console. [P]
 6. Fan test, all five channels: set `factory_step = fan` and
-   `factory_prompt = none`; all fans off. For each channel, set PWM to
-   100% before EN on; wait up to 10 s for FG and measure stable RPM. Then set
-   PWM to 50%, wait and measure again. Then EN off and verify FG stops within
-   1 s. Pass requires FG at 100%, RPM at least 70% of `nominal_rpm`, a
-   measurable RPM drop at 50% and no FG when EN is off. The drop threshold and
-   timings need bench data. [P]
+   `factory_prompt = none`; all fans off. For each channel, drive PWM upward
+   through the bottom-layer anti-inrush scheduler to 100% before EN is held
+   low; wait up to 10 s for FG and measure stable RPM. Then set PWM to 50%,
+   wait and measure again. Then EN off and verify FG stops within 1 s. Pass
+   requires full-speed RPM inside 100-20000 RPM inclusive and at least 70% of
+   `nominal_rpm`, FG at 100%, a measurable RPM drop at 50% and no FG when EN
+   is off. The drop threshold and timings need bench data. The per-channel
+   drive path through the scheduler is still open (OI-45); `fan_control`
+   remains the only writer of the fan GPIOs. [P]
 7. Sensor test, both buses: set `factory_step = sensor` and
    `factory_prompt = none`; wait for the next completed cycle (Section 2.5.1)
    and judge from the reading it delivers. Pass requires three valid devices
    per group; a `Warning` caused by extra devices still passes, any other
    `Warning` or a `Severe` fails that bus. [P]
 8. Summary: set `factory_step = summary` and `factory_result` to `pass` or
-   `fail`; `errors` lists each failed step with type `factory_test` and the
-   failed item as the device. Fans
+   `fail`; each failed step publishes a severe `factory_test` entry in
+   `error_status` with the failed item as the device (Section 2.18), so `errors`
+   lists those rows. Fans
    stay off and control stays disabled. On pass READY is solid and FAULT is
    off; on failure FAULT is solid and the `factory_test` severe fault is
    raised. Reads (`version`, `status`, `errors`, `get`, `help`, `echo`) remain
@@ -3731,7 +4447,10 @@ Prompt tokens:
 - `abort` or Ctrl-C aborts at any prompt or step after
   confirmation: fans off, control disabled, `factory_result = canceled`,
   `factory_step = aborted`, FAULT solid and the `factory_test` severe fault
-  active. The recorder may be empty or partially formatted at that point. [P]
+  active. Failed steps already recorded keep their `error_status` rows; a
+  cancellation with no failed step publishes the `factory_test` entry with
+  device `none` (Section 2.18). The recorder may be empty or partially
+  formatted at that point. [P]
 - Undervoltage aborts immediately. After release, the normal gate and self-test
   run. This is the only abort that restores normal control without a reboot. A
   partially formatted recorder has no valid record, so defaults load.
@@ -3777,9 +4496,12 @@ Prompt tokens:
 
 ### 2.17 Log
 
-- Purpose: keep a bounded, leveled diagnostic history in RAM for the `log`
-  console command. Logs are never persisted; the recorder still stores
-  parameter records only and `errors` still lists only current conditions.
+- Purpose: forward leveled diagnostic lines live to registered line devices,
+  mainly the `log` console command (Section 2.3.7). It keeps no history, ring
+  or cache: a row is formatted, offered once and dropped if no matching device
+  accepts it. Current active conditions are held by `error_status`
+  (Section 2.18), not here. Logs are never persisted; the recorder still
+  stores parameter records only.
 - Levels, ordered by severity: `error` > `warning` > `info` > `debug`.
   - `error`: a severe fault or a protective action, such as an undervoltage
     cutoff or a fan declared damaged.
@@ -3787,38 +4509,190 @@ Prompt tokens:
     warning or a recorder retry.
   - `info`: a state transition, self-test or factory result, parameter update
     or reboot request.
-  - `debug`: development detail. Production code uses it sparingly because
-    every level is retained.
-- Entry: one fixed 64-byte record: 8-byte entry time
-  (`clock::SteadyClock::TimePoint`), 4-byte `sequence`, one-byte level,
-  one-byte module, a 48-byte text buffer and 2 bytes of padding. The text is
-  a single line, NUL-terminated and truncated to 47 characters; CR and LF are
-  replaced with spaces. A sequence number increases with every entry and is
-  never reused. The types are in Section 4.
-- Ring: `LOG_CAPACITY` entries, 16 proposed, 1 KB of static RAM. The oldest
-  entry is overwritten when the ring is full. The capacity is a compile-time
-  constant; the final value follows the RAM budget.
-- Writer: `log::write(LogLevel, LogModule, const char* text)` stamps one entry
-  with `clock::SteadyClock::now()` and copies it in the caller's task context
-  under a short interrupt-disable critical section supplied by `schedule`.
-  `log::writef(...)` is the bounded formatter:
-  it accepts at most two integer arguments and the conversions `%d`, `%u`,
-  `%x` and `%%`; there is no floating point and no other conversion. A log
-  call never allocates and is never made from an ISR or the CPU fault routine.
-- Reader: `log::snapshot(LogLevel, LogEntry* out, U8 max)` copies every
-  retained entry at or above the level, oldest first, under one short
-  critical section; the caller formats outside the lock. The `console` task
-  owns the snapshot buffer, sized `LOG_CAPACITY`.
+  - `debug`: development detail. Production code uses it sparingly because an
+    attached console renders every enabled level.
+- Module names: each logging module namespace owns its name as
+  `inline constexpr base::StringView LOG_MODULE_NAME` and passes it to
+  `log::write` or `log::writef`. The wire token is the namespace name:
+  `controller`, `fan_control`, `sensors`, `console` or `recorder`. There is
+  no central module enum or token table. An event carries the token of the
+  namespace that logs it, so undervoltage, self-test and factory events use
+  their owning module's token (`recorder`, `fan_control` or `controller`)
+  instead of separate `power`, `selftest` or `factory` tokens:
+
+  | Namespace | Owned constant | Wire token |
+  | --- | --- | --- |
+  | `controller` | `controller::LOG_MODULE_NAME` | `controller` |
+  | `fan_control` | `fan_control::LOG_MODULE_NAME` | `fan_control` |
+  | `sensors` | `sensors::LOG_MODULE_NAME` | `sensors` |
+  | `console` | `console::LOG_MODULE_NAME` | `console` |
+  | `recorder` | `recorder::LOG_MODULE_NAME` | `recorder` |
+
+  There is no boot entry or `boot` token: the reset cause is reported only by
+  `status.reset_cause`. There is no `led` tag and `log` has no relation to the
+  `led` module; the tag names the source of an event, not a display target.
+- Init and workspace: `log::init()` runs once at startup in task context
+  before any log call or device registration, and reserves two fixed
+  workspace buffers from the `base` allocator: the entry's `text`
+  `base::LinearBuffer` with capacity `LOG_TEXT_CAPACITY` (512 bytes) and the
+  row `base::LinearBuffer` with capacity `LOG_LINE_CAPACITY` (1088 bytes).
+  Their capacities never change after `log::init()`, so no log call allocates.
+  The fixed module-private workspace holds the `LogEntry`, both buffers and the
+  bounded module-private sinks; it is static module state reused by every
+  call, not a per-call stack buffer. A log call resets both used lengths to 0
+  before formatting; the capacities stay fixed. The entry holds 8-byte time
+  (`clock::SteadyClock::TimePoint`), 4-byte `sequence`, the level, a
+  `base::StringView module` and the `base::LinearBuffer text`. The message
+  keeps at most `LOG_TEXT_CAPACITY` bytes in the buffer's used length
+  (`data_size()`); no terminator byte is stored. The bounded message sink
+  replaces CR, LF and NUL bytes in the input with spaces and stops storing
+  after 512 bytes, so overlong `write` or `writef` output is truncated; the
+  bounded row sink keeps the formatted row within 1088 bytes. The sinks check
+  the buffer capacity before writing, because `LinearBuffer::write` itself
+  treats a write past capacity as a defect. The cap is 512 bytes: it holds a
+  complete diagnostic message while keeping the fixed workspace within the
+  RAM budget. The types and constants are in Section 4.
+- Sequence: every call consumes one value from a 32-bit counter, including a
+  call with no matching device, one filtered out by every device's level and
+  one every matching device refuses. The counter starts at 0 at reset; a call
+  stamps its current value and increments it modulo 2^32. The sequence stays
+  in `LogEntry`; it is not a column of the CSV row.
+- Devices: `log::register_device(device, minimum_level)` registers one line
+  device and returns a move-only RAII `DeviceHandle`; destroying or
+  move-assigning the handle unregisters at most one slot. Registration runs
+  after `log::init()`. Multiple devices may be
+  registered at once, up to `LOG_DEVICE_CAPACITY` (4 proposed); a
+  registration when the table is full returns an empty handle and registers
+  nothing. Registration and handle destruction run in task context under the
+  same bounded critical section. The device object must outlive its handle. A
+  device receives entries whose severity is at or above its `minimum_level`:
+  `debug` receives every level, `error` only errors.
+- Device contract: a device provides
+  `bool write_line(base::StringView row)` and satisfies `log::Device`. It is
+  called in the logging caller's task context under the bounded log critical
+  section once for each matching registered device, with one complete row. It
+  must return promptly without blocking, allocating, calling `log`,
+  registering or destroying a handle, or retaining `row`; it returns true
+  when it takes the whole row and false to refuse it. A refusal drops the row
+  for that device only; there is no retry, queue, block or partial line. The
+  console supplies its own device and decides how to notify its task or send
+  the row; `log` exposes no notification hook.
+- Writer: `log::write(LogLevel, module, text)` and `log::writef(LogLevel,
+  module, format, args...)` take `module` and `text` as `base::StringView`
+  and take no `char*` argument; they use the `base` `Writer` and `Formatter`
+  facility over the bounded module-private sinks wrapped around the workspace
+  `base::LinearBuffer`s, with no bespoke printf subset. Each call runs in
+  task context, never allocates and uses the one fixed workspace instead of
+  caller stack storage. It runs under one bounded interrupt-mask critical
+  section at the priority-2 `BASEPRI` threshold used by the 1-wire bit
+  sections: the priority-0 PA15 undervoltage EXTI and priority-1 SysTick stay
+  live, while PendSV and the priority-3/4 interrupts wait. Inside that section
+  it samples `clock::SteadyClock::now()`, consumes the sequence and scans the
+  device table; if no registered device accepts the level, it returns without
+  formatting. Otherwise it fills the workspace entry, renders the sanitized,
+  truncated message into `entry.text`, formats one complete row into the
+  workspace row buffer (the prefix is at most 41 bytes and a fully quoted
+  512-byte message is at most 1026 bytes, so the row is at most 1067 bytes),
+  then calls `write_line` for every matching registered device in slot order.
+  The section is bounded by the 512-byte message, the 1088-byte row and at
+  most four prompt device calls, so task switches and the lower-priority
+  interrupts wait only for that work. A log call is never made from an ISR,
+  the CPU fault routine or the 1 ms paths.
+- Line format: one complete CSV data row `time_ms,level,module,message` with
+  no column-name row, checksum or CRLF. `time_ms` is the entry's uptime in
+  milliseconds, `level` is the lowercase severity token and `module` is the
+  source namespace's `LOG_MODULE_NAME` token above; `message` is RFC4180
+  quoted when it contains a comma, a double quote or leading or trailing
+  whitespace, with embedded double quotes doubled. The row never contains CR
+  or LF. The console adds the column-name row, checksum, CRLF and stream
+  framing and owns its line buffer; the console review settles those framing
+  details.
 - What is logged: application modules record significant events, not periodic
   samples. Covered events are system state transitions, fault set and clear,
-  undervoltage entry and release, self-test results, `min_pwm` changes,
-  parameter updates, factory steps and reboot requests. Drivers return status
+  undervoltage entry and release, self-test results, per-fan `min_pwm`
+  changes, parameter updates, factory steps and reboot requests. Drivers return status
   to their callers; the caller logs. The 100 ms fan loop and the sensor
   cycles write nothing while the state is unchanged. [P]
-- Startup writes one `boot` entry with the reset cause as soon as the time
-  base runs (Section 1.7). [P]
-- The ring is volatile: every reset and `reboot` clears it; nothing is
-  written to flash. The reset cause is preserved separately in `status`. [P]
+- Independence: `log` and `error_status` never call each other. A log call
+  never adds, replaces or clears an active condition, and updating
+  `error_status` never appends a log entry by itself; the module that owns the
+  transition calls `log` separately when the event is also logged. [P]
+- Reset: the registration table, sequence counter and workspace buffer used
+  lengths are volatile; every reset and `reboot` clears the table, clears the
+  buffers and restarts the sequence at 0, and the next startup calls
+  `log::init()` to reserve the workspace buffers again; nothing is written to
+  flash. There is no boot entry; the reset cause is preserved separately in
+  `status`. [P]
+
+### 2.18 Error status
+
+- Purpose: own the `errors` command: hold the current active warnings,
+  protections and faults it prints and render its response fields and messages.
+  It is the only source for `errors`; it keeps no history, timestamps or
+  sequence, writes no log entry and is never persisted. Every reset clears it.
+  Section 2.17 defines the separate log.
+- Command: `errors` takes no argument and no write lock. Its body is a
+  `type,level,device,message` column-name row followed by one row per active
+  condition in slot order; with no active condition it has only the
+  column-name row. `type` is the kind of condition, a stable English token: fan
+  reasons `no_fg`, `under_speed`, `early_aging`, `replace`, `unstable` and
+  `out_of_range` (a fan row uses the same reason token as
+  `fanN_fault_reason`), plus `sensor`, `undervoltage`, `overtemperature`,
+  `storage` and `factory_test`. `level` is `warning`, `severe` or
+  `protection`; `protection` is used for the protective actions (undervoltage
+  cutoff and overtemperature `Full`), which do not light FAULT by themselves.
+  `device` names the affected device or subsystem: `power`, `fan1` to `fan5`,
+  `sensor_ctrl`, `sensor_env`, `flash`, `ready_led`, `fault_led`, `usart0`,
+  `usart1` or `none`. `message` is a short fixed English description chosen
+  from the entry. The fields are operator-facing text, not firmware
+  identifiers and not a way to locate source code. The command never prints
+  history or a cleared condition. The console adds the common header, CSV
+  quoting and per-line CRC and sends the framed response. [C]
+- Ownership: a module publishes and clears the entries for the conditions it
+  owns; `error_status` only stores them and makes no severity, arbitration or
+  recovery decision. `fan_control` publishes each channel's active fan fault
+  (type equal to its reason token, level `warning` or `severe`, device `fan1`
+  to `fan5`). The `controller` publishes each sensor group's `warning` or
+  `severe` condition (`sensor`, device `sensor_ctrl` or `sensor_env`), the
+  protection-level `undervoltage` and `overtemperature` entries (device
+  `power`), and the severe `factory_test` entries for failed factory steps
+  (failed item as device; device `none` for a cancellation with no failed
+  step). `recorder` publishes its active storage condition (`storage`, device
+  `flash`); whether that entry is `warning` or `severe` remains open under
+  OI-04. Entering factory mode clears all normal entries before any factory
+  step runs. A producer updates `error_status` at the same transition that
+  changes its fault or status state and clears the entry when the condition
+  ends; when the transition is also logged, the producer calls `log`
+  separately in the same task context.
+- Relation to `FaultState`: `FaultState` and `SystemStatus` continue to serve
+  fault arbitration, `status` and LED indication; `error_status` does not
+  replace them and `errors` does not read them directly. Producers update
+  `error_status` from the same owned transitions so the two views agree
+  without a second decision path in `error_status`.
+- Entry: one `ErrorEntry` of `type`, `level` and `device` from Section 4. The
+  module owns the mapping from those values to the `ErrorRow` wire fields,
+  including the type and device tokens and the fixed English message;
+  `error_status::render` returns views into static literals and the table
+  stores no text. The pair of type and device identifies one active condition:
+  `set` replaces an existing entry for the same pair or fills the first free
+  slot, and `clear` removes its row.
+- Table: `ERROR_CAPACITY` entries, 16 proposed, 3 bytes each, 48 bytes of
+  static RAM. The worst normal case is nine entries (five fan faults, two
+  sensor groups, undervoltage and overtemperature) and the worst factory
+  failure is eleven entries (five fans, two sensor groups, flash, two LEDs and
+  one UART port); 16 covers both. The final capacity follows the RAM budget.
+  Entries keep slot order; `snapshot` returns the active entries in that order
+  and `set` returns false without changing the table when no free slot exists.
+- Calls: `error_status::set(ErrorType, ErrorLevel, ErrorDevice)` and
+  `error_status::clear(ErrorType, ErrorDevice)` update the table under a short
+  interrupt-disable critical section supplied by `schedule`; `clear_all()`
+  clears every entry. `snapshot(ErrorEntry* out, U8 max)` copies the active
+  entries in slot order under one critical section and returns the count;
+  `render(const ErrorEntry&)` maps one entry to its `ErrorRow` without a
+  critical section. The caller formats and writes outside the lock. The
+  `console` task owns the snapshot buffer, sized `ERROR_CAPACITY`. Calls run
+  in task context only and never allocate; no ISR and no fault routine sets,
+  clears, snapshots or renders error status. [P]
 
 ---
 
@@ -3832,7 +4706,7 @@ Prompt tokens:
 | `SafeInit` | `main` starts | Clock, SysTick, scheduler core, GPIO, LEDs and EXTI initialized | Set EN high and PWM low latches; configure outputs; READY blink |
 | `PowerGate` | `SafeInit` done | Gate period passes | Keep fans off; READY blink; wait; no remaining peripheral init; 600 ms proposed for cold start |
 | `Init` | Gate passes | Remaining peripherals and parameters loaded | Timers, UART, 1-wire, flash and recorder init; load parameters; console service still disabled |
-| `SelfTest` | `Init` done | Test passes/warns/fails or aborts | Sequential fan test; READY solid or blink as appropriate |
+| `SelfTest` | Tasks started after `Init` | Test passes/warns/fails or aborts | Power-on sequential fan test started by the `control` task; consoles unavailable until done; READY solid or blink as appropriate |
 | `Run` | Self-test done | Undervoltage or reset | Normal control; console available; watchdog enabled |
 | `Undervoltage` | PA15 low | Release gate passes | Fans off; no new writes; READY blink; FAULT other faults |
 | `FaultFull` | Severe fault | Fault recovery | Fans `Full`; FAULT solid; console available |
@@ -3863,85 +4737,108 @@ State notes:
 | --- | --- | --- | --- | --- |
 | `Off` | Channel disabled | High | 0% | None |
 | `Zero` | Enabled, zero target | Low | 0% | None |
-| `Starting` | Enabled, waiting for first FG | Low | `min_pwm` or start search | Grace period |
-| `Running` | Closed-loop speed control | Low | PI output | Yes |
-| `Full` | Open-loop 100% | Low | 100% | Damage detection only |
-| `Damaged` | No FG while commanded | Low | Per global `Full` | Damage detection |
+| `Starting` | Enabled, holding the start floor and waiting for first valid FG | Low | Effective floor, then bottom-layer steps | Startup grace |
+| `Running` | Closed-loop speed control | Low | Applied duty from the bottom-layer scheduler | Yes |
+| `Full` | Open-loop `Full` target | Low | Bottom-layer scheduler toward 100% | Damage detection only |
+| `Damaged` | No FG while commanded | Low | Effective global `Full` through the FG-less 1%-per-second staircase | Damage detection |
 
-Transitions:
+Transitions use the effective command after default-full and fault
+resolution:
 
-- `Off` -> `Zero`: `Percent(0)`.
-- `Off` -> `Starting`: `Percent(p)` with `p >= min_pwm + 5`, or `Full`.
-- `Zero` -> `Starting`: `Percent(p)` with `p >= min_pwm + 5`, or `Full`.
-- `Zero` -> `Off`: global `Off`, or undervoltage.
-- `Starting` -> `Zero`: the command drops to `Percent(0)` during start.
-- `Starting` -> `Off`: global `Off`, or undervoltage.
-- `Starting` -> `Running`: valid FG and stable speed.
-- `Starting` -> `Damaged`: grace period expires with no FG.
-- `Running` -> `Zero`: `Percent(0)`.
-- `Running` -> `Full`: global `Full`.
-- `Full` -> `Running`: global `Percent(p)`.
-- `Full` -> `Zero`: `Percent(0)`.
-- `Running`/`Full`/`Zero` -> `Off`: global `Off`, or undervoltage.
+- `Off` -> `Zero`: effective `Percent(0)`.
+- `Off` -> `Starting`: effective `Percent(p > 0)` (any positive value, no
+  extra threshold) or effective `Full`.
+- `Zero` -> `Starting`: effective `Percent(p > 0)` or effective `Full`.
+- `Zero` -> `Off`: effective `Off`, or undervoltage.
+- `Starting` -> `Zero`: the effective command drops to `Percent(0)` during
+  start.
+- `Starting` -> `Off`: effective `Off`, or undervoltage.
+- `Starting` -> `Running`: valid FG and the target is `Percent`.
+- `Starting` -> `Full`: valid FG and the target is `Full`, or the startup
+  grace expires with severe `NoFg` (entered through the timed staircase).
+- `Running` -> `Zero`: effective `Percent(0)`.
+- `Running` -> `Full`: effective `Full`, including fault-forced or
+  overtemperature `Full`.
+- `Full` -> `Running`: effective `Percent(p > 0)` with bumpless handoff and
+  immediate downward changes allowed.
+- `Full` -> `Zero`: effective `Percent(0)`.
+- `Running`/`Full`/`Zero` -> `Off`: effective `Off`, or undervoltage.
 - `Running`/`Full` -> `Damaged`: FG loss while commanded.
-- `Damaged` -> `Off`: undervoltage or global `Off`.
+- `Damaged` -> `Off`: undervoltage or effective `Off` when no severe
+  condition forces `Full`.
 - `Damaged` -> `Starting`: self-test after replacement, or a new start
   attempt. The latched fault remains until a successful test of that channel.
 
+A speed request on a channel with no valid detection data resolves to `Full`
+and is stored as `Full` until the next setter call; the channel follows the
+normal start path into `Full` and is not a `Damaged` fault by itself
+(Section 2.7.1).
+
 ### 3.3 Sensor cycle state
 
-The control task's sensor cycle, one step at a time; the two group drivers
-advance in parallel underneath it (Section 2.5.1).
+The sensor cycle, one step at a time, as the two temperature readers advance
+it in the `control` task (Section 2.5.1).
 
 | State | Actions | Exit |
 | --- | --- | --- |
-| `Idle` | No cycle in flight | The `control` code calls `start()` → `Search` |
+| `Idle` | No cycle in flight | The `control` code calls `read()` → `Search` |
 | `Search` | `search` on both groups; a stuck-low search or an absent reset marks that group `Severe` | Both groups past the search → `Convert` |
-| `Convert` | reset and skip-ROM `Convert T` on each group; each records its conversion deadline | Last `Convert T` written → `Wait` |
-| `Wait` | Other events are dispatched; the previous cycle's readings stay published | The later deadline → `Read` |
+| `Convert` | reset and skip-ROM `Convert T` on each group; each `WriteDone` arms that reader's 750 ms deadline watch | Last `Convert T` written → `Wait` |
+| `Wait` | Other events are dispatched; the previous cycle's readings stay published | The later deadline watch callback runs → `Read` |
 | `Read` | Per group and used ROM ID: reset, match ROM, scratchpad read, CRC8, at most one immediate retry | All devices done → `Publish` |
-| `Publish` | Consensus per group, filter, `ReadingDone` post, status-transition log | → `Idle`; the `controller` module decides the next `start()` (Section 2.9) |
+| `Publish` | Consensus per group, filter, `ReadingDone` post, status-transition log | → `Idle`; the `controller` module decides the next `read()` (Section 2.9) |
 
 ### 3.4 Self-test state
 
 | State | Actions | Exit |
 | --- | --- | --- |
-| `Idle` | No test | Trigger |
-| `Prepare` | Save commands; select channel set; check undervoltage | Abort or next fan |
-| `StartSearch` | Stop one fan, start at 5% on first boot or two steps below the stored `min_pwm`, search upward in 5% steps | FG found or severe |
-| `Ramp` | Step to 100% with anti-inrush rules | Stable or timeout |
+| `Idle` | No test | The `control` task calls `Tester::test_one()` or `test_all()` |
+| `Prepare` | Save latest commands and pre-test faults; select channel set; check undervoltage/overtemperature/severe non-fan aborts | Abort or next fan |
+| `Search` | Detach one fan from speed control and clear its fan fault; stop it without waiting for FG coast-down; start at 5% while that channel is unlearned or `max(5, min_pwm[i] - 10)` when learned; search upward through the bottom-layer scheduler (1 point/s while FG is absent, runtime FG-adaptive once present) | FG found, 100% reached or severe |
+| `Ramp` | Step to 100% through the bottom-layer scheduler (runtime FG-adaptive with valid FG, 1 percentage point/s fallback) | Stable or timeout |
 | `Settle` | Wait for 1 s change <2% `nominal_rpm`, hold 2 s | Measure |
-| `Measure` | Compute RPM and classify against `nominal_rpm` | Record result; next fan |
-| `Restore` | Restore the fan's prior command | Next fan or done |
-| `Done` | Summarize; update the tested channels' fan fault levels; update `min_pwm` only for an all-channel test | Idle |
-| `Aborted` | Ctrl-C or undervoltage; restore commands | Idle |
+| `Measure` | Validate 100-20000 RPM range, start-only-at-100 and thresholds against `nominal_rpm`; emit `FanTested` and commit that fan's result | Next fan |
+| `Restore` | Restore the fan's latest saved command through the bottom layer and reattach speed control | Next fan or done |
+| `Done` | Summarize completed rows; apply committed fan faults and per-fan `min_pwm[i]`/`min_pwm_learned[i]` updates; post `TestDone` | Idle |
+| `Canceled` | Ctrl-C, overtemperature, severe non-fan fault or undervoltage; completed rows stay committed; emit the in-progress `Canceled` row; restore latest saved commands and pre-test faults; leave in-progress learned values unchanged; post `TestDone` | Idle |
 
-A single-channel test uses the same states but updates only that channel's fan
-fault and skips the `min_pwm` update in `Done`. [P]
+Single-channel and all-channel tests use the same per-fan states, fault rule
+and per-fan control-parameter update. An incomplete channel's `min_pwm` and
+`min_pwm_learned` are unchanged; completed rows keep their updates. [P]
 
 ### 3.5 Command arbitration
 
 The fan control layer receives requests from several sources. The effective
 command is selected in this order:
 
-1. Undervoltage: `Off`.
-2. Overtemperature or severe non-fan fault (sensor group): `Full`.
-3. Self-test: its per-fan override; fan-related faults are suppressed so the
-   test can run. Other channels keep the underlying command.
-4. Fan-related fault (fan damage, under-speed below 70% of the target, or
-   `nominal_rpm` in `Full`, self-test severe): `Full`.
-5. Normal temperature command: `Off` or `Percent(p)`.
+1. Undervoltage: `Off` (hardware path; aborts a running self-test).
+2. Overtemperature or severe non-fan fault (sensor group): `Full`; aborts a
+   running self-test with a `Canceled` row for the fan in progress while
+   completed rows remain committed.
+3. Self-test: the tested channel is detached from speed-control logic and has
+   its fan fault cleared; the other four channels continue with levels 4 and
+   5, including any global `Full` from a severe fan fault or overtemperature
+   on another channel. The completed result determines the tested channel's
+   new fault and control-parameter adjustment; cancel restores its pre-test
+   fault.
+4. Fan-related severe fault (no FG, under-speed below 70% of the target, or
+   `nominal_rpm` in `Full`, self-test severe/out-of-range): `Full` for all
+   five channels, reached through the bottom-layer scheduler. A warning does
+   not force `Full`.
+5. Normal stored command: `Off` or `Percent(p)`; a channel without valid
+   detection data materializes `Percent` requests as `Full` with status
+   `DefaultFull` until the next setter call.
 
 `test factory` is a separate mode, not part of this arbitration. It cannot
-start while a self-test is running. While active, it drives EN/PWM directly,
-suspends temperature control and normal fan-fault handling, and yields only to
-undervoltage, Ctrl-C or `reboot`. [P]
+start while a self-test is running. While active, its fan step uses the
+bottom-layer anti-inrush scheduler, suspends temperature control and normal
+fan-fault handling, and yields only to undervoltage, Ctrl-C or `reboot`. [P]
 
 If two conditions produce the same fan command, the higher-priority condition
-still determines the LED and recovery behavior. A self-test override is the
-only case where a lower-priority source may temporarily change the fan command
-while a higher-priority fan-related fault remains active. Undervoltage,
-overtemperature and sensor faults still win.
+still determines the LED and recovery behavior. The detached test control on
+the channel under test is the only case where a higher-priority source does
+not drive that channel during the test; undervoltage, overtemperature and
+non-fan severe faults still win and abort the test.
 
 ### 3.6 Factory test state
 
@@ -4172,7 +5069,8 @@ template <typename T>
 struct Formatter;
 
 /**
- * @brief A text sink over a byte backend: `LinearBuffer` or `RingBuffer`.
+ * @brief A text sink over a byte backend with `write(Byte)` and
+ * `write(Span<const Byte>)`.
  */
 template <typename Backend>
 class Writer
@@ -4219,23 +5117,127 @@ public:
 };
 
 /**
- * @brief Maps one event value to the payload type it delivers.
+ * @brief Whether a callable accepts one argument list.
+ */
+template <typename F, typename... Args>
+concept CallableWith = requires(F& callable, Args... args) {
+    callable(static_cast<Args&&>(args)...);
+};
+
+/**
+ * @brief Whether an event argument pack fits one stored event value.
+ */
+template <typename... Args>
+concept EventArguments =
+    (IsTriviallyCopyable<Args> && ...) &&
+    (sizeof(Args) + ... + 0) <= 8;
+
+/**
+ * @brief A move-only type-erased functor callable with `Args...`.
  *
- * The primary declares no payload, so `EventPayload` is `void` and the
- * callback takes no argument; a service specializes it once per value that
- * carries data (Section 1.3.1).
+ * Holds one allocator block containing the stored callable and its invoke
+ * thunk (Section 1.3.1). Copying is deleted. Moving transfers the block and
+ * leaves the source empty; calling an empty callback does nothing.
+ */
+template <typename... Args>
+    requires EventArguments<Args...>
+class EventCallback
+{
+public:
+    /**
+     * @brief Creates an empty callback.
+     */
+    EventCallback() noexcept;
+
+    /**
+     * @brief Copying is deleted because the stored callable is owned once.
+     */
+    EventCallback(const EventCallback&) = delete;
+
+    /**
+     * @brief Copy assignment is deleted because the stored callable is owned
+     * once.
+     */
+    EventCallback& operator=(const EventCallback&) = delete;
+
+    /**
+     * @brief Transfers the stored callable and leaves the source empty.
+     *
+     * @param[in, out] other Callback to move from.
+     */
+    EventCallback(EventCallback&& other) noexcept;
+
+    /**
+     * @brief Releases any stored callable and takes the source's callable.
+     *
+     * @param[in, out] other Callback to move from; left empty.
+     *
+     * @return A reference to this callback.
+     */
+    EventCallback& operator=(EventCallback&& other) noexcept;
+
+    /**
+     * @brief Releases the stored callable.
+     */
+    ~EventCallback() noexcept;
+
+    /**
+     * @brief Stores a callable compatible with `Args...`.
+     *
+     * @note Allocates one allocator block.
+     *
+     * @param[in] callable Functor to store.
+     */
+    template <typename F>
+        requires CallableWith<RemoveCvref<F>, Args...>
+    explicit EventCallback(F&& callable) noexcept;
+
+    /**
+     * @brief Invokes the stored callable; does nothing when empty.
+     *
+     * @note Runs in the owning task's dispatch context with the watcher lock
+     * released; must not block (Section 1.3.1).
+     *
+     * @param[in] args Arguments reconstructed from the event value.
+     */
+    void operator()(Args... args) noexcept;
+
+    /**
+     * @brief Reports whether a callable is stored.
+     *
+     * @return True when the callback is not empty.
+     */
+    explicit operator bool() const noexcept;
+};
+
+/**
+ * @brief Maps one event value to the callback type it delivers.
+ *
+ * The primary maps an event without data to `EventCallback<>`; a service
+ * specializes it once per value that carries data to name the callback alias
+ * it declares beside the event (Section 1.3.1).
  */
 template <auto Event>
     requires IsEnum<decltype(Event)>
-struct EventPayloadRegister
+struct EventCallbackRegister
 {
-    using type = void; ///< No payload; the callback takes no argument.
+    using type = EventCallback<>; ///< Nullary callback for events without data.
 };
 
-template <auto Event>
-    requires IsEnum<decltype(Event)>
-using EventPayload =
-    typename EventPayloadRegister<Event>::type; ///< Payload; `void` when none.
+/**
+ * @brief Whether a callable matches the callback registered for an event.
+ *
+ * Holds when the registered `EventCallback` type can be constructed from `F`,
+ * which its constrained constructor accepts exactly when `F` satisfies
+ * `CallableWith` for the event's argument pack.
+ */
+template <auto Event, typename F>
+concept MatchesEventCallback =
+    IsEnum<decltype(Event)> &&
+    requires(F&& callable) {
+        static_cast<typename EventCallbackRegister<Event>::type>(
+            static_cast<F&&>(callable));
+    };
 
 } // namespace base
 
@@ -4311,18 +5313,21 @@ public:
  */
 enum class FanMode : U8
 {
-    Off,
-    Percent,
-    Full,
+    Off,     ///< Channel disabled: EN high, PWM 0.
+    Percent, ///< Closed-loop speed percentage of `max_rpm`.
+    Full,    ///< 100% PWM open loop, bypassing the speed loop.
 };
 
 /**
- * @brief One fan mode request.
+ * @brief One normalized fan mode request.
+ *
+ * @note `percent` is 0 for `Off`, 100 for `Full` and 0-100 for `Percent`;
+ * every command stored or returned by `fan_control` is normalized.
  */
 struct FanCommand
 {
-    FanMode mode;
-    U8  percent;
+    FanMode mode;    ///< Requested operating mode.
+    U8      percent; ///< 0-100 percent; meaningful only for `Percent`.
 };
 
 /**
@@ -4333,6 +5338,29 @@ enum class FaultLevel : U8
     None,
     Warning,
     Severe,
+};
+
+/**
+ * @brief Reason attached to one channel's fan fault.
+ */
+enum class FanFaultReason : U8
+{
+    None,       ///< No active fault.
+    NoFg,       ///< No tach feedback while the channel is commanded to run.
+    UnderSpeed, ///< Running fan is below its target speed.
+    EarlyAging, ///< Self-test early-aging warning.
+    Replace,    ///< Self-test degradation or replacement warning/fault.
+    Unstable,   ///< Self-test speed did not stabilize.
+    OutOfRange, ///< Full-speed RPM outside the valid 100-20000 RPM range.
+};
+
+/**
+ * @brief Level and reason of one channel's fan fault.
+ */
+struct FanFault
+{
+    FaultLevel     level;  ///< `None`, `Warning` or `Severe`.
+    FanFaultReason reason; ///< Cause; `None` when no fault is active.
 };
 
 /**
@@ -4362,12 +5390,12 @@ struct SensorGroupReading
  */
 struct FanTelemetry
 {
-    FanCommand command;
-    U16        rpm;
-    U8         pwm_percent;
-    bool       enabled;
-    bool       fg_valid;
-    bool       damaged;
+    FanCommand command;     ///< Effective normalized command.
+    U16        rpm;         ///< Measured speed, RPM.
+    U8         pwm_percent; ///< Applied duty, 0-100 percent.
+    bool       enabled;     ///< Channel is enabled.
+    bool       fg_valid;    ///< The latest FG measurement is valid.
+    FanFault   fault;       ///< Fan fault level and reason.
 };
 
 /**
@@ -4479,43 +5507,250 @@ struct ResetInfo
     U32        pc;
 };
 
+inline constexpr U32 LOG_TEXT_CAPACITY   = 512;  ///< Message buffer capacity, bytes.
+inline constexpr U32 LOG_LINE_CAPACITY   = 1088; ///< Formatted row buffer capacity, bytes.
+inline constexpr U32 LOG_DEVICE_CAPACITY = 4;    ///< Registered line-device slots.
+
 /**
  * @brief Severity of one log entry.
  */
 enum class LogLevel : U8
 {
-    Error,
-    Warning,
-    Info,
-    Debug,
+    Error,   ///< Severe fault or protective action.
+    Warning, ///< Degraded condition that still runs.
+    Info,    ///< State transition, result or request.
+    Debug,   ///< Development detail.
 };
 
 /**
- * @brief Source module of one log entry.
- */
-enum class LogModule : U8
-{
-    Boot,
-    Power,
-    Fan,
-    Sensor,
-    Control,
-    Console,
-    Recorder,
-    SelfTest,
-    Factory,
-};
-
-/**
- * @brief One fixed-size log record.
+ * @brief One transient log record.
+ *
+ * @note The message is one line of at most `LOG_TEXT_CAPACITY` bytes in a
+ * `base::LinearBuffer` with capacity `LOG_TEXT_CAPACITY` and a used length;
+ * no terminator is stored. The record lives in the module's fixed workspace,
+ * whose buffer is reserved by `log::init()`, and is not retained after the
+ * call returns.
  */
 struct LogEntry
 {
-    clock::SteadyClock::TimePoint time;
-    U32                           sequence;
-    LogLevel                      level;
-    LogModule                     module;
-    char                          text[48];
+    clock::SteadyClock::TimePoint time;     ///< Uptime, milliseconds.
+    U32                           sequence; ///< 32-bit call counter; wraps.
+    LogLevel                      level;    ///< Entry severity.
+    base::StringView              module;   ///< Source namespace's module token.
+    base::LinearBuffer            text;     ///< Message bytes, capacity LOG_TEXT_CAPACITY.
+};
+
+namespace log
+{
+
+/**
+ * @brief Reserves the fixed log workspace buffers once at startup.
+ *
+ * @note Startup only, in task context before any log call or device
+ * registration; allocates `LOG_TEXT_CAPACITY` and `LOG_LINE_CAPACITY` bytes
+ * once. The buffer capacities never change afterwards, so no log call
+ * allocates.
+ */
+void init() noexcept;
+
+/**
+ * @brief A line device that accepts complete formatted rows.
+ *
+ * @note `write_line` is called in the logging caller's task context under the
+ * log critical section, with task switches and lower-priority interrupts
+ * masked; PA15 and SysTick stay live. It receives one complete row and must
+ * return promptly without blocking, allocating, calling `log`, changing a
+ * registration or retaining `row`; false refuses the row for this device only
+ * (Section 2.17).
+ *
+ * @tparam T Candidate device type.
+ */
+template <typename T>
+concept Device = requires(T& device, base::StringView row) {
+    static_cast<bool>(device.write_line(row));
+};
+
+/**
+ * @brief RAII handle owning one device registration.
+ */
+class DeviceHandle
+{
+public:
+    /**
+     * @brief Creates an empty handle that owns no registration.
+     */
+    DeviceHandle() noexcept;
+
+    /**
+     * @brief Copying is deleted because one registration has one owner.
+     */
+    DeviceHandle(const DeviceHandle&) = delete;
+
+    /**
+     * @brief Copy assignment is deleted because one registration has one
+     * owner.
+     */
+    DeviceHandle& operator=(const DeviceHandle&) = delete;
+
+    /**
+     * @brief Transfers the registration and leaves the source empty.
+     *
+     * @param[in, out] other Handle to move from.
+     */
+    DeviceHandle(DeviceHandle&& other) noexcept;
+
+    /**
+     * @brief Unregisters this slot, then takes the source's slot.
+     *
+     * @note Task context only.
+     *
+     * @param[in, out] other Handle to move from; left empty.
+     *
+     * @return A reference to this handle.
+     */
+    DeviceHandle& operator=(DeviceHandle&& other) noexcept;
+
+    /**
+     * @brief Unregisters the device if this handle still owns a slot.
+     *
+     * @note Task context only.
+     */
+    ~DeviceHandle() noexcept;
+
+    /**
+     * @brief Reports whether this handle owns a registration.
+     *
+     * @return True while a slot is registered; false when empty or moved
+     * from.
+     */
+    bool registered() const noexcept;
+};
+
+/**
+ * @brief Registers a line device for live rows.
+ *
+ * @note Task context only; the device must outlive the returned handle.
+ * When `LOG_DEVICE_CAPACITY` slots are occupied, returns an empty handle
+ * and registers nothing.
+ *
+ * @tparam T Device type satisfying `Device`.
+ * @param[in, out] device Device called with each matching complete row.
+ * @param[in] minimum_level Lowest severity received, inclusive.
+ * @return Move-only handle that unregisters the device on destruction.
+ */
+template <Device T>
+DeviceHandle register_device(T& device, LogLevel minimum_level) noexcept;
+
+/**
+ * @brief Submits one diagnostic line at the given level and module.
+ *
+ * @note Task context only; never called from an ISR, the CPU fault routine
+ * or the 1 ms paths, and only after `log::init()`. Never allocates or blocks.
+ * Uses the fixed module workspace and one bounded critical section
+ * (Section 2.17). Every call consumes one sequence value even when no device
+ * receives the row. CR, LF and NUL in the message become spaces; output
+ * longer than `LOG_TEXT_CAPACITY` bytes is truncated. `module` must remain
+ * valid for the call and is normally the caller namespace's
+ * `LOG_MODULE_NAME`.
+ *
+ * @param[in] level Severity of the entry.
+ * @param[in] module Source namespace's module token.
+ * @param[in] text Single-line message.
+ */
+void write(LogLevel level, base::StringView module,
+           base::StringView text) noexcept;
+
+/**
+ * @brief Formats one message with `base` formatting and submits it.
+ *
+ * @note Same context, delivery and truncation rules as `write`.
+ *
+ * @tparam Args Argument types accepted by the format string.
+ * @param[in] level Severity of the entry.
+ * @param[in] module Source namespace's module token.
+ * @param[in] format Compile-time-checked `base::FormatString`.
+ * @param[in] args Arguments formatted into the message.
+ */
+template <typename... Args>
+void writef(LogLevel level, base::StringView module,
+            base::FormatString<typename base::TypeIdentity<Args>::Type...>
+                format,
+            Args&&... args) noexcept;
+
+} // namespace log
+
+/**
+ * @brief Severity or protective action of one active condition.
+ */
+enum class ErrorLevel : U8
+{
+    Warning,    ///< Degraded condition that still runs.
+    Severe,     ///< Fault that forces `Full`.
+    Protection, ///< Protective action that does not light FAULT by itself.
+};
+
+/**
+ * @brief Kind of one active condition reported by `errors`.
+ */
+enum class ErrorType : U8
+{
+    NoFg,            ///< Fan has no tach feedback.
+    UnderSpeed,      ///< Running fan is below its target speed.
+    EarlyAging,      ///< Self-test early-aging warning.
+    Replace,         ///< Self-test degradation or replacement warning/fault.
+    Unstable,        ///< Self-test speed did not stabilize.
+    OutOfRange,      ///< Full-speed RPM outside 100-20000 RPM.
+    Sensor,          ///< Sensor group warning or severe condition.
+    Undervoltage,    ///< 24 V input below the low-voltage threshold.
+    Overtemperature, ///< Temperature at or above the overheat threshold.
+    Storage,         ///< Recorder storage condition.
+    FactoryTest,     ///< Failed or canceled factory test or step.
+};
+
+/**
+ * @brief Device or subsystem named by one active condition.
+ */
+enum class ErrorDevice : U8
+{
+    None,       ///< No single device, for example a canceled factory test.
+    Power,      ///< 24 V input or thermal protection.
+    Fan1,       ///< Fan channel 1.
+    Fan2,       ///< Fan channel 2.
+    Fan3,       ///< Fan channel 3.
+    Fan4,       ///< Fan channel 4.
+    Fan5,       ///< Fan channel 5.
+    SensorCtrl, ///< Control-temperature sensor group.
+    SensorEnv,  ///< Ambient-temperature sensor group.
+    Flash,      ///< Internal flash recorder.
+    ReadyLed,   ///< Front-panel READY LED.
+    FaultLed,   ///< Front-panel FAULT LED.
+    Usart0,     ///< USART0 console port.
+    Usart1,     ///< USART1 console port.
+};
+
+/**
+ * @brief One active condition held by `error_status`.
+ *
+ * @note The pair of `type` and `device` identifies one entry.
+ */
+struct ErrorEntry
+{
+    ErrorType   type;   ///< Kind of condition.
+    ErrorLevel  level;  ///< Severity or protective action.
+    ErrorDevice device; ///< Affected device or subsystem.
+};
+
+/**
+ * @brief Wire fields of one `errors` row.
+ *
+ * @note All views refer to static literals owned by `error_status`.
+ */
+struct ErrorRow
+{
+    base::StringView type;    ///< Condition type token.
+    base::StringView level;   ///< `warning`, `severe` or `protection`.
+    base::StringView device;  ///< Device or subsystem token.
+    base::StringView message; ///< Short fixed English description.
 };
 
 /**
@@ -4523,12 +5758,15 @@ struct LogEntry
  */
 struct Parameters
 {
-    U16 nominal_rpm;
-    U16 max_rpm;
-    S16 target_temp;   ///< 1/16 degC.
-    S16 stop_temp;     ///< 1/16 degC.
-    S16 overheat_temp; ///< 1/16 degC.
-    U8  min_pwm;
+    U16  nominal_rpm;       ///< Nameplate speed, RPM, 500-20000.
+    U16  max_rpm;           ///< Maximum closed-loop speed, RPM, 500-20000.
+    U8   min_speed_percent; ///< Minimum running target speed, 0-100 percent of
+                            ///< max_rpm.
+    S16  target_temp;       ///< 1/16 degC.
+    S16  stop_temp;         ///< 1/16 degC.
+    S16  overheat_temp;     ///< 1/16 degC.
+    U8   min_pwm[5];         ///< Per-channel learned floor, 0-100 percent.
+    bool min_pwm_learned[5]; ///< Whether that channel's floor is learned.
 };
 
 /**
@@ -4538,7 +5776,7 @@ struct FaultState
 {
     FaultLevel sensor_ctrl;
     FaultLevel sensor_env;
-    FaultLevel fan[5]; ///< Per-channel; the aggregate is the maximum.
+    FanFault   fan[5]; ///< Per-channel; the aggregate level is the maximum.
     FaultLevel factory_test;
     bool       over_temperature;
     bool       undervoltage;
@@ -4579,6 +5817,241 @@ struct RamStats
     U32 heap_used;
     U32 heap_total;
     U32 stack_peak;
+};
+
+namespace fan_control
+{
+
+inline constexpr base::StringView LOG_MODULE_NAME =
+    "fan_control"; ///< Log module token.
+
+/**
+ * @brief Outcome class of one tested fan.
+ */
+enum class TestResult : U8
+{
+    Pass,     ///< Healthy fan.
+    Warning,  ///< Fan runs but is aging or degraded.
+    Severe,   ///< Fan damaged or unable to run.
+    Canceled, ///< Test stopped before this fan's result was committed.
+};
+
+/**
+ * @brief Detail token accompanying one test result.
+ */
+enum class TestDetail : U8
+{
+    Ok,           ///< Healthy result.
+    EarlyAging,   ///< 90% to below 95% of `nominal_rpm`.
+    Replace,      ///< 70% to below 90%, or severe below 70% or start only at 100%.
+    NoFg,         ///< No tach feedback appeared during the search.
+    Unstable,     ///< Speed did not settle within the test limit.
+    Undervoltage, ///< The test was aborted by undervoltage.
+    Canceled,     ///< The test was canceled or aborted by another protection.
+    OutOfRange,   ///< Full-speed RPM outside 100-20000 RPM.
+};
+
+/**
+ * @brief Events posted by the tester.
+ */
+enum class Event : U16
+{
+    FanTested, ///< One fan's result row is ready.
+    TestDone,  ///< All rows are posted and the test has restored the outputs.
+};
+
+/**
+ * @brief Called when one fan's test step commits a result.
+ *
+ * @note Runs in the consuming task's dispatch context with the watcher lock
+ * released; must not block (Section 1.3.1). A canceled or aborted fan reports
+ * `rpm` 0 and the `start_pwm` found so far or 0.
+ *
+ * @param[in] fan Fan number, 1 to 5.
+ * @param[in] result Outcome class of the fan.
+ * @param[in] detail Detail of the outcome.
+ * @param[in] rpm Stable measured speed, or 0 when none was obtained.
+ * @param[in] start_pwm First PWM duty that produced stable FG, or 0 when none.
+ */
+using FanTestedCallback =
+    base::EventCallback<U8, TestResult, TestDetail, U16, U8>;
+
+/**
+ * @brief Called when the whole test sequence has finished.
+ *
+ * @note Runs in the consuming task's dispatch context with the watcher lock
+ * released; must not block (Section 1.3.1). Posted after the last
+ * `FanTested` and after the tested channel's saved command has been restored
+ * or committed; `busy()` is false once it is posted.
+ */
+using TestDoneCallback = base::EventCallback<>;
+
+/**
+ * @brief Per-channel outcome of a global setter call.
+ */
+enum class FanSetStatus : U8
+{
+    Applied,     ///< The requested command took effect.
+    DefaultFull, ///< No detection data: a speed request was replaced by `Full`.
+    FaultFull,   ///< A severe fan fault forces `Full` over the request.
+    Off,         ///< A stop request took effect.
+};
+
+/**
+ * @brief Effective command and outcome for one channel.
+ */
+struct FanSetResult
+{
+    FanCommand   command; ///< Effective normalized command.
+    FanSetStatus status;  ///< Why that command resulted.
+};
+
+/**
+ * @brief Effective command and outcome for all five channels.
+ */
+struct FanSetResults
+{
+    FanSetResult fan[board::FAN_COUNT]; ///< One result per fan, F1 to F5.
+};
+
+/**
+ * @brief Service interface for asynchronous fan self-testing.
+ *
+ * @note Created by `init()` and handed to the controller through
+ * `get_tester()`; calls come from the `control` task, events are posted from
+ * the `fan` task. The last release retires the fan task and cuts the fans
+ * (Sections 1.5 and 1.7).
+ */
+class Tester : public base::IWatched<Event>
+{
+public:
+    /**
+     * @brief Creates the service object.
+     *
+     * @note Only `init()` calls it; consumers receive a copy through
+     * `get_tester()`.
+     */
+    Tester() noexcept;
+
+    /**
+     * @brief Releases the caller's reference.
+     *
+     * @note The last release posts the provider's `Released` event.
+     */
+    ~Tester() noexcept;
+
+    /**
+     * @brief Starts an asynchronous test of one fan.
+     *
+     * @note Returns immediately; completion arrives as `FanTested` and then
+     * `TestDone` on `*this`. The caller must keep the tester alive and
+     * dispatch until `TestDone`.
+     *
+     * @param[in] fan Fan number, 1 to 5.
+     *
+     * @return False when a test is already active or `fan` is out of range.
+     */
+    bool test_one(U8 fan) noexcept;
+
+    /**
+     * @brief Starts an asynchronous test of all five fans.
+     *
+     * @note Returns immediately; five `FanTested` rows arrive in fan order,
+     * then `TestDone`.
+     *
+     * @return False when a test is already active.
+     */
+    bool test_all() noexcept;
+
+    /**
+     * @brief Requests cancellation of the active test.
+     *
+     * @note The fan in progress reports a `Canceled` row with `rpm` 0, the
+     * saved commands are restored (Section 2.8.4), and `TestDone` follows.
+     *
+     * @return False when no test is active or cancellation is already pending.
+     */
+    bool cancel() noexcept;
+
+    /**
+     * @brief Reports whether a test sequence is active.
+     *
+     * @return True from an accepted `test_one`/`test_all` until `TestDone` is
+     * posted.
+     */
+    bool busy() const noexcept;
+};
+
+/**
+ * @brief Replaces the parameter values used by the fan layer.
+ *
+ * @note Controller context when the active set changes at boot, on a
+ * successful `update` or on factory defaults; not called for learned updates
+ * the fan layer makes itself. The copy is replaced atomically under a short
+ * critical section and takes effect on the next fan task step.
+ *
+ * @param[in] parameters Validated current parameter set; the fan layer keeps
+ * `nominal_rpm`, `max_rpm`, and the per-channel `min_pwm` and
+ * `min_pwm_learned`.
+ */
+void set_parameters(const Parameters& parameters) noexcept;
+
+/**
+ * @brief Stops all fans.
+ *
+ * @note Updates all five stored commands and wakes the `fan` task.
+ *
+ * @return Per-channel results for the new stored commands.
+ */
+FanSetResults set_stop() noexcept;
+
+/**
+ * @brief Requests the same closed-loop speed on all fans.
+ *
+ * @note Values above 100 are clamped to 100. Updates all five stored
+ * commands and wakes the `fan` task.
+ *
+ * @param[in] percent Target percentage of `max_rpm`, 0 to 100 after clamping.
+ *
+ * @return Per-channel results for the new stored commands.
+ */
+FanSetResults set_speed(U8 percent) noexcept;
+
+/**
+ * @brief Requests 100% PWM on all fans.
+ *
+ * @note Updates all five stored commands and wakes the `fan` task.
+ *
+ * @return Per-channel results for the new stored commands.
+ */
+FanSetResults set_full() noexcept;
+
+/**
+ * @brief Returns the tester interface.
+ *
+ * @note Task context only; `init()` has created it.
+ *
+ * @return A copy of the tester interface.
+ */
+base::SharedPtr<Tester> get_tester() noexcept;
+
+/**
+ * @brief Initializes the fan channels and creates the tester.
+ *
+ * @note Init phase only; opens EN, PWM handover and FG resources, registers
+ * the fan task and the FG edge interrupts.
+ */
+void init() noexcept;
+
+} // namespace fan_control
+
+/**
+ * @brief Maps `fan_control::Event::FanTested` to its callback type.
+ */
+template <>
+struct base::EventCallbackRegister<fan_control::Event::FanTested>
+{
+    using type = fan_control::FanTestedCallback; ///< Fan result callback.
 };
 ```
 
@@ -4724,22 +6197,23 @@ Type classification uses `base`'s own freestanding subset of `<type_traits>`,
 in `namespace base`, not the library header and not reflection. The subset
 follows the project naming instead of the standard spellings: the predicates
 are UpperCamelCase concepts (`IsSame`, `IsIntegral`, `IsPointer`,
-`IsNullPointer`, `IsVoid`, `IsObject`, `IsFunction`, `IsArray`, `IsEnum` and
-`IsConvertible`) and the transforms are UpperCamelCase alias templates
-(`RemoveCv`, `RemoveReference`, `RemoveCvref` and `Conditional`), with no `_v`
-or `_t` suffix, plus the class template `TypeIdentity<T>`, whose nested
-`Type` names `T` unchanged and makes a template argument non-deduced; the
-`requires` clauses of the formatter and of the two `add` overloads are
+`IsNullPointer`, `IsVoid`, `IsObject`, `IsFunction`, `IsArray`, `IsEnum`,
+`IsConvertible` and `IsTriviallyCopyable`) and the transforms are
+UpperCamelCase alias templates (`RemoveCv`, `RemoveReference`, `RemoveCvref`
+and `Conditional`), with no `_v` or `_t` suffix, plus the class template
+`TypeIdentity<T>`, whose nested `Type` names `T` unchanged and makes a
+template argument non-deduced; the `requires` clauses of the formatter, the
+`EventCallback` argument pack, `MatchesEventCallback` and `Watcher::add` are
 written over these names. One constraint judges a callable instead of a
 type, because GCC provides no builtin for it: `CallableWith<F, A...>` holds
 when an `F` can be called with `A...`, and it is written as a
 requires-expression. A trait the compiler implements as a builtin is taken
 from it directly (`__is_same`, `__is_pointer`, `__is_object`,
 `__is_function`, `__is_array`, `__is_enum`, `__is_convertible`,
-`__remove_cv`, `__remove_reference` and `__remove_cvref`); the others are
-explicit specializations written the way libstdc++ writes them, without
-including it. No libstdc++ header enters the build and `-freflection` stays
-off.
+`__is_trivially_copyable`, `__remove_cv`, `__remove_reference` and
+`__remove_cvref`); the others are explicit specializations written the way
+libstdc++ writes them, without including it. No libstdc++ header enters the
+build and `-freflection` stays off.
 
 Enumerations are formatted through a function call, not reflection. An
 enumeration that is passed to `format` has
@@ -4770,9 +6244,12 @@ no function pointer, no allocation and no runtime recursion. The price is
 code, not data: each argument type combination instantiates its own
 conversion code.
 
-`base::Writer<Backend>` is a non-owning text sink over a `LinearBuffer` or
-a `RingBuffer`, and it keeps no position of its own, because the backend's
-append point is the position (`data_size` or the write cursor). `write`
+`base::Writer<Backend>` is a non-owning text sink over any byte backend with
+`write(Byte)` and `write(Span<const Byte>)` overloads: `LinearBuffer`,
+`RingBuffer`, or a bounded module-private sink such as the `log` message and
+row sinks wrapped around its workspace `LinearBuffer`s. It keeps no position
+of its own, because the backend's append point is the position (`data_size` or
+the write cursor). `write`
 appends raw bytes for output that is not formatted, such as quoted and
 escaped echo text; `format` appends one validated format expansion.
 Neither buffer type formats: the `Writer` is the only formatting front end
@@ -4799,16 +6276,22 @@ and fixed-layout records keep their own storage.
 
 Interfaces:
 
-- `fan_control::set_command(FanCommand)` is the only normal control input.
-  The fan layer handles per-fan loops and ramps.
-- `fan_control::get_telemetry()` returns a snapshot for the console.
-- `base::SharedPtr<IFan> fan_control::get_fan(U32 index)` returns a
-  copy of the module-private interface pointer created in `init`; every
-  operation of the channel is a member of `IFan`. `control` holds its
-  copies for the lifetime of its task, so the `fan` task retires only
-  after `control` has exited, and it cuts the five channels at that point
-  (Section 1.5). Every task-serviced module follows the same pattern, for
-  example the `one_wire::Bus` copies handed out by `one_wire::get_bus`.
+- `fan_control::set_stop()`, `set_speed(percent)` and `set_full()` are the
+  only normal command inputs; each updates all five stored commands and
+  returns the per-channel effective commands and setting statuses.
+  `fan_control::set_parameters(parameters)` applies the active parameter copy
+  after boot, a successful `update` or factory defaults. The fan
+  task handles every channel loop, the bottom-layer anti-inrush staircase and
+  the output state machine (Section 2.7).
+- `base::SharedPtr<fan_control::Tester> fan_control::get_tester()` returns a
+  copy of the module-private interface pointer created in `init`. The
+  `control` task obtains it when its task begins and keeps the copy for its
+  lifetime; `test_one`, `test_all`, `cancel` and `busy` operate
+  asynchronously and results arrive as `FanTested`/`TestDone` events. The
+  `fan` task retires only after `control` has exited, and it cuts the five
+  channels at that point (Section 1.5). Every task-serviced module follows
+  the same `SharedPtr` getter pattern, for example the `one_wire::Bus` copies
+  handed out by `one_wire::get_bus`.
 - `controller::get_status()` returns a published snapshot for the consoles.
 - `flashrom::init(base_address, size)` runs once at startup, sets
   `FMC_WSEN.BPEN`, creates the reader and leaves the FMC locked (Section
@@ -4819,28 +6302,41 @@ Interfaces:
   the FMC unlocked for its lifetime, relocks at destruction and reports each
   erase and program in its returned `Status`. The calls block until the
   operation completes and post no event.
-- `recorder::load(Parameters&)` and `recorder::save(const Parameters&)`
-  perform the persistent operations. `recorder::is_busy()` reports an active
-  recorder write.
-- The `control` task creates one `sensors::Cycle` per group when it begins,
-  hands each the task's watcher so it registers its own `one_wire`
-  completion callbacks, advances each cycle from those callbacks and the
-  conversion deadline, and receives every completed cycle as a `ReadingDone`
-  event whose payload carries an `F32` value and a status (Section 2.5.3).
+- `recorder::load(Parameters&)`, `recorder::set(const Parameters&)` and
+  `recorder::save()` operate on the recorder RAM parameter image: the first
+  `load` after boot recovers the newest valid flash record into the image, and
+  later `load` calls copy the image without flash access; `set` replaces the
+  image without accessing flash; `save` writes it as one record with read-back
+  verification. The controller and `fan_control` call `load` and `set`; only
+  the console calls `save`. The controller supplies the fan layer's runtime
+  copy with `fan_control::set_parameters`. `recorder::is_busy()` reports an
+  active recorder write.
+- The `control` task creates one `sensors::TemperatureReader` per group when
+  it begins, hands each the task's watcher so it registers its own `one_wire`
+  completion callbacks and one-shot conversion deadline watches, and receives
+  every completed cycle as a `ReadingDone` event whose callback takes an
+  `F32` value and a `SensorGroupStatus` as direct arguments (Section 2.5.3).
 - `base::Watcher` is the only task-wait primitive; a service posts through
-  `IWatched<Event>`, a value with data declares its payload through an
-  `EventPayloadRegister` specialization, and a task registers any callable
-  that matches - in practice a lambda capturing its state - with
-  `add<Event>()` and dispatches the functors one per call. `dispatch()`
-  parks the task through the `WaitPort` implementation in `schedule`
-  (Section 1.3.2); `wait_for(base::chrono::Milliseconds)` and
+  `IWatched<Event>`, an event with data specializes
+  `EventCallbackRegister` with the callback alias declared beside it, and a
+  task registers any callable that matches - in practice a lambda capturing
+  its state - with `add<Event>()` and dispatches the type-erased
+  `EventCallback<Args...>` functors one per call. A timed callback
+  is a one-shot deadline watch registered with
+  `add_deadline(base::chrono::TimePoint<base::chrono::Milliseconds>,
+  callable)`: when the deadline passes its entry becomes pending and the next
+  `dispatch()` runs it, and an armed deadline is part of the wake limit
+  `wait()` parks with. `wait()` parks the task through the `WaitPort`
+  implementation in `schedule` until an entry is pending (Section 1.3.2),
+  `dispatch()` runs one pending callback and never waits, and
+  `wait_for(base::chrono::Milliseconds)` and
   `wait_until(base::chrono::TimePoint<base::chrono::Milliseconds>)` bound
   the wait and return `WaitResult::Event` or `WaitResult::Timeout` without
   consuming an entry on timeout. The wait types are `base::chrono` value
   types, so `base` carries a deadline without calling or naming the clock;
-  the wrapped-difference rule lives in the point type. Only I/O with latency
-  participates; register-level calls return their result immediately. There
-  are no coroutines and no `std::function`.
+  the wrapped-difference rule lives in the point type. Only operations with
+  latency and deadline watches participate; register-level calls return their
+  result immediately. There are no coroutines and no `std::function`.
 - `clock::init()` programs and starts SysTick, the 64-bit tick counter and
   the TIMER14 microsecond time base at 1 MHz;
   `clock::SteadyClock::now()` returns the counter coherently in every
@@ -4919,9 +6415,8 @@ Interfaces:
   `SYSRESETREQ`. Boot reports it as `fault` with the recorded status
   (Section 1.4.1).
 - `platform::reset_info()` returns the startup `ResetInfo` once; the
-  `controller` publishes its cause in `status` and writes it to the boot log
-  entry. A `ResetCause::Fault` carries the retained `CFSR`, `HFSR` and stacked
-  PC (Section 1.4.1).
+  `controller` publishes its cause in `status`. A `ResetCause::Fault` carries
+  the retained `CFSR`, `HFSR` and stacked PC (Section 1.4.1).
 - `extern "C" [[noreturn]] void platform::start()` is the power-on entry. No
   module calls it: the reset vector points at it by name, and its body is the
   startup assembly `source/platform/start.S`. It hands `main` the idle stack,
@@ -4930,11 +6425,30 @@ Interfaces:
   task at `schedule::init()` and ends in `schedule::idle_task()`. Only a
   normal shutdown returns `main` from the idle loop; it then runs the global
   destructors and the terminal `platform::reboot()`.
-- `log::write(LogLevel, LogModule, const char*)` and the bounded
-  `log::writef(...)` formatter append one entry in the caller's task context;
-  `log::snapshot(...)` copies the retained entries at or above a level, oldest
-  first, for the console (Section 2.17). The ring is volatile and outside the
-  `SystemStatus` snapshot.
+- `log::init()` reserves the fixed message and row
+  `base::LinearBuffer`s once at startup; `log::write(LogLevel,
+  base::StringView, base::StringView)`, `log::writef(...)`,
+  `log::register_device(...)` and the RAII
+  `log::DeviceHandle` stamp, format and forward complete CSV rows to
+  registered line devices in the caller's task context, using one fixed
+  module-private entry/row workspace under one bounded interrupt-mask
+  critical section; with no matching device the row is dropped without
+  formatting (Section 2.17). `module` is the source namespace's
+  `LOG_MODULE_NAME` `base::StringView`. The module keeps no ring, cache or
+  history and is outside the `SystemStatus` snapshot; only its device table,
+  sequence counter and fixed workspace are volatile state and its workspace
+  buffers are allocated only in `log::init()`.
+- `error_status::set(ErrorType, ErrorLevel, ErrorDevice)`,
+  `error_status::clear(ErrorType, ErrorDevice)`,
+  `error_status::clear_all()` and
+  `error_status::snapshot(ErrorEntry* out, U8 max)` update and copy the active
+  condition table; `error_status::render(const ErrorEntry&)` returns the
+  `ErrorRow` wire fields of one entry (Section 2.18). `set` inserts or
+  replaces the entry for one type and device and returns false when the table
+  is full; `snapshot` returns the copied count in slot order; `render` returns
+  views into static literals. The console owns the snapshot buffer, sized
+  `ERROR_CAPACITY`, and frames the header, CSV rows and CRC. The table is
+  volatile and outside the `SystemStatus` snapshot; it holds no history.
 
 ---
 
@@ -4963,10 +6477,13 @@ Interfaces:
 | Running FG loss | `max(1 s, 5 * last period)` | P |
 | Self-test stability | 1 s change <2% `nominal_rpm`, hold 2 s | C |
 | Self-test no-stability limit at 100% | 30 s | C |
-| Self-test classification | >=95% pass; 90% to <95% early aging warning; 70% to <90% replace warning; <70% severe, of `nominal_rpm` | C |
+| Self-test classification | Full-speed RPM within 100-20000 inclusive; >=95% pass; 90% to <95% early aging warning; 70% to <90% replace warning; <70% severe, of `nominal_rpm` | C |
 | Runtime under-speed stability | 2% of `max_rpm` peak-to-peak over 10 s | C |
-| Restart hysteresis | `min_pwm + 5` percentage points | C |
-| Anti-inrush step | 5%, settle or 2 s, FG-adaptive | P |
+| Effective start floor | Per channel, its learned `min_pwm[i]` when `min_pwm_learned[i]`, otherwise `FAN_DEFAULT_START_PWM` 50%; the outer loop uses the highest channel floor | P |
+| Minimum running speed | Shared `min_speed_percent`, 0-100 percent of `max_rpm`, default 0; while modulating, the lower limit is the higher of the effective start floor and `min_speed_percent` | C |
+| Anti-inrush FG-less default | 1 percentage point per second per fan (10 points in 10 s), fixed-time, applied to every upward change on all five channels including bad-FG and self-test paths | C |
+| Anti-inrush FG-feedback adaptation | Step size and interval adapted at runtime from measured FG response for every FG-valid upward path including `Full` and self-test; no fixed step, interval or per-mode profile; adaptive response law, its stability/aggressiveness parameters, response thresholds and fallback window are tuning parameters | P |
+| F4 sample sanity | Reject delta above 100 counts per 100 ms sample (20000 RPM is about 67); discard sample and reset counter reference | C |
 | Power-on gate | 600 ms proposed; may be shorter | P |
 | Undervoltage recovery gate | `T_charge` + 500 ms, about 600 ms | C |
 | Flash page erase + program | about 322 ms | P |
@@ -4978,7 +6495,8 @@ Interfaces:
 | CPU fault reaction | `BKPT` halt with a debugger attached; immediate `SYSRESETREQ` reset otherwise; no task involvement | C |
 | Watchdog | estimated during implementation | O |
 | Recorder region | last 16 KB | P |
-| Log ring | 16 x 64 B = 1 KB in static RAM, plus a 1 KB console snapshot; volatile; capacity follows the RAM budget | P |
+| Log state | device registration table, 32-bit sequence counter and fixed workspace holding two `base::LinearBuffer`s: 512 B message and 1088 B row allocated once by `log::init()`, 1,600 B of heap plus under 100 B of static state; no ring, cache, per-call allocation or per-call stack row buffer; volatile; follows the RAM budget | P |
+| Error status table | 16 x 3 B = 48 B in static RAM, plus a 48 B console snapshot; volatile; capacity follows the RAM budget | P |
 | UART port objects | 32 B DMA staging window and a 256 B RX `base::RingBuffer` per port, 288 B each, 576 B of heap while both ports are alive; one `base::LinearBuffer` line per port, about 224 B, allocated with the port and reused for every line | P |
 
 Flash and SRAM budgets are not frozen. The implementation must produce a map
@@ -4998,26 +6516,27 @@ dynamic allocation is allowed in the control path.
 | OI-01 | Recorder geometry: cluster/block/record sizes and region | Derive from the frozen record layout; the 1 KB / 64 B / 48 B values are examples only | Freeze with the record layout |
 | OI-04 | All clusters invalid after corruption | Use build defaults and report a storage warning | Decide warning vs severe |
 | OI-07 | First-build RPM values | 10/27/35 degC accepted; `nominal_rpm` comes from the fan nameplate; `max_rpm` defaults to `nominal_rpm`; both ranges are 500-20000 RPM | Confirm the nameplate RPM for the build |
-| OI-13 | Self-test tolerances and ramp tune | Pass >=95% of `nominal_rpm`; 90% to <95% early aging, 70% to <90% replace, <70% severe; 30 s no-stability limit; search back-off and ramp intervals need bench data | Bench tuning |
+| OI-13 | Self-test tolerances and ramp tune | Full-speed RPM must be within 100-20000 inclusive; 90% to <95% early aging, 70% to <90% replace, <70% severe, start only at 100% severe `replace`; 30 s no-stability limit; search start at 5% or `max(5, min_pwm[i] - 10)` using that channel's learned value; back-off and runtime FG-adaptive response parameters need bench data | Bench tuning |
 | OI-14 | Adaptive loop gains and acceptance | 30 s control period; gain scheduling + oscillation detector; the steady-state acceptance metric is requirements Section 4.2 | Tune the gains and the settling time |
 | OI-15 | ENV aggressiveness formula | `clamp(1 + max(0, T_env - target)/10, 1, 2)` | Bench tuning |
 | OI-16 | Runtime under-speed window | 2% of `max_rpm` peak-to-peak over 10 s, no fixed timeout; warning <95% of target, severe <70% of target (`Full` uses `nominal_rpm`); with `max_rpm` up to 20000 the absolute window reaches 400 RPM, so a low target may need a tighter or target-relative window; consider a long safety cap if a fan never stabilizes | Bench tuning |
 | OI-17 | Watchdog timeout and feed policy | Estimate during implementation; `fault` task with check-ins | Implementation estimate |
 | OI-19 | Stack sizes and heap budget | Measure from map, `ram_stack_peak` and stack usage; CMake substitutes the values into the generated linker script | After first build |
-| OI-21 | Low-voltage response target | 1 ms from PA15 edge to EN high with the flash idle, and at the end of the running FMC operation (322 ms worst case) during a flash erase or program; the test also measures the freeze duration and confirms that TIMER14 keeps counting while the core is frozen, which the FG discard rule of Section 2.6 requires | Verify on board |
+| OI-21 | Low-voltage response target | 1 ms from PA15 edge to EN high with the flash idle, and at the end of the running FMC operation (322 ms worst case) during a flash erase or program; the test also measures the freeze duration and confirms that TIMER14 keeps counting while the core is frozen, which the FG discard rule of Section 2.6 requires; confirm the F4 100-counts-per-100-ms sample bound and reference reset across a freeze | Verify on board |
 | OI-22 | AFC1524DG current rating | Verify the current rating on the actual fan label/datasheet | Hardware check |
 | OI-30 | Cold power-on gate | 600 ms is proposed at power-on; confirm whether a cold start should use the same gate or a shorter confirmation | Confirm |
-| OI-32 | Factory fan test thresholds and timing | 100% PWM for up to 10 s until FG and stable RPM; 50% step; EN-off FG stop within 1 s; pass needs >=70% of `nominal_rpm` and a measurable RPM drop at 50% | Bench tuning |
+| OI-32 | Factory fan test thresholds and timing | Drive 100% through the bottom-layer scheduler for up to 10 s until FG and stable RPM; full-speed RPM within 100-20000 inclusive and >=70% of `nominal_rpm`; 50% step with measurable RPM drop; EN-off FG stop within 1 s | Bench tuning |
 | OI-33 | Factory recorder end state | The test formats the recorder and writes no parameter record; a completed format leaves it empty, while an abort during format may leave it partially formatted. The next boot uses build defaults | Confirm |
 | OI-34 | Factory prompt and abort behavior | `test factory` starts and returns; `status` exposes `factory_step` and `factory_prompt`; each question is printed on the control console; the UART test string goes to the other console; the bare `yes`/`no` tokens answer the current prompt; `abort` or Ctrl-C aborts; the `control` task checks in with the watchdog while waiting for the host | Confirm |
-| OI-35 | Single-channel `test fan` side effects | Updates only the tested channel's fan fault (clears on pass, sets on warning/severe) and never `min_pwm`; other channels keep their faults | Confirm |
-| OI-36 | Blocking `test fan` lock scope | The issuing console blocks and holds the write lock for the whole test; the other console may only read and may cancel with Ctrl-C; one row is emitted per completed fan | Confirm |
 | OI-37 | Console protocol schema stability | Protocol version starts at 1; adding `status` keys or CSV columns is backward compatible; removing or renaming a key or changing a CRC rule requires a version bump | Confirm |
 | OI-38 | 1-wire bit timing under preemption | TIMER16 1 MHz polling with BASEPRI-raising critical sections of at most 100 us that leave the priority-0 EXTI unmasked; verify every slot constant, the stretched edges and the PA15 latency with a logic analyzer | Bench test |
-| OI-39 | Per-fan PWM loop gains and deadband | PI with feedforward; hold inside 0.5% of the target or 5 RPM with exit at 1.0% or 10 RPM; whole-percent duty steps; F4 holds with a 30 RPM floor and exits at 60 RPM because its 1 s count window quantizes to 30 RPM | Bench tuning |
+| OI-39 | Per-fan PWM loop gains and deadband | PI with feedforward; bumpless handoff on starting or leaving `Full`; freeze integrator while an upward staircase step is pending; use applied duty for anti-windup and deadband; hold inside 0.5% of the target or 5 RPM with exit at 1.0% or 10 RPM; whole-percent duty steps; F4 holds with a 30 RPM floor and exits at 60 RPM because its 1 s count window quantizes to 30 RPM; tune gains and oscillation detector | Bench tuning |
 | OI-41 | Uptime across an FMC stall | Accepted: the tick count pauses while the core is frozen and resumes at completion, so deadlines expire late, never early; the bench check only confirms the pause equals the measured page erase/program duration across a recorder write | Board test |
 | OI-42 | Interrupt table and shared-vector bring-up | Confirm on the first board that the `VTOR` switch reaches the SRAM table, that a dedicated vector and the shared IRQ7 dispatch (PA15 checked first) enter the registered handlers, and that a duplicate registration triggers the fatal trap | Bring-up check |
 | OI-43 | Sensor cycle timing and retry behavior | Measure a complete three-device cycle (search, `Convert T`, the 750 ms wait, six scratchpad transactions) and confirm the ~990 ms duration, then exercise the immediate retry, the per-ROM-ID failure counter, a device removed and reinserted and the filter across a failed cycle | Bench test |
+| OI-44 | Anti-inrush adaptive scheduler and floor defaults | Fixed FG-less default of 1 percentage point per second per fan (10 points in 10 s) and `FAN_DEFAULT_START_PWM` 50%; runtime FG-adaptive adaptation applies to every FG-valid upward path including emergency `Full` and single-channel or all-channel self-test, with no fixed per-mode profile; tune the adaptive response law, its stability/aggressiveness parameters, response thresholds and fallback window; verify the FG-less staircase on every upward path | Bench tuning |
+| OI-45 | Factory fan test channel control | The factory fan step needs per-channel 100%, 50% and EN-off FG-stop commands through the bottom-layer scheduler, while the current `Tester` exposes only `test_one`/`test_all` and global setters; define the controller/factory-to-`fan_control` path during the controller and factory review, keeping `fan_control` the only writer of fan GPIOs | Resolve in controller/factory review |
+| OI-46 | Acoustic minimum running speed | `min_speed_percent` defaults to 0 and can only raise the shared lower limit above the learned start floors; where a fan model has audible low-duty noise, choose a nonzero value from a bench duty/noise sweep | Bench tuning |
 
 ---
 
@@ -5112,12 +6631,32 @@ dynamic allocation is allowed in the control path.
 | 0.85 | 2026-12-14 | Apply the follow-up `sensors` review answers: the console may use single-precision floating point for output as directed, because it has to print the values - the `firmware/source/console/` files that format numeric output join `FLOAT_ALLOWED_SOURCES`, the console converts the integer status snapshots to `F32` degC locally, and no float is stored in shared state or crosses a task boundary (Sections 1.2.1 and 5, requirements NFR-013); the chain case (two consistent pairs) is confirmed as answered (`3A`: use the common median device and report `Warning`), which closes OI-28 and leaves only the console-copy rounding as a proposal in Section 2.5.3; the sensor cycle period moves out of the sensor module into the `control` module review as directed - Section 2.5.1 now states that the module owns no timer or period, one cycle takes about 990 ms, and the `controller` module decides when a cycle starts (Section 2.9), so Section 3.3 returns `Publish` to `Idle`, the factory step keeps waiting for the next completed cycle, and OI-43 measures the cycle duration without the pace; update Sections 1.2.1, 1.5, 2.5.1, 2.5.3, 3.3, 5, 6 and `docs/requirements.md` NFR-013 |
 | 0.86 | 2026-12-14 | Give `sensors` an asynchronous interface as directed: each completed cycle posts `Event::ReadingDone` through `base::IWatched<Event>` with a five-byte `Reading` payload (the filtered `F32` degC value, NaN when the cycle published no value, and the consensus status), the `ReadingCallback` alias and constructor parameter are removed, `Cycle` inherits `IWatched<Event>`, and `base::EventCallbackRegister<sensors::Event::ReadingDone>` declares `void (*)(sensors::Reading)`; the control watcher registers once with `add<Event::ReadingDone>(*cycle, ...)`, so the reading arrives like every other service completion; state that the cycle owns no task and no watcher and that the control code binds it to its own watcher in both directions (it registers `ReadingDone` on the cycle and forwards each bus's `one_wire` completions into the matching cycle), with the handles dropped before the cycles are destroyed; update Sections 1.2.1, 2.5, 2.9.1, 3.3 and 5 |
 | 0.87 | 2026-12-14 | Replace the function-pointer callback model with functors as directed, so a callback carries its state in its captures and needs no reserved parameter: `base::EventPayloadRegister<Event>` maps an event value to its payload (`EventPayload` is `void` when the value carries none), the two `add<Event>()` overloads accept any callable that matches the payload and are constrained by the new `base::CallableWith<F, A...>` concept, and the watch entry stores the functor in one `base` allocator block with an invoke thunk, so `add` allocates once and dispatch never; the sensor `Cycle` constructor takes the task's watcher and registers its four `one_wire` completion callbacks as lambdas capturing `this`, which removes the controller-side forwarding and the group payload; the `EventCallbackRegister`/`EventCallback` pair, `FunctionResult` and `IsVoidFunctionPointer` are removed; update Sections 1.3.1, 1.3.2, 2.4, 2.5 and 4 |
+| 0.88 | 2026-12-15 | Separate waiting from dispatch as directed: `Watcher::wait()` blocks until an entry is pending and `dispatch()` runs one pending callback without waiting - the check-and-park moves from `dispatch()` into `wait()`, which runs no callback and consumes no entry, and `dispatch()` returns at once when nothing is pending; the task loop becomes `wait()` then `dispatch()`, an unbounded wait is `wait()` and a timed-out wait leaves later events for the next `wait()` or `dispatch()`; update Sections 1.1, 1.3.1, 1.3.2, 1.6 and 4 |
+| 0.89 | 2026-12-15 | Rename `sensors::Cycle` to `sensors::TemperatureReader` as directed, so the class name states that it reads temperature instead of reading like the measurement cycle it runs; the class listing, its constructor, the prose and the interface summary in Sections 2.5, 3.3 and 4 are updated, while "cycle" remains the name of the measurement cycle |
+| 0.90 | 2026-12-15 | Move the sensor conversion wait behind a watcher deadline callback as directed: `Watcher::add_deadline(TimePoint<Milliseconds>, callable)` registers a one-shot nullary callback carrying the same `WatchHandle` as an event subscription; an expired deadline joins the pending list in deadline order, wakes `wait()` and the bounded waits through the scheduler's sleeper list, and runs from `dispatch()` in the owning task; each `TemperatureReader` keeps the task watcher reference and arms its 750 ms deadline from the `Convert T` `WriteDone` callback, starting that group's scratchpad reads from the deadline callback, so `on_conversion_done()`, `waiting_conversion()` and `conversion_deadline()` leave the public interface and the control task only calls `start()` and dispatches `ReadingDone`; update Sections 1.1, 1.3, 1.3.1, 1.3.2, 1.5, 1.6, 2.5, 2.5.1, 2.5.3, 3.3 and 4 |
+| 0.91 | 2026-12-15 | Rename `sensors::TemperatureReader::start()` to `read()` as directed, so the call names the reading it starts; update the class listing and the prose and state table of Sections 2.5, 2.5.1, 2.5.3 and 3.3 |
+| 0.92 | 2026-12-15 | Apply the `fan_control` review answers: replace event payload structs with move-only `base::EventCallback<Args...>` direct argument packs and `EventCallbackRegister`; add global `FanMode`/`FanFaultReason`/`FanFault`, `min_pwm_learned`, and the `fan_control` setter plus asynchronous `Tester` interface; remove the `min_pwm + 5` restart threshold and use the learned floor or the 50% default; move every upward PWM change in every mode through one bottom-layer anti-inrush scheduler with FG-adaptive or fixed-time staircase; specify PI handoff, FG ISR four-period ring, F4 count-only sampling with the 100-count sanity bound, full-speed 100-20000 RPM validation, cancel/abort commit and restore rules, and tested-channel-only self-test override; make the power-on self-test asynchronous from the started tasks and update console/status/Appendix A, budget, open issues and interfaces accordingly |
+| 0.93 | 2026-12-15 | Set the anti-inrush default when FG is unavailable, invalid or unresponsive to 1 percentage point per second per fan (10 points over 10 s), independent of the active channel count and phased in round-robin order, replacing the 5%-per-turn and 2 s staircase; when FG is valid, the scheduler chooses the upward step and interval from measured FG feedback with the 1%-per-second staircase as fallback; apply the same default to self-test search/ramp and upward restore, record the first applied stable FG duty at 1-point resolution, and update Sections 2.7.2-2.7.5, 2.8.2, 2.8.3, 3.4, 5 and 6 (OI-13, OI-44) |
+| 0.94 | 2026-12-15 | Apply the `fan_control` review directives: make FG-valid acceleration runtime FG-adaptive on every upward path including self-test, with no fixed step/interval table or per-mode profile; unify single-channel and all-channel self-tests so each tested channel is detached from speed control, has its fault cleared, runs the same test procedure, and on completion adjusts control parameters (`min_pwm`/`min_pwm_learned`) and determines its new fault; cancel or abort restores the in-progress pre-test fault; remove the resolved single-channel side-effect OI-35 and update Sections 1.8, 2.3.5, 2.7.4, 2.7.5, 2.8, 2.13.8, 3.4, 3.5, 5 and 6 |
+| 0.95 | 2026-12-15 | Apply the `fan_control` review directives: store learned start floors per fan (`min_pwm[i]`, `min_pwm_learned[i]`, console `fan1_min_pwm` to `fan5_min_pwm` and `fan1_min_pwm_learned` to `fan5_min_pwm_learned`), learn each completed channel independently, update the 48 B record layout, outer-loop floor, parameter manager, status, Appendix A and requirements; remove OI-36 because the console write lock belongs to the console module, not `fan_control` |
+| 0.96 | 2026-12-15 | Confirm the outer-loop floor rule as directed: raise the shared command's lower limit to the highest of the five per-channel effective start floors, so a higher-floor channel raises the shared floor for all fans; no other behavior change |
+| 0.97 | 2026-12-15 | Add the shared `min_speed_percent` user parameter as directed: 0-100 percent of `max_rpm`, default 0, staged and persisted in the record; while modulating the outer loop's running floor is the higher of the effective start floor and `min_speed_percent`; update console commands, status, record layout, parameter manager, factory defaults, budget, open issues and requirements |
+| 0.98 | 2026-12-15 | Add batched recorder parameter access as directed: `recorder::load` fills the recorder RAM image, `recorder::set` replaces that image without touching flash, and `recorder::save` writes it as one record and reverts the image on failure; `update` and self-test end commit through one `set`/`save` sequence instead of writing per field or completed row; the controller snapshot stays the runtime parameter source; update Sections 2.13.8, 2.14 and 5 and `docs/requirements.md` FR-022 |
+| 0.99 | 2026-12-15 | Make the console the sole trigger of `recorder::save` as directed: the controller calls only `load` and `set`, `update` lets the console save once after the controller prepares the candidate image and publishes only after save succeeds, and self-test end lets the console save once when the controller reports the threshold met; no other module calls `save`; update Sections 2.3.4, 2.13.8, 2.14 and 5 and `docs/requirements.md` FR-022 |
+| 1.00 | 2026-12-15 | Make the recorder RAM parameter image the shared current parameter set as directed: `recorder::load` copies the image (the first boot call performs flash recovery), `fan_control` also loads parameters and updates its learned `min_pwm`/`min_pwm_learned` fields through `recorder::set`, the controller reloads and republishes its snapshot after each learned row, and only the console calls `save`; add the `recorder` dependency to `fan_control` and update Sections 1.6, 2.7.1, 2.8.3, 2.13.8, 2.14, 5 and `docs/requirements.md` FR-022 |
+| 1.01 | 2026-12-15 | Add the fan layer's own parameter setter as directed: `fan_control::set_parameters` atomically replaces the fan task's runtime copy of `nominal_rpm`, `max_rpm`, `min_pwm` and `min_pwm_learned`; the controller calls it after boot load, a successful `update` save and factory defaults, while a self-test learned row updates both the recorder image and the runtime copy in place; update Sections 1.6, 2.7.1, 2.8.3, 2.13.8, 2.14, 2.15, 5 and `docs/requirements.md` FR-022 |
+| 1.02 | 2026-12-15 | Split active conditions from log history as directed: add the taskless `error_status` module holding a fixed table of current warnings, protections and faults, with owning modules publishing and clearing entries and the console reading a snapshot for `errors`; keep `log` as volatile history only, with no calls between the two; update Sections 1.1, 1.5, 1.6, 2.3.3, 2.3.7, 2.15, 2.17, 2.18, 4, 5 and `docs/requirements.md` FR-027, FR-042, NFR-017 and acceptance tests |
+| 1.03 | 2026-12-15 | Move the `errors` command into the `error_status` module as directed: `error_status` owns the command body's schema, field tokens, fixed messages and row rendering through `ErrorEntry` and `ErrorRow`, with `render` returning static text views; move the detailed command body from Section 2.3.7 to Section 2.18 and leave the console only parsing, snapshots, CSV rows, framing and CRC; update Sections 1.1, 1.5, 1.6, 2.3.3, 2.3.7, 2.18, 4, Appendix A and `docs/requirements.md` FR-027 |
+| 1.04 | 2026-12-15 | Apply the `log` review answers: remove the RAM ring, cache and snapshot and forward complete CSV rows live to registered line devices (`log::Device`, `log::register_device`, move-only RAII `log::DeviceHandle`, multiple registrations up to `LOG_DEVICE_CAPACITY`, console-supplied device and notification); use `base::StringView` and the `base::Writer`/`FormatString` facility instead of `char*` and the custom printf subset; keep transient `LogEntry` and the 32-bit sequence consumed by every call; raise the single-line text cap from 47 bytes to `LOG_TEXT_CAPACITY` 512 bytes with truncation and CR/LF/NUL replacement, and set `LOG_LINE_CAPACITY` to 1088 bytes for worst-case quoting; remove the `boot` log entry and `Boot` token, add no `led` tag, and leave log and `led` unrelated; update Sections 1.1, 1.5, 1.6, 1.7, 2.1, 2.3.1, 2.3.3, 2.3.7, 2.17, 2.18, 4, 5, Appendix A and `docs/requirements.md` FR-027, FR-035, FR-042, NFR-015 and acceptance tests |
+| 1.05 | 2026-12-15 | Move log formatting from per-call stack buffers to one fixed module-private entry/row workspace under one bounded critical section at the priority-2 `BASEPRI` threshold, keeping PA15 and SysTick live; update Sections 1.3, 1.5, 1.6, 2.17, 4, 5 and `docs/requirements.md` FR-042, NFR-015 |
+| 1.06 | 2026-12-15 | Apply the `log` interface directives: replace the central `LogModule` enum and fixed token list with per-namespace `inline constexpr base::StringView LOG_MODULE_NAME` constants carrying the namespace names (`controller`, `fan_control`, `sensors`, `console`, `recorder`), and make `LogEntry::text` a `base::LinearBuffer` with capacity `LOG_TEXT_CAPACITY` and a used length with no terminator; add one-shot `log::init()` to reserve the fixed workspace buffers once at startup and bounded module-private sinks that sanitize and truncate at capacity; update Sections 1.7, 2.3.7, 2.17, 4, 5, Appendix A and `docs/requirements.md` FR-042, NFR-015 and the log-command acceptance test |
 
 ---
 
 ## Appendix A. Console command reference
 
-Section 2.3 is the normative definition. The table lists the fifteen
+Sections 2.3 and the module sections it references are the normative
+definition. The table lists the fifteen
 commands, their usage and the success body shape; the fenced blocks after it
 are complete framed exchanges. Every response uses CRLF and a terminating
 blank line; every other line, the column-name row included, ends with
@@ -5134,20 +6673,26 @@ human form for terminal use; host software uses the checksummed form.
 | `discard` | `discard {NAME\|all}` | Header only; a named discard with no staged value adds one `message` row |
 | `reset` | `reset {all\|NAME}` | Header only |
 | `update` | `update` | Header only |
-| `test fan` | `test fan {1\|2\|3\|4\|5\|all}` | `fan,result,detail,rpm,start_pwm` column-name row, then one row per completed fan; blocks the issuing console |
+| `test fan` | `test fan {1\|2\|3\|4\|5\|all}` | `fan,result,detail,rpm,start_pwm` column-name row, then one row per completed fan; runs through the asynchronous `Tester` while the issuing console waits for `TestDone` |
 | `test factory` | `test factory` | Header only; the start returns immediately, and questions are plain-text lines on the control console, also polled from `status`; the answers `yes`, `no` and `abort` are prompt tokens, not commands |
 | `test led` | `test led {ready\|fault} {on\|off\|blink\|untest}` | Header only |
 | `reboot` | `reboot` | Header only; flushed, then all fans off, pins reset and MCU restarts |
 | `version` | `version` | `key,value` column-name row and the `fw_version`, `build_date`, `build_id`, `protocol` rows |
 | `status` | `status` | `key,value` column-name row and every key in Section 2.3.7 |
 | `errors` | `errors` | `type,level,device,message` column-name row and one row per active condition; only the column-name row when none is active |
-| `log` | `log {error\|warning\|info\|debug}` | `time_ms,level,module,message` column-name row, then one row per retained entry at or above the level |
+| `log` | `log {error\|warning\|info\|debug}` | `time_ms,level,module,message` column-name row, then rows received live at or above the level while the stream is active; no replay |
 | `help` | `help [COMMAND]` | Plain text, one `<text>#<CRC32>` line per entry, no column-name row |
 | `echo` | `echo {on\|off}` | Header only; per console and not persisted |
 
-`set` accepts the six user parameters `name`, `nominal_rpm`, `max_rpm`,
-`target_temp`, `stop_temp` and `overheat_temp`; `get` also accepts `min_pwm`,
-`ctrl_temp`, `env_temp`, `fan1_rpm` to `fan5_rpm` and `all`; `reset` and
+The `log` body is a live stream: rows arrive only while the subscription is
+active, no past entries are replayed, and the console module defines its end
+framing.
+
+`set` accepts the seven user parameters `name`, `nominal_rpm`, `max_rpm`,
+`min_speed_percent`, `target_temp`, `stop_temp` and `overheat_temp`; `get` also
+accepts `fan1_min_pwm` to `fan5_min_pwm`, `fan1_min_pwm_learned` to
+`fan5_min_pwm_learned`, `ctrl_temp`, `env_temp`, `fan1_rpm` to `fan5_rpm` and
+`all`; `reset` and
 `discard` accept `all` or one user parameter and reject every read-only name.
 Section 2.3.4 has the full matrix.
 
@@ -5198,6 +6743,10 @@ OK,USART0,test led fault blink#DFBCF4E5
 <empty line>
 ```
 
+A test row's `detail` is `ok`, `early_aging`, `replace`, `no_fg`, `unstable`,
+`out_of_range`, `undervoltage` or `canceled`. A canceled or aborted test keeps
+completed rows committed and emits a canceled row only for the fan in progress.
+
 System and read commands:
 
 ```text
@@ -5225,8 +6774,8 @@ early_aging,warning,fan2,below 90% of nominal speed#ED5DF866
 
 OK,USART0,log info#2501D020
 time_ms,level,module,message#F2FACF2E
-12500,warning,fan,fan3 FG lost#46D5DA03
-43020,info,selftest,all fans passed#FDEE58E6
+12500,warning,fan_control,fan3 FG lost#F5D4765E
+43020,info,controller,all fans passed#55F14F10
 <empty line>
 
 OK,USART0,help#FADBA6DF
