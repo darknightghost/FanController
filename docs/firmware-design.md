@@ -1,7 +1,7 @@
 # Fan Controller Firmware - Design
 
-**Status:** Draft v1.16 for review. This document does not approve implementation.
-**Date:** 2026-12-17
+**Status:** Draft v1.17 for review. This document does not approve implementation.
+**Date:** 2026-12-18
 **Target board:** `BoardController`, GD32F330CBT6
 **Scope:** controller firmware only. Hardware changes are out of scope.
 **Companion documents:** [requirements.md](requirements.md) contains the firmware requirements and system context; [hardware-design.md](hardware-design.md) describes the hardware.
@@ -45,9 +45,9 @@ Section numbers refer to this document. A reference of the form
 | console IO | led | sensors | fan_control | recorder               |
 +---------------------------- services ------------------------------+
 | schedule: tasks, tick entry, critical sections, CPU/stack stats    |
-| log: leveled live forwarding to registered line devices            |
+| log: leveled live forwarding to registered output streams          |
 | error_status: active conditions, errors body, FAULT update         |
-| base: containers, ring buffers, async wait, memory, RAM statistics |
+| base: streams, buffers, async wait, formatting, memory, RAM stats  |
 +---------------------------- drivers -------------------------------+
 | uart | one_wire | timer | gpio | flashrom | clock                  |
 +---------------------------- platform ------------------------------+
@@ -69,43 +69,55 @@ Dependency rules:
   `executor`.
 - `executor` owns the system state machine, global fault arbitration,
   self-test and factory sequencing, the parameter manager, system
-  coordination, `SystemStatus` and `error_status` publication, watchdog
-  check-ins and the console command service. Its `coordinator` task runs the
-  system and business flows, its `terminal0` and `terminal1` tasks run the
+  coordination, `SystemStatus` and `FaultState` publication, its own
+  `Undervoltage` and `FactoryTest` `error_status` entries, watchdog check-ins
+  and the console command service. Factory control and every command
+  execution belong to the executor: its `coordinator` task runs the system,
+  factory and business flows, its `terminal0` and `terminal1` tasks run the
   console sessions, and its `fault` task monitors the watchdog check-ins. It
   consumes the temperature status through
   `temperature_control::get_status_source()` and supplies active parameters
-  and the output enable state; it does not run the temperature loop.
+  and the output enable state; it does not run the temperature loop and
+  publishes no condition owned by `sensors`, `temperature_control`,
+  `fan_control` or `recorder`.
 - `recorder` owns the flash layout, the write sequencing, the record caches,
   the undervoltage supervisor and the storage fault publication; `flashrom`
   only performs FMC operations. It owns no defaults: `load` returns an empty
   pointer when no valid record exists, and each consumer supplies its own
   defaults. Only the executor calls `recorder::save` and `recorder::format`.
-- `console` is the taskless console I/O module for the two UART ports: it
-  receives bytes, transmits complete wire lines and raw echo bytes, returns
-  TX buffers, and provides one raw line device per console for log rows. It
-  never parses, applies echo policy, checksums, formats, frames or executes
-  commands, and has no task of its own.
+- `console` is the taskless console I/O module for the two UART ports: each
+  console owns a `console::Tty` with its `uart::Port`, RX/TX rings,
+  nonblocking input/output streams, CRC state, echo state and watcher
+  registrations. `Tty` moves received bytes, applies the Linux-style echo
+  rule, commits and transmits TX ring segments through the port, returns
+  completed segments, and reports stream readiness; it never parses
+  commands, checksums or interprets lines, and has no task of its own.
 - The executor's two terminal tasks, `terminal0` for USART0 and `terminal1`
-  for USART1, own the console command handling: line reception, echo, checksum
-  and lexical parsing, semantic validation, command execution, response
-  formatting/framing and CRC, the bookkeeping for the global write lock and
-  its FIFO, the active command and control console, self-test result
-  streaming, factory prompt answer routing, `test led`, `reboot`, and the
-  read queries over `executor`, `error_status`, `log`, `led` and scheduler
-  statistics. Each terminal task is the sole consumer and submitter of its
-  console I/O endpoint. Shared executor state is protected by short scheduler
-  critical sections; no other task parses or executes console input. The
-  terminal tasks submit parameter-manager, self-test, factory and reboot
-  requests to the coordinator and receive its progress events; the
+  for USART1, own the console command handling: line assembly from the Tty
+  input stream, optional command checksum and lexical parsing, semantic
+  validation, every command and factory prompt answer execution, response
+  formatting/framing and line CRC, the bookkeeping for the global write lock
+  and its FIFO, the active command and control console, self-test result
+  streaming, factory prompt routing, `test led`, `reboot`, and the read
+  queries over `executor`, `error_status`, `log`, `led` and scheduler
+  statistics. Each terminal task owns its `console::Tty`, dispatches its
+  watcher and supplies the only port submitter/reclaimer; ordinary stream
+  calls run there, while a `log` framing view writes the shared ring from the
+  logging caller's task under short scheduler critical sections. Shared executor state is protected by short
+  scheduler critical sections; no other task parses or executes console
+  input. The terminal tasks submit parameter-manager, self-test, factory and
+  reboot requests to the coordinator and receive its progress events; the
   coordinator never formats console output or touches UART.
-- `base` owns the asynchronous wait framework (`IWatched`/`Watcher`,
-  including one-shot deadline watches), the
+- `base` owns the unified nonblocking stream interfaces
+  (`InputStream`, `OutputStream`, `AsyncInputStream`, `AsyncOutputStream`),
+  the asynchronous wait framework (`IWatched`/`Watcher`, including one-shot
+  deadline watches), the
   minimal freestanding chrono (`Duration` and `TimePoint` templates with
-  the `Seconds`, `Milliseconds` and `Microseconds` aliases), containers
-  and ring buffers. `wait()` parks the calling task through a `WaitPort`
-  interface declared in `base` and implemented by `schedule`, so a driver
-  that raises events includes only `base`, never `schedule`.
+  the `Seconds`, `Milliseconds` and `Microseconds` aliases), containers,
+  buffers and `format_to` over an `OutputStream`. `wait()` parks the calling
+  task through a `WaitPort` interface declared in `base` and implemented by
+  `schedule`, so a driver that raises events includes only `base`, never
+  `schedule`.
 - `schedule` keeps the CPU statistics and `base` keeps the RAM statistics;
   the executor reads both live for a console query instead of through a
   published snapshot.
@@ -131,14 +143,20 @@ Dependency rules:
   FAULT automatic pattern; it never touches GPIO. The pattern is recomputed
   after each `set`, `clear` or `clear_all`, and an absent `clear` makes no
   call. The executor reads the `errors` snapshot and formats and frames the
-  response in the issuing terminal task; the console I/O module only transmits
-  its bytes.
-- `log` forwards leveled lines live to registered devices and keeps no
-  history, ring or cache. Tasks log through it in their own context; drivers
-  return status to the caller, which logs the event. Nothing in `log` is
-  persisted. `log` and `error_status` do not call each other: updating an
-  active condition does not log it and a log call never adds or clears an
-  active condition.
+  response in the issuing terminal task; `Tty` only moves the stream bytes.
+- `log` forwards leveled lines live to registered `base::OutputStream`
+  devices and keeps no history, ring or cache. Tasks log through it in their
+  own context; drivers return status to the caller, which logs the event.
+  Nothing in `log` is persisted. `log` and `error_status` do not call each
+  other: updating an active condition does not log it and a log call never
+  adds or clears an active condition.
+- Each condition has exactly one owner that sets and clears its
+  `error_status` entry: `fan_control` the fan entries, `sensors` the sensor
+  group entries, `temperature_control` the overtemperature protection,
+  `recorder` the storage entries and `executor` its own `Undervoltage` and
+  `FactoryTest` entries. The coordinator aggregates `SystemStatus` and
+  `FaultState` for arbitration and `status`, but does not proxy another
+  module's `error_status` update.
 
 ### 1.2 Build and runtime environment
 
@@ -702,8 +720,8 @@ an ISR is using the MSP stack. [P]
 | FG edges, F1/F2/F3/F5 | Read the extended `TIMER14` timestamp and uptime, discard an interval whose uptime and `TIMER14` difference exceeds 5 ms (a core freeze), and update the channel's edge-period statistics | Fan task snapshots the statistics every 100 ms and runs the speed loop |
 | FG counter, F4 | No interrupt; `TIMER2_CH0` counts pulses in hardware | Fan task samples the 16-bit counter every 100 ms, takes its modulo-65536 difference against `TIMER14` and rejects an implausible delta |
 | TIMER14 update | Increments the wrap count of the 64-bit microsecond time | None; readers extend the 16-bit counter |
-| USART0/1 IDLE, TC | On IDLE, copy the new RX bytes out of the DMA staging area and post `RxData`; on TC, move the sent line to the sent slot and post `TxDone` | Owning terminal task parses, executes and formats through the executor; console I/O provides the bytes and wire line |
-| DMA0 ch2, ch4 | RX wrap copies the received block into the ring; the TX channels run with their interrupt disabled | Owning terminal task parses, executes and formats through the executor; console I/O provides the bytes and wire line |
+| USART0/1 IDLE, TC | On IDLE, copy the new RX bytes out of the DMA staging area and post `RxData`; on TC, move the sent segment handle to the sent slot and post `TxDone` | Owning terminal task parses, executes and formats through the executor; `console::Tty` supplies the input/output streams and TX ring segments |
+| DMA0 ch2, ch4 | RX wrap copies the received block into the ring; the TX channels run with their interrupt disabled | Owning terminal task parses, executes and formats through the executor; `console::Tty` supplies the input/output streams and TX ring segments |
 | FWDGT | No interrupt; reset on timeout | Startup detects reset cause |
 
 Interrupt priorities, 0 is the highest: [C]
@@ -886,9 +904,9 @@ and stack-usage reports are available.
 | `fan` | 4 | 100 ms timer, command changes | FG statistics snapshot and F4 counter sampling, fan channel state machines, per-fan speed loops, mandatory sequential anti-inrush ramps, self-test ramp/measure |
 | `led` | 5 | 100 ms sleep | READY/FAULT automatic patterns, per-LED test blink; private task |
 | `temperature` | 6 | Conversion deadline watch, `one_wire` completions, 30 s control timer, enable and publish state | DS18B20 sensor cycles (Section 2.5), sensor readings, 30 s group filter, adaptive outer loop, thermal and sensor-severe protection and the `Off`/`Percent`/`Full` request; publishes the integer `TemperatureStatus` |
-| `coordinator` | 7 | Temperature status changes, `fan_control` test events, terminal requests, fault and gate events, step timers | System state and fault arbitration, self-test and factory sequencing, parameter manager, system coordination, status and error publication, critical-task check-ins |
-| `terminal0` | 8 | USART0 RX/TX events, its command progress events, coordinator command and factory events routed to USART0 | USART0 console session: byte input, line parsing, echo, command execution and formatting/framing, command progress, log stream; sole consumer and submitter of the USART0 console I/O endpoint |
-| `terminal1` | 8 | USART1 RX/TX events, its command progress events, coordinator command and factory events routed to USART1 | USART1 console session: byte input, line parsing, echo, command execution and formatting/framing, command progress, log stream; sole consumer and submitter of the USART1 console I/O endpoint |
+| `coordinator` | 7 | Temperature status changes, `fan_control` test events, terminal requests, fault and gate events, step timers | System state and fault arbitration, self-test and factory sequencing, parameter manager, system coordination, `SystemStatus`/`FaultState` and own-fault publication, critical-task check-ins |
+| `terminal0` | 8 | USART0 stream events, its command progress events, coordinator command and factory events routed to USART0 | USART0 console session: line assembly from the Tty input stream, command execution and formatting/framing, command progress, log stream; owns the USART0 `console::Tty` and dispatches its watcher |
+| `terminal1` | 8 | USART1 stream events, its command progress events, coordinator command and factory events routed to USART1 | USART1 console session: line assembly from the Tty input stream, command execution and formatting/framing, command progress, log stream; owns the USART1 `console::Tty` and dispatches its watcher |
 | `idle` | 9 | Always ready | Loop executing WFI only |
 
 Every task except `idle` is registered by its owning module in that module's
@@ -907,27 +925,30 @@ and feed), `coordinator` (priority 7, system and business flows), and one
 terminal task per console, `terminal0` and `terminal1` (priority 8). Each
 terminal task runs the executor's line parser, command execution and formatter
 for its own console and is the only task that touches that console's parser,
-echo, output and log-subscription state. The coordinator owns the parameter
-manager, system state, self-test and factory sequencing and status
-publication. The two groups exchange internal requests and progress events:
-terminal tasks submit parameter, self-test, factory and reboot requests and
-receive command progress or prompt events from the coordinator. The shared
-executor state — system and parameter-manager state, the global write lock,
-bounded FIFO, active command, control console, staged parameter set, factory
-routing and per-terminal log handles — is module-static; every cross-task state
-transition runs in a short scheduler critical section that never blocks,
-allocates or calls a recorder or other module service, while all waiting
-happens in the waiting task's watcher. A queued writer sleeps until the active
-command releases the lock and posts its grant event.
+output stream and log-subscription state. The coordinator owns the parameter
+manager, system state, self-test and factory sequencing, `SystemStatus`,
+`FaultState` and the executor's own `Undervoltage`/`FactoryTest` entries. The
+two groups exchange internal requests and progress events: terminal tasks
+submit parameter, self-test, factory and reboot requests and receive command
+progress or prompt events from the coordinator. The shared executor state —
+system and parameter-manager state, the global write lock, bounded FIFO,
+active command, control console, staged parameter set, factory routing and
+per-terminal log handles — is module-static; every cross-task state transition
+runs in a short scheduler critical section that never blocks, allocates or
+calls a recorder or other module service, while all waiting happens in the
+waiting task's watcher. A queued writer sleeps until the active command
+releases the lock and posts its grant event.
 
-`console` is taskless and has no worker thread: it only manages the two
-console I/O endpoints. Each USART port still requires exactly one consumer,
-one submitting task and one `TxDone` watcher, and the terminal task bound to
-that port already supplies that context; the console I/O endpoint has no
-timer, polling loop or autonomous work, and its receive, completion and
-raw-log-row notifications wake the owning terminal task. A separate console
-task would add a third stack and task, duplicate the wait context and force
-TX ownership handoff between tasks, so none is registered.
+`console` is taskless and has no worker thread: each `console::Tty` owns one
+`uart::Port`, its RX/TX rings, streams, echo and line CRC state, and
+registers the port's `RxData`/`TxDone` callbacks on the watcher supplied by
+the terminal task bound to that port. That watcher context makes the terminal
+task the sole dispatcher and port submitter/reclaimer; a `log` framing view
+may write the shared TX ring from a logging caller's task under short
+scheduler critical sections. `Tty` itself has no timer, polling loop or
+autonomous work.
+A separate console task would add a third stack and task, duplicate the wait
+context and force TX ownership handoff between tasks, so none is registered.
 
 A task that serves other tasks retires only when nobody can call it any
 more. Every task-serviced module creates its interface objects in its
@@ -971,13 +992,13 @@ terminal tasks it may execute floating-point instructions - the terminal tasks
 only in the executor's whitelisted output-formatting sources
 (Section 1.2.1). It owns no system, test or parameter-manager business logic.
 The `coordinator` task runs the business flows, self-test and factory
-sequencing, parameter manager and status publication and stays integer-only.
-The executor's terminal tasks parse, execute and format console commands and
-own the global write lock in Section 2.19; their parser/command code stays
-integer-only, while output-formatting sources may use single-precision float.
-The terminal tasks gather read data for their own formatter and send
-internal requests to the coordinator; only they call into the console I/O
-endpoints, and only through their own endpoint. The `one_wire` task only moves
+sequencing, parameter manager and `SystemStatus`/`FaultState` publication and
+stays integer-only. The executor's terminal tasks parse, execute and format
+console commands and own the global write lock in Section 2.19; their
+parser/command code stays integer-only, while output-formatting sources may
+use single-precision float. The terminal tasks gather read data for their own
+formatter and send internal requests to the coordinator; they use only their
+own console's `Tty` streams. The `one_wire` task only moves
 bits and bytes, runs the ROM search and reports completion, and the gaps
 between slots have no timing limit, so reusing the caller's watcher costs
 nothing.
@@ -985,20 +1006,20 @@ nothing.
 The `log` and `error_status` modules have no tasks of their own, and
 `console` is taskless I/O as described above. A log call runs in one bounded
 critical section: it stamps the entry in a fixed module-private workspace and,
-when a matching device is registered, formats one row there and offers it to
-each matching line device; with no matching device it is dropped without
-formatting. The `console` endpoint provides a raw line device that stages
-each matching row and notifies its owning terminal task; the executor's
-terminal task then adds the wire framing and checksum and sends it through
-that endpoint. An error-status update changes the active condition
+when a matching device is registered, formats one row there and writes it to
+each matching `base::OutputStream` without waiting; with no matching device
+it is dropped without formatting. During an active `log` command the issuing
+terminal task registers its console's output view directly over `tty.output()`,
+so full or busy console output drops the row with no staging buffer or
+notification. An error-status update changes the active condition
 `base::LinkedList` and calls `led::set(led::Id::Fault, pattern)` in the same
 priority-2 critical section to update the automatic FAULT pattern; the
 issuing terminal task's executor calls `error_status::snapshot()` for the
 `errors` command, which reads the list size and fills the active entries
 under short priority-2 `BASEPRI` critical sections and allocates the returned
 `error_status::ErrorList` outside those sections; the executor then formats
-and frames the rows and sends them through its console endpoint. No ISR and
-no fault routine logs or updates error status.
+the rows into its console output stream. No ISR and no fault routine logs or
+updates error status.
 
 The `led` module is a synchronous config module with module-static state and
 its own private task; it creates no interface object, holds no heap memory and
@@ -1026,20 +1047,20 @@ remains the only writer of the fan GPIOs. [P]
 | `clock` | SysTick at 1 ms and its vector stub that captures `EXC_RETURN`, the 64-bit tick counter behind `SteadyClock`, the TIMER14 microsecond time base at 1 MHz with its wrap counter, the tick-entry registration point and `clock::SteadyClock` itself (the `Duration = Milliseconds` and `TimePoint = TimePoint<Duration>` aliases and a coherent `now()` in every context); no task, no PendSV, no peripheral gates | platform, base |
 | `gpio` | Pin-level helper library with no pins of its own and no `init`: mode, output latch, alternate-function selection, EXTI line configuration (mask, edge, pending clear) | platform |
 | `timer` | PWM (TIMER0/1/15) and the glitch-free handover of its own five pins (latch low, compare 0, then alternate function); the F4 pulse counter on TIMER2 with its own alternate-function input pin | platform, gpio |
-| `uart` | USART0/1 and DMA0: two `Port` services over the wait framework, created by the getters through per-port weak handles and freed on the last release (the constructor enables, the destructor disables), pin and register setup, the RX staging copy and the TX ownership handoff; no task | platform, gpio, base, schedule |
+| `uart` | USART0/1 and DMA0: two `Port` services created by `console::Tty` through per-port weak handles and freed on the last release (the constructor enables, the destructor disables), pin and register setup, RX staging into the Tty-owned ring, TX DMA over a ring segment handle and completion reclaim; no task and no line or stream state | platform, gpio, base, schedule |
 | `one_wire` | Bit-banged 1-wire master; two `Bus` services over the wait framework, created by `init` and fetched through `get_bus(Which)`; owns the free-running TIMER16 at 1 MHz; the `one_wire` task executes reset/presence, bit/byte and search requests and posts completion events | gpio, platform, base, schedule |
-| `sensors` | DS18B20 protocol: cycle sequencing, commands, CRC8, group consensus, the 30 s group filter; runs in the `temperature` task | one_wire, clock, log, base |
+| `sensors` | DS18B20 protocol: cycle sequencing, commands, CRC8, group consensus, the 30 s group filter, and its own `SensorWarning`/`SensorSevere` publication and clearing; runs in the `temperature` task | one_wire, clock, error_status, log, base |
 | `fan_control` | EN/PWM/FG channel driver with its own pin configuration (EN outputs and FG EXTI inputs), the four FG edge handlers (EXTI7/EXTI4/EXTI0/EXTI1) updating per-channel period statistics, F4 `TIMER2` counter sampling, freeze discard, per-fan speed loops, the bottom-layer anti-inrush scheduler for every upward PWM change, asynchronous `Tester`, global channel setters, the `set_parameters` runtime parameter input, learned-value read-modify-write, and the channel cut at task retirement | gpio, timer, clock, recorder, error_status, log, base, schedule |
-| `temperature_control` | Temperature domain only: DS18B20 sensor cycle cadence, 30 s group filter consumption, adaptive outer loop, thermal and sensor-severe `Full` protection, runtime temperature parameter copy, output enable/disable and the integer `TemperatureStatus` source; outputs only the three global fan commands; no self-test, factory, console, system or persistence logic | sensors, one_wire, fan_control, clock, base, schedule |
+| `temperature_control` | Temperature domain only: DS18B20 sensor cycle cadence, 30 s group filter consumption, adaptive outer loop, thermal and sensor-severe `Full` protection, self-publication/clearing of `Overtemperature`, runtime temperature parameter copy, output enable/disable and the integer `TemperatureStatus` source; outputs only the three global fan commands; no self-test, factory, console, system or persistence logic | sensors, one_wire, fan_control, error_status, clock, base, schedule |
 | `led` | LED pins, READY/FAULT automatic patterns, per-LED fixed test blink and the private 100 ms pattern task; module-static state, no heap, no exposed task entry | gpio, schedule |
-| `console` | Taskless two-console I/O: one endpoint per UART wrapping its `uart::Port` (receive bytes, transmit complete wire lines or raw bytes, reclaim sent buffers) and a raw line device per console that stages unframed lines and notifies the owning terminal task; no line assembly, echo policy, parsing, checksum, formatting, framing, CRC, command semantics, task or timer; no register access beyond `uart` | uart, log, base |
-| `executor` | Four module-owned tasks: `fault` (priority 1, watchdog monitor), `coordinator` (priority 7, system/business flows), `terminal0` and `terminal1` (priority 8, one per console). System state, global fault arbitration, self-test and factory sequencing, parameter manager with staged set and published snapshot, `SystemStatus` and `error_status` publication, watchdog check-ins; consumes `temperature_control::StatusSource` and never runs the temperature loop. Terminal tasks: line assembly, echo, Ctrl-C, CRLF and 96-byte limit, optional checksum validation, lexical parsing, semantic validation, command handling, response/prompt/log formatting and wire framing (checksum, CRLF, CSV quoting, help, version, error text); global write lock and bounded FIFO, active command and owning console, per-terminal session and parser state, parameter staging/update transaction and the sole `recorder::save` and `recorder::format`, self-test result stream, factory prompt answer routing, `test led`, `reboot` coordination, read-query gathering over coordinator snapshots and live statistics, `log` subscription; internal request/progress events between terminal tasks and coordinator, shared state in short critical sections; calls the console I/O endpoints and owns all four task stacks; integer system/command code plus whitelisted terminal formatting sources | temperature_control, sensors, fan_control, recorder, console, error_status, log, led, schedule, base, clock |
+| `console` | Taskless two-console I/O: one `Tty` per UART owning its `uart::Port`, RX ring (drop-newest on full), Linux line-buffered TX ring (provisional 1152 B), nonblocking `AsyncInputStream`/console `OutputStream` pair, Linux-style echo with enable switch, and line CRC-32 controls over the output stream; port segment handles are returned as release credentials. Port callbacks and ordinary stream calls run in the terminal task, whose watcher owns the port; a `log` framing view writes the shared ring from the logging caller's task under short scheduler critical sections, while only the terminal task submits/reclaims port segments; no command parsing, line limits, Ctrl-C semantics, formatting, framing decisions or task | uart, base |
+| `executor` | Four module-owned tasks: `fault` (priority 1, watchdog monitor), `coordinator` (priority 7, system/business and factory control), `terminal0` and `terminal1` (priority 8, one per console). System state, global fault arbitration, self-test and factory sequencing, parameter manager with staged set and published snapshot, `SystemStatus`/`FaultState` and its own `Undervoltage`/`FactoryTest` publication, watchdog check-ins; consumes `temperature_control::StatusSource` and never runs the temperature loop or proxies other modules' error entries. Terminal tasks: line assembly from `Tty` input, Ctrl-C, CRLF and 96-byte limit, optional command-checksum validation, lexical parsing, semantic validation, every command and factory prompt answer execution, response/prompt/log formatting and framing (CRC via the Tty output stream, CRLF, CSV quoting, help, version, error text); global write lock and bounded FIFO, active command and owning console, per-terminal session/parser state, parameter staging/update transaction and the sole `recorder::save` and `recorder::format`, self-test result stream, factory prompt routing, `test led`, `reboot` coordination, read-query gathering over coordinator snapshots and live statistics, `log` subscription over the Tty output; internal request/progress events between terminal tasks and coordinator, shared state in short critical sections; owns both `console::Tty` objects and all four task stacks; integer system/command code plus whitelisted terminal formatting sources | temperature_control, sensors, fan_control, recorder, console, error_status, log, led, schedule, base, clock |
 | `recorder` | Undervoltage supervisor and task; record/block/cluster/superblock layout captured as a CMake geometry estimate with compile-time derived constants, write and recovery, write cache plus immutable `SharedPtr` read cache (lazy first-access load), RAM-only `set`, flash-only `save`, executor-only `format`, superblock cache invalidation after cluster activation or format, storage fault publication | flashrom, error_status, log, base, schedule |
 | `flashrom` | FMC ownership (`BPEN`, lock), the zero-based `Reader`/`Writer` over the recorder region, synchronous page erase and word programming with error status | platform, base |
 | `schedule` | Scheduler core: task registration and `start_tasks`, task control blocks and stacks, ready selection, the exit service (`IWatched`), the normal reboot `schedule::reboot()` and task retirement, the idle task and its WFI loop with the shutdown return, tick entry, deadline-ordered sleeper list, `WaitPort` implementation and task sleep, critical sections, stack painting and CPU usage statistics | platform, clock, base |
 | `error_status` | Current active warning, protection and fault `base::LinkedList`, the fixed full-speed bit of every condition (with its query), the `errors` command body (fixed field tokens, fixed messages, ready-rendered rows) and the automatic FAULT LED update applied through the `led` interface: set and clear by the owning modules, move-only snapshot read-out; no GPIO access, history or persistence | led, schedule, base |
-| `log` | Leveled live line forwarding: fixed transient entry and row workspace, base-formatted CSV row, registered line devices with RAII handles, level filtering; no cache or persistence | schedule, clock, base |
-| `base` | The fixed-width type aliases (`U8`-`U64`, `S8`-`S64`, `UintPtr`, `IntPtr`, `Size`, `F32`, `F64`) and `Byte`, the freestanding equivalent of `std::byte` (a scoped enumeration over `unsigned char` with the standard bitwise and shift operators and `to_integer`; Section 1.2.1), the minimal freestanding chrono (`Duration`/`TimePoint` templates, the `Seconds`/`Milliseconds`/`Microseconds` aliases, exact `duration_cast`, wrapped-difference comparison), the async wait framework (`IWatched`/`Watcher`/`WaitPort`, `EventCallback` and `EventCallbackRegister`, including one-shot deadline watches), containers, including the non-intrusive `LinkedList<T>` and its detached `NodeHandle`, ring buffers (`RingBuffer`), the linear byte buffer (`LinearBuffer` with a capacity and a used length and its `Span` views), the text types (`StringView`, a non-owning `char` view with a string-literal constructor and text equality, and `String`, which owns text over a `LinearBuffer`), the text sink (`Writer` over either buffer, with inline `Formatter` specializations, the `to_text` hook that formats enumerations and a literal-only `FormatString` checked at compile time), allocator wrapper, smart pointers (`SharedPtr` with atomic counts, `WeakPtr` with atomic `lock` and control blocks kept alive by the weak handles, `UniquePtr` in the move-only array form with a fixed allocator deleter), utility code, the freestanding type-trait subset that classifies template arguments, RAM statistics | 3rdparty/tinyalloc |
+| `log` | Leveled live row forwarding: fixed transient entry and 512 B message workspace, `base::format_to` CSV row, registered `base::OutputStream` devices with RAII handles, nonblocking write and flush, level filtering; no row buffer, staging, cache or persistence | schedule, clock, base |
+| `base` | The fixed-width type aliases (`U8`-`U64`, `S8`-`S64`, `UintPtr`, `IntPtr`, `Size`, `F32`, `F64`) and `Byte`, the freestanding equivalent of `std::byte` (a scoped enumeration over `unsigned char` with the standard bitwise and shift operators and `to_integer`; Section 1.2.1), the minimal freestanding chrono (`Duration`/`TimePoint` templates, the `Seconds`/`Milliseconds`/`Microseconds` aliases, exact `duration_cast`, wrapped-difference comparison), the async wait framework (`IWatched`/`Watcher`/`WaitPort`, `EventCallback` and `EventCallbackRegister`, including one-shot deadline watches), unified nonblocking `InputStream`/`OutputStream` and console-only `AsyncInputStream`/`AsyncOutputStream` interfaces, `LinearBuffer` and `RingBuffer` implementing the matching stream interfaces, containers including the non-intrusive `LinkedList<T>` and its detached `NodeHandle`, the text types (`StringView`, a non-owning `char` view with a string-literal constructor and text equality, and `String`, which owns text over a `LinearBuffer`), stream formatting (`format_to` over an `OutputStream`, inline `Formatter` specializations, the `to_text` hook that formats enumerations and a literal-only `FormatString` checked at compile time), allocator wrapper, smart pointers (`SharedPtr` with atomic counts, `WeakPtr` with atomic `lock` and control blocks kept alive by the weak handles, `UniquePtr` in the move-only array form with a fixed allocator deleter), utility code, the freestanding type-trait subset that classifies template arguments, RAM statistics | 3rdparty/tinyalloc |
 | `3rdparty/tinyalloc` | C11 heap allocator, used only inside `base` | none |
 
 The wait framework lives in `base`: a service inherits `IWatched` and posts
@@ -1177,12 +1198,12 @@ peripheral gate. [C]
    its `init`; the first registration of a shared EXTI vector installs the
    platform dispatcher. `flashrom::init` runs before the recorder and
    registers no interrupt (Section 2.12); `recorder::init` only resets the
-   caches and registers its task, no flash is touched yet. The UART ports are
-   created lazily by the console endpoints, the `console` module registers no
-   task, and `executor::init()` clears its shared state and registers `fault`,
-   `coordinator`, `terminal0` and `terminal1`. The command service remains
-   disabled until step 12; until then both terminal tasks discard received
-   input.
+   caches and registers its task, no flash is touched yet. Each `console::Tty`
+   creates its `uart::Port` when the owning terminal task begins; the
+   `console` module registers no task, and `executor::init()` clears its shared
+   state and registers `fault`, `coordinator`, `terminal0` and `terminal1`.
+   The command service remains disabled until step 12; until then both terminal
+   tasks discard received input.
 9. The executor loads the parameter snapshot through `recorder::load()`,
    which performs the recorder's first access: it scans the clusters and
    loads the superblock and record caches (Section 2.13.6). When no valid
@@ -1237,8 +1258,8 @@ normal shutdown and never on its own.
 
 A normal shutdown is provided by the scheduler; the `reboot` command is its
 only software trigger, and the issuing terminal task enters it only after
-its console I/O endpoint has sent and flushed the `OK` header through its
-UART port (Section 2.19). `schedule::reboot()` sets the
+its console `Tty` output stream has sent and flushed the `OK` header through
+its UART port (Section 2.19). `schedule::reboot()` sets the
 shutdown state, posts
 the exit service — a scheduler-owned `IWatched` that every task watches —
 and wakes every sleeper with an immediate expiry, so no task waits out its
@@ -1256,10 +1277,11 @@ the only route into the service, so no call can race the cut. The
 exits, and its `StatusSource` retires the provider after the `coordinator`
 has released its copy; sensor output stops before the fan cut. Each
 terminal task cancels its console log stream, releases its `log` device
-handle while the console raw line device is still alive, then drops its
-console endpoint and port copies and returns; the console module has no
-task and nothing to retire, and the shared executor state is discarded on
-reset. `schedule` retires each task
+handle while its `console::Tty` output is still alive, then destroys its
+`Tty`, whose destructor unregisters its watcher handles before releasing the
+port and ring buffers, and returns; the console module has no task and
+nothing to retire, and the shared executor state is discarded on reset.
+`schedule` retires each task
 as it exits; when the last registered task has been retired, the idle loop
 masks interrupts (`PRIMASK`) and returns from `schedule::idle_task()`.
 `main` then walks
@@ -1293,12 +1315,15 @@ Fault details:
   Severe storage faults (`StorageSevere`) and `FactoryTest` have the bit
   clear: a storage problem is reported through FAULT and `errors` but never
   forces full speed, so temperature control keeps running normally unless
-  another full-speed condition is active. The `temperature_control` layer
-  issues `Full` directly for a severe sensor group or overtemperature; the
-  `coordinator` task observes the same status change through
-  `TemperatureStatus`, publishes the condition, and aborts a running
-  self-test. This keeps thermal protection immediate and keeps
-  `temperature_control` free of system and reporting logic.
+  another full-speed condition is active. `sensors` publishes and clears its
+  group conditions (`SensorWarning`/`SensorSevere`) at the completed cycle,
+  and `temperature_control` publishes and clears `Overtemperature` at the
+  latch transition. `temperature_control` also issues `Full` directly for a
+  severe sensor group or overtemperature; the `coordinator` task observes the
+  same status change through `TemperatureStatus` for `SystemStatus`/`FaultState`
+  and self-test abort, without publishing either condition on the owner's
+  behalf. This keeps thermal protection immediate and leaves each module's
+  error entry with its owner.
 - Undervoltage overrides a fault-induced `Full` with `Off`.
 - Fault state is retained while the cause is present. It clears only by the
   recovery rule above.
@@ -1616,19 +1641,31 @@ Per-function pin setup:
 
 ### 2.3 UART console
 
-#### 2.3.1 Physical layer and service
+#### 2.3.1 Physical layer, Tty and streams
 
 - Two identical consoles: USART0 on PA9/PA10 and USART1 on PA2/PA3.
 - 115200 8N1, no flow control. [C]
-- The service shape is settled: `uart` has no task, and it exposes one
-  `Port` service per console. `init` configures both USARTs and their DMA
-  channels but enables neither port; the module keeps one empty
-  `base::WeakPtr<Port>` per port. A getter locks its weak pointer and
-  returns the port when one is alive, or constructs a `Port`, stores the
-  weak copy and returns the new one when none is. The constructor enables
-  the port and the destructor disables it, so the hardware is live exactly
-  while at least one consumer holds a copy, and input arriving before the
-  console service starts is never received. [C]
+- The low-level `uart` service has no task and exposes one `Port` per
+  console through a weak handle. `init` configures both USARTs and their DMA
+  channels but enables neither port; the getters create a port on demand
+  while none is alive. `console::Tty` is the port's only owner and creator:
+  each terminal task constructs one `Tty` with its own `uart::Which` and
+  watcher when it begins, so the port is live exactly while its Tty is alive.
+  The port constructor enables it and the destructor disables it. [C]
+- `console::Tty` is the taskless owner of all I/O resources of one console:
+  its `uart::Port`, RX ring, line-buffered TX ring, nonblocking input and
+  output stream objects, echo state, line CRC state and port watch handles.
+  `Tty` constructor registers the port's `RxData` and `TxDone` callbacks on
+  the watcher passed in and forwards readiness to its streams; that watcher
+  belongs to the terminal task, so Tty callbacks and ordinary stream calls
+  run in that task's context. During an active `log` command the framing view
+  over `output()` may write from the logging caller's task under the log
+  critical section; ring and CRC updates shared with the terminal callback
+  use short scheduler critical sections, and only the owning terminal task
+  submits or reclaims port segments, so `Tty` remains the sole submitter and
+  reclaimer of its port. `Tty` destructor unregisters its `WatchHandle`s
+  before releasing the port and ring buffers. `console` never has its own task
+  or timer. [C]
 
 ```cpp
 namespace uart
@@ -1639,8 +1676,8 @@ namespace uart
  */
 enum class Event : U16
 {
-    RxData, ///< The RX ring holds new bytes.
-    TxDone, ///< The line is out; its buffer waits in the sent slot.
+    RxData, ///< The Tty RX ring holds new bytes.
+    TxDone, ///< The wire is idle; a sent segment is ready to reclaim.
 };
 
 /**
@@ -1653,167 +1690,184 @@ enum class Which : U8
 };
 
 /**
- * @brief The service interface of one console port.
+ * @brief Move-only handle for one contiguous TX ring segment.
+ *
+ * @note Tty reserves the range in its TX ring and passes the handle to the
+ * port; the port returns it unchanged through `take_sent()` as the release
+ * credential, and Tty frees that range only after the wire is idle.
+ */
+class TxSegment
+{
+public:
+    TxSegment() noexcept;
+    TxSegment(const TxSegment&) = delete;
+    TxSegment& operator=(const TxSegment&) = delete;
+    TxSegment(TxSegment&& other) noexcept;
+    TxSegment& operator=(TxSegment&& other) noexcept;
+    ~TxSegment() noexcept;
+
+    Byte* data() const noexcept;
+    U32 size() const noexcept;
+    explicit operator bool() const noexcept;
+};
+
+/**
+ * @brief Low-level service of one console port.
  */
 class Port : public base::IWatched<Event>
 {
 public:
     /**
-     * @brief Creates the port for one console and enables it.
+     * @brief Creates the port and enables it.
      *
-     * Programs the RX DMA channel from the staging buffer and enables the
-     * USART.
+     * Programs the RX DMA channel from the staging buffer into `rx_ring` and
+     * enables the USART.
      *
      * @param[in] which Console served by this port.
+     * @param[in, out] rx_ring Tty-owned ring receiving copied RX bytes.
      */
-    explicit Port(Which which) noexcept;
-    /**
-     * @brief Tears the port down.
-     *
-     * Tears the enables down under an interrupt mask; member destruction
-     * frees a buffer still in flight in the releasing task.
-     */
+    Port(Which which, base::RingBuffer& rx_ring) noexcept;
     ~Port() noexcept;
 
     /**
-     * @brief Starts one line on the wire.
+     * @brief Starts one TX ring segment on the wire.
      *
-     * @note One line at a time, no queue; the port owns the buffer until
-     * `take_sent()`; a line still waiting in the sent slot is freed by the
-     * next send.
+     * @note One segment at a time; no queue. The port owns the handle until
+     * `take_sent()` returns it. A segment still waiting in the sent slot is
+     * returned through `take_sent()` and overwritten only after that.
      *
-     * @param[in] line Line to send; `data_size` is the length, 1 to 65535
-     * bytes.
+     * @param[in] segment Contiguous ring range to transmit; 1 to 65535 bytes.
      *
-     * @return False when a line is in flight; the buffer is not moved then.
+     * @return False when a segment is in flight; the handle is not moved then.
      */
-    bool send(base::LinearBuffer&& line) noexcept;
+    bool send(TxSegment&& segment) noexcept;
     /**
-     * @brief Reclaims the completed line's buffer.
+     * @brief Reclaims the completed segment handle.
      *
      * @note Called from the `TxDone` callback.
      *
-     * @return The completed buffer, or an empty one when none waits.
+     * @return The completed handle, or an empty one when none waits.
      */
-    base::LinearBuffer take_sent() noexcept;
-    /**
-     * @brief Moves received bytes out of the RX ring.
-     *
-     * @param[out] out Destination; filled up to its size.
-     *
-     * @return Bytes moved out of the RX ring, at most `out.size()`.
-     */
-    U16 receive(base::Span<Byte> out) noexcept;
+    TxSegment take_sent() noexcept;
     /**
      * @brief Reports the transmitter state.
      *
-     * @return True when no line is in flight and the wire is idle.
+     * @return True when no segment is in flight and the wire is idle.
      */
     bool tx_idle() const noexcept;
 };
 
-/**
- * @brief Returns the control console's interface.
- *
- * @note Task context only; creates the port when none is alive.
- *
- * @return A copy of the port interface.
- */
 base::SharedPtr<Port> usart0() noexcept;
-/**
- * @brief Returns the auxiliary console's interface.
- *
- * @note Task context only; creates the port when none is alive.
- *
- * @return A copy of the port interface.
- */
 base::SharedPtr<Port> usart1() noexcept;
-
-/**
- * @brief Initializes both consoles.
- *
- * @note Init phase only; configures both and enables neither.
- */
 void init() noexcept;
 
 } // namespace uart
+
+namespace console
+{
+
+class Tty
+{
+public:
+    Tty(uart::Which which, base::Watcher& watcher) noexcept;
+    ~Tty() noexcept;
+
+    base::AsyncInputStream&  input() noexcept;
+    OutputStream&            output() noexcept;
+    bool echo_enabled() const noexcept;
+    void set_echo_enabled(bool enabled) noexcept;
+};
+
+} // namespace console
 ```
 
-- The module keeps no raw pointer; the two weak handles are its only
-  references to the ports. In the normal run the `terminal0` task holds the
-  USART0 endpoint and its port for its whole lifetime, and `terminal1` holds
-  the USART1 endpoint and its port; each port is created once when its
-  terminal task opens the console endpoint, outside the control path, and
-  destroyed once at shutdown. The getters run
-  in task context only; between tasks the check-and-create needs no lock
-  because task context is never preempted by another task, and no interrupt
-  calls a getter. Replacing a weak handle after construction runs under a
-  short interrupt mask, so a handler observes either the old or the new
-  handle, never a torn pair. [C]
-- The interrupt handlers are free functions registered once by `init`; each
-  handler `lock()`s its port's weak handle on every event. The control block
-  behind the handle owns the port until the last strong reference is gone
-  and stays allocated while the module's weak handle points at it, so
-  `lock()` on a port that has already been destroyed merely reports empty.
-  A failed lock clears the pending flags and drops the byte. `lock()` is
-  atomic and allocation-free, and the handler releases its copy before
-  returning; that copy can never be the last reference, because no task
-  runs while the handler is active and the handlers do not nest. [C]
-- The destructor runs in the task that releases the last copy, with
-  interrupts masked: it disables both DMA channels, clears `IDLEIE`,
-  `TCIE`, `DENT`, `DENR`, `REN`, `TEN` and `UEN`, and clears the pending
-  flags. A line still in flight is cut; member destruction then frees the
-  in-flight and the sent buffer in the same task, so a release needs no
-  empty sent slot. Two caller rules remain: the `reboot` path flushes its
-  response through `tx_idle()` before releasing, and a consumer declares
-  its `WatchHandle`s after the port copies, so the handles are destroyed
-  first and deregister before the port can die. [C]
-- `send` takes the line by ownership: the port holds the
-  `base::LinearBuffer` while the line is in flight and moves it into the
-  sent slot when `TC` fires, without freeing anything in the handler.
-  The submitting task reclaims it in its `TxDone` callback with
-  `take_sent()`; a completed buffer that was not reclaimed is freed by the
-  next `send`, so a forgotten reclaim cannot wedge the port. One line is in
-  flight at a time, so a line cannot interleave with another writer's, and
-  the sent slot is empty whenever a line is in flight, which is what lets
-  the `TC` handler move instead of free. A deeper send queue is deliberately
-  not kept: the single submitting task formats a line in microseconds
-  against milliseconds of wire time, so a queue would only hold more heap
-  and move the completion bookkeeping into the handler, while the wait for
-  `TxDone` already services `RxData`. The move in `send` and the reclaim
-  run under a short critical section; the disposals run outside it, because
-  a critical section must not call the allocator. `receive` has the owning
-  terminal task as its single consumer. All of these are task-context
-  calls. [C]
-- A port has exactly one submitting task, the owning terminal task: it
-  submits, reclaims and is the only watcher that registers `TxDone`. The
-  console endpoint allocates one line `base::LinearBuffer` per port when the
-  terminal task opens it, with capacity for the longest line (about 224 B),
-  and reuses it for every line. The executor task formats the complete wire
-  line and its `#CRC32` suffix into that buffer, then hands it to the
-  console endpoint by ownership; the endpoint forwards it to `send` and
-  relays the `TxDone` reclaim. The console module never inspects or alters
-  the bytes. Allocation exhaustion is a defect under the budgeted heap
-  (Section 4), so the response path has no failure branch; the buffer is
-  freed with the endpoint and port. The factory prompt therefore cannot be
-  written to the port by the `coordinator` or by the other terminal task (the
-  factory bullet below). [C]
-- RX: DMA0 writes the port's 32 B staging buffer in circular mode. The DMA
-  wrap interrupt and the USART IDLE interrupt copy the new bytes into the
-  port's 256 B `base::RingBuffer` and post `RxData`; watcher coalescing
-  removes duplicate notifications.
+- Port lifetime follows the existing weak-handle rule: the `uart` module
+  keeps no raw pointer and stores one empty weak handle per port; the Tty
+  owns the strong copy. Getters run in task context only and replace a weak
+  handle under a short interrupt mask. Interrupt handlers lock their weak
+  handle on every event; a failed lock clears pending flags and drops the
+  event, and the handler's temporary copy can never be the last reference.
+  The destructor runs in the task that releases the last copy with interrupts
+  masked, disables both DMA channels and the USART transfers and clears the
+  pending flags; member destruction frees the staging buffer and any handle
+  still held. [C]
+- `uart::Port` is register-level transport only. It has no line buffer, no
+  stream and no scan/receive method. RX: DMA0 writes the port's 32 B staging
+  buffer in circular mode; the DMA wrap and USART IDLE interrupts copy the
+  new bytes into the Tty-owned `base::RingBuffer` and post `RxData`, with
+  watcher coalescing removing duplicates. When that ring is full, newly
+  arriving bytes are dropped; there is no overwrite and no extra error flag.
   `IDLEC` and `TCC` are cleared through `USART_INTC`, so the CPU never reads
   `RDATA` and cannot steal a byte from the DMA. [C]
-- TX: each line is one DMA run over the owned buffer on the port's TX
-  channel, whose interrupt stays disabled. `send` clears the channel's
-  transfer-complete flag and `TCC`, programs the memory address and count,
-  orders the caller's stores to the buffer with `DSB`, sets `TCIE` and
-  enables the channel. The USART `TC` interrupt then moves the buffer to
-  the sent slot, clears `TCC` and `TCIE` and posts `TxDone`, so `TxDone`
-  means the wire is idle, not merely that the DMA handed over the last
-  byte. The longest line is about 220 B for a fully quoted 96-character
-  echo behind the `FAILED` header. The `reboot` path flushes its response
-  through `tx_idle()` and cannot race a coalesced event. [C]
+- TX: `Tty` reserves a contiguous segment in its TX ring, fills it, and
+  passes a `TxSegment` handle to `send`. The port owns the handle while a
+  DMA run sends that segment on its TX channel, whose interrupt stays
+  disabled; `send` clears the channel's transfer-complete flag and `TCC`,
+  programs the memory address and count, orders the caller's stores with
+  `DSB`, sets `TCIE` and enables the channel. The USART `TC` interrupt moves
+  the handle to the sent slot, clears `TCC` and `TCIE` and posts `TxDone`.
+  The `TxDone` callback in Tty calls `take_sent()`, returns the range to the
+  TX ring and posts the output stream's `WriteReady`. One segment is in
+  flight at a time; if a committed range crosses the ring end, Tty splits it
+  into consecutive segment handles in byte order with no interleaving. Writes
+  may continue while a segment is in flight as long as the ring has space;
+  only a full ring makes `write` accept 0 bytes. A handle is returned and its
+  range freed before that range can be overwritten. [C]
+- TX ring is line-buffered like a Linux terminal: writes append bytes to the
+  pending line; a newline or filling the ring commits pending bytes for
+  transmission, and `flush()` commits early. The provisional capacity is
+  1152 B per Tty and is revisited with the RAM budget during implementation
+  (Section 5). `write` is nonblocking and returns the accepted byte count,
+  possibly partial; it returns 0 when the ring is full, and no caller blocks
+  on the console. `flush()` returns true when the committed bytes need no
+  further waiting or false when the output is still busy, retaining the
+  buffer for a later call. `tx_idle()` is true when no committed bytes remain
+  in the ring, no segment is in flight and the wire is idle; the `reboot`
+  path uses it to confirm that its `OK` header left the UART. [C]
+- The console streams implement the unified nonblocking interfaces of
+  Section 4: `input()` is a `base::AsyncInputStream` (`InputEvent::ReadReady`)
+  over the Tty RX ring and `output()` is a `console::OutputStream` (a
+  `base::AsyncOutputStream` with `OutputEvent::WriteReady`) over the TX ring.
+  `peek` and `read_byte` return `-1` when no byte is available; `read`
+  returns the copied count, 0 when none is available; `read_line` returns 0
+  without consuming when no complete line is available and its output span is
+  not full, and otherwise returns immediately with the copied length when a
+  newline is reached or the span is full, leaving the remainder for the next
+  call. CRLF or a lone LF is consumed and stripped at the line end; the
+  caller must keep calling while bytes remain. No stream method blocks or
+  waits; a caller probes synchronously and waits for `ReadReady`/`WriteReady`
+  only when the stream reports no progress. [C]
+- Echo is owned by Tty, not by the command parser. With echo enabled
+  (the default after reset), each input byte is echoed with Linux terminal
+  behavior: printable bytes unchanged, backspace erased with the terminal's
+  erase convention, control bytes as `^X`, and line endings as CRLF. The
+  switch affects subsequent input bytes; `echo off` disables all echo,
+  including line endings. Echo bytes share the TX ring with normal output:
+  they are written and immediately committed behind already committed data,
+  with no separate echo buffer, and are dropped when the ring is full. Echo
+  bypasses the line CRC and is not part of any response line. The input
+  stream still carries the raw input bytes to the terminal task, which owns
+  line assembly, the 96-character limit, backspace semantics, Ctrl-C and
+  overlong-line policy; Tty never parses a command. [C]
+- The console output stream adds line CRC control to the `OutputStream`
+  contract: `set_checksum_enabled(bool)`, `checksum_enabled()`,
+  `append_checksum()` and `tx_idle()`. With tracking on, every byte written
+  feeds a CRC-32/ISO-HDLC accumulator; `append_checksum()` appends `#` and
+  the eight uppercase hexadecimal digits of the current line's CRC only when
+  explicitly called and the switch is on. The CRC covers the current line
+  and resets after the line is committed; the switch persists across lines.
+  The executor's terminal task enables tracking for every response line,
+  including body rows and `help` lines, calls `append_checksum()` before the
+  CRLF, and leaves tracking off for local echo. [C]
+- Log output uses no separate `RawLogStream`, no `log_sink()` and no
+  per-console raw staging buffer. `log` registers a `base::OutputStream`
+  directly; during an active `log` command the issuing terminal task supplies
+  a nonbuffering framing view over its `tty.output()` that writes the row,
+  appends the line checksum and CRLF through the console output stream and
+  flushes without waiting. Output is exclusive to the log stream on that Tty
+  while the command is active; when the TX ring is full or busy the row is
+  dropped, with no queue or retry. The terminal task owns the stream lifecycle
+  and termination framing (Sections 2.17 and 2.19). [C]
 - `init` opens its own pins with `gpio::configure_pin` (PA9/PA10 and PA2/PA3,
   alternate push-pull, AF1), enables USART0EN (`RCU_APB2EN` bit 14),
   USART1EN (`RCU_APB1EN` bit 17), `DMAEN` (`RCU_AHBEN` bit 0) and the `PAEN`
@@ -1821,35 +1875,34 @@ void init() noexcept;
   two DMA channel pairs (directions, widths, RX circular mode, RX higher
   priority) and registers `Usart0`, `Usart1`, `DmaUsart0` and `DmaUsart1` at
   priority 4; it enables neither USART and starts no transfer. The `Port`
-  constructor programs the RX DMA channel from the staging buffer, clears
-  the pending flags and sets `UEN`, `REN`, `TEN`, `DENT`, `DENR` and
-  `IDLEIE`; the TX channel is armed per line by `send` and keeps its
-  interrupt disabled. USART0 stays on APB2 (`RCU_CFG2.USART0SEL` keeps its
-  reset value 00 and is never written) at 84 MHz; USART1 is on APB1 at
-  42 MHz; both divisors are compile-time constants. USART0 keeps the default
-  DMA channels 1 (TX) and 2 (RX) - the `SYSCFG` remap bits stay 0 - and
-  USART1 uses channels 3 and 4. [C]
-- Buffers: the 32 B staging window and the 256 B RX `base::RingBuffer`
-  total 288 B per port; the ports are created through the `base` allocator
-  on the first getter and freed on the last release, 576 B of heap while
-  they are alive. The line is a `base::LinearBuffer` owned by the port, one
-  per port and about 224 B, allocated with the port and reused line after
-  line; the 512 B TX ring is gone (Section 5). [C]
-- Factory prompts are the only unsolicited output. The `coordinator` task
-  publishes the prompt state and event; the `executor` routes the prompt
+  constructor programs the RX DMA channel from its staging buffer, clears
+  pending flags and sets `UEN`, `REN`, `TEN`, `DENT`, `DENR` and `IDLEIE`;
+  the TX channel is armed per segment by `send` and keeps its interrupt
+  disabled. USART0 stays on APB2 (`RCU_CFG2.USART0SEL` keeps its reset value
+  00 and is never written) at 84 MHz; USART1 is on APB1 at 42 MHz; both
+  divisors are compile-time constants. USART0 keeps the default DMA channels
+  1 (TX) and 2 (RX) - the `SYSCFG` remap bits stay 0 - and USART1 uses
+  channels 3 and 4. [C]
+- Buffers: each port has the 32 B DMA staging window; each Tty owns one
+  256 B RX ring and one provisional 1152 B TX ring, 32 + 256 + 1152 = 1,440 B
+  per console, 2,880 B for both, allocated with the Tty and freed with it.
+  The old per-line `LinearBuffer` (about 224 B) and the old 1088 B raw log
+  staging buffer are gone; there is no separate wire line buffer at all.
+  (Section 5). [C]
+- Factory prompts are the only unsolicited output. The `executor` coordinator
+  owns the factory sequence and prompt state; the executor routes the prompt
   request to the control console's terminal task and the fixed UART test
   string to the other terminal task. Each target terminal task formats the
-  line and sends it through its own console endpoint as the sole port
-  submitter (Section 2.19); the console I/O module only transmits the
-  complete line. Prompt lines carry no checksum, so a host can tell them
-  apart. Whether a reply frame must stay contiguous across a prompt remains
-  open. [O]
+  line and writes it to its Tty output stream; Tty only moves the bytes.
+  Prompt lines carry no checksum,
+  so a host can tell them apart. Whether a reply frame must stay contiguous
+  across a prompt remains open. [O]
 - Input is line-based. A line ends with CRLF; a lone LF is also accepted for
   bench terminals. Lines are at most 96 characters excluding the terminator.
-  Empty and whitespace-only lines are ignored and produce no response.
-  Backspace deletes the last character; Ctrl-C clears the current line and
-  cancels a running test. There is no command history and no line editing
-  beyond backspace. [C]
+  Empty and whitespace-only lines are ignored and produce no response. The
+  terminal task discards backspace-edited characters while assembling the
+  line, and Ctrl-C clears the current line and cancels a running test. There
+  is no command history and no line editing beyond backspace. [C]
 - A command may optionally end with `#<CRC32>`, using the same checksum rule
   as responses; Section 2.3.2 defines the coverage and the rejection
   behavior. The plain command is the human form for terminal use; host
@@ -1857,16 +1910,16 @@ void init() noexcept;
   executed. [C]
 - Keywords, parameter names and subcommand words are case-insensitive. Tokens
   are separated by whitespace. [C]
-- The `executor` owns line assembly and echo, checksum validation, lexical
-  parsing, semantic validation and response/prompt/log formatting and
+- The `executor` owns command line assembly, the optional command checksum,
+  lexical parsing, semantic validation and response/prompt/log formatting and
   framing in its terminal tasks (Section 2.19); the `console` module only
-  delivers received bytes, transmits complete wire lines or raw echo bytes
-  through the port, and stages raw log rows. A line rejected by checksum or
-  lexical parse is formatted as `FAILED` by the executor without execution.
-  Each terminal task keeps an originating-console identity for its own
-  session and shares the single command state with the other terminal task
-  through the executor's critical-section-protected state. The executor
-  never accesses UART registers directly. [C]
+  provides the nonblocking byte streams, echo, line CRC state and TX ring
+  transmission. A line rejected by checksum or lexical parse is formatted as
+  `FAILED` by the executor without execution. Each terminal task keeps an
+  originating-console identity for its own session and shares the single
+  command state with the other terminal task through the executor's
+  critical-section-protected state. The executor never accesses UART
+  registers directly. [C]
 - Outside factory mode and an active `log` stream, the firmware sends no
   prompt, boot banner, unsolicited line or broadcast; the host polls `status`
   for progress. In factory mode only, it prints one plain-text question on the
@@ -1895,21 +1948,19 @@ void init() noexcept;
   the lock, and the executor's terminal parser asks the coordinator to cancel
   the active self-test or abort the factory test. [C]
 - `echo on` and `echo off` are per console and are not persisted. The default
-  after reset is on. [C] With echo on, the owning terminal task echoes
-  printable input, backspace and the CRLF through its console endpoint; with
-  echo off, it echoes nothing. The setting lives in the terminal task's own
-  session state. Local echo is
-  separate from the header echo field, which always carries the command text.
-  The response is sent in both cases. A host that needs a clean stream sends
-  `echo off` first and ignores the echoed command before the first response
-  header.
+  after reset is on. The issuing terminal task executes `echo` by calling
+  `Tty::set_echo_enabled`; Tty then echoes subsequent raw input according to
+  its Linux-style rule. Local echo is separate from the header echo field,
+  which always carries the command text. The response is sent in both cases.
+  A host that needs a clean stream sends `echo off` first and ignores the
+  echoed command before the first response header.
 
 #### 2.3.2 Response framing
 
 The `executor` builds and frames every response in the terminal task that
-issued the command; the `console` module only transmits the complete wire
-lines or raw echo bytes through its endpoint. Every response uses CRLF line
-endings. Except for the terminating blank line,
+issued the command and writes it through that terminal task's `console::Tty`
+output stream; the `console` module only buffers, transmits and echoes bytes.
+Every response uses CRLF line endings. Except for the terminating blank line,
 every line ends with `#<CRC32>`, the CRC-32/ISO-HDLC of the exact bytes before
 that final `#`. The shape is:
 
@@ -2061,11 +2112,11 @@ E_CHECKSUM,checksum mismatch#4D846279
 
 The executor owns the lock and executes every command in this table; the
 `Lock` column states the class it applies, and `local` means no lock and a
-change to the issuing terminal task's own echo state. `reboot` is accepted
+change to the issuing Tty's own echo switch. `reboot` is accepted
 without the write lock because it cuts fan power itself: the issuing terminal
-task cancels a running test or factory test, sends and flushes the `OK`
-header through its console endpoint, waits for that flush completion
-(`tx_idle()`), then calls `schedule::reboot()` (Section 2.19). [C]
+task cancels a running test or factory test, sends the `OK` header through
+its Tty output stream and flushes it, waits until `tx_idle()` reports the
+wire idle, then calls `schedule::reboot()` (Section 2.19). [C]
 
 Every command in this table may carry the optional `#<CRC32>` suffix defined
 in Section 2.3.2; the syntaxes above omit it. [C]
@@ -2209,8 +2260,8 @@ independently, so the other console remains responsive. The other console may
 use `get`, `status`, `errors`, `log`, `version`, `help` and `echo`; another
 write command is rejected with `FAILED,E_BUSY` instead of waiting behind the
 test. The coordinator posts test progress and completion events to the issuing
-terminal task; the terminal task wakes, formats each committed row and sends
-it through its console endpoint. Ctrl-C on either console is parsed by the
+terminal task; the terminal task wakes, formats each committed row and writes
+it through its Tty output stream. Ctrl-C on either console is parsed by the
 executor in that terminal task, which asks the coordinator to cancel through
 `Tester::cancel()`. A cancel
 while a fan is in progress emits a `canceled` row for that fan and no rows for
@@ -2237,7 +2288,7 @@ canceled or aborted test stay committed, including their learned update; the
 in-progress channel's earlier learned values remain unchanged. When the coordinator reports `TestDone` with the save threshold met, the
 issuing terminal task calls `recorder::save` once; only after that call and
 the coordinator's completion does the terminal task send the terminating
-blank line through its console endpoint and release the lock, so the host can
+blank line through its Tty output stream and release the lock, so the host can
 read the new per-fan values with
 `get fan1_min_pwm` to `fan5_min_pwm` as soon as the response ends. A save
 result other than `Saved` appends one final synthetic row
@@ -2252,16 +2303,17 @@ recorder cache unchanged. [P]
 
 #### 2.3.6 Factory-test command
 
-`test factory` is executed by the executor: the issuing terminal task takes
-the write lock, asks the coordinator to start the interactive factory hardware
-test, records the issuing console as the control console and returns
+`test factory` is executed by the executor and factory control belongs to the
+executor: the issuing terminal task takes the write lock, asks the executor's
+coordinator task to start the interactive factory hardware test, records the
+issuing console as the control console and returns
 immediately with an `OK` header and no body. The start command changes
 nothing; after confirmation the coordinator requests the issuing terminal task
 to run `recorder::format()` as described in Section 2.13.9 and forward the
 `FormatResult`. It is rejected with
 `E_BUSY` while a console `test fan`, a pending factory confirmation or
 another factory test is active, and with `E_STATE` outside `Run` or
-`FaultFull` or during undervoltage. The `coordinator` task then enters `Confirm`
+`FaultFull` or during undervoltage. The executor's coordinator task then enters `Confirm`
 and sets `factory_step` to `confirm` and `factory_prompt` to `confirm` in
 `status`.
 
@@ -2290,11 +2342,11 @@ and follows the factory-mode rules. This is the only interactive
 question-and-answer sequence in the console. [P]
 
 The factory prompt tokens and their answers are defined in Section 2.15. Each
-prompt is printed as a plain-text line on the control console: the coordinator
-posts the prompt event to the target console's terminal task, which formats
-and sends it through its console endpoint; the prompt is also published in
-`status` for polling. The UART-step fixed string is posted the same way to the
-other terminal task (Section 2.19).
+prompt is printed as a plain-text line on the control console: the executor's
+coordinator task posts the prompt event to the target console's terminal task,
+which formats it and writes it through its Tty output stream; the prompt is
+also published in `status` for polling. The UART-step fixed string is posted
+the same way to the other terminal task (Section 2.19).
 
 #### 2.3.7 Read commands
 
@@ -2303,8 +2355,8 @@ setting, both sensor temperatures, the speed of all five fans, and the CPU and
 RAM statistics are included. The issuing terminal task gathers the published
 `SystemStatus`/`FaultState` snapshot, the live statistics, the live LED test
 flags and the live recorder state without a lock; the executor's
-terminal-task formatter renders the rows and values and sends them through
-the console endpoint. All keys below are always present. A comma-separated key list or a `fanN` range
+terminal-task formatter renders the rows and values and writes them through
+its Tty output stream. All keys below are always present. A comma-separated key list or a `fanN` range
 in the table produces one row per key, in the order shown. Values are decimal
 unless stated otherwise.
 
@@ -2368,35 +2420,36 @@ The settings keys report the active values; staged values are visible with
 a `type,level,device,message` column-name row followed by one row per active
 condition, and only the column-name row when none is active. The executor
 calls `error_status::snapshot()` in the issuing terminal task, formats the
-rows in its output formatter, sends them through the console endpoint and
+rows in its output formatter, writes them through its Tty output stream and
 destroys the move-only list in the same task. It takes no argument and no
 write lock. [C]
 
 `log {error|warning|info|debug}` starts a live log stream on the issuing
 console. The executor executes the command: it validates the level and
-registers the issuing console's raw line device (obtained from its console
-endpoint) with minimum level equal to the requested level (Section 2.17); the
-device stages each matching raw row and notifies the issuing terminal task,
-which prints the `time_ms,level,module,message` column-name row, frames and
-sends one row for each matching log call while the subscription is active. Nothing is replayed:
+registers a nonbuffering framing output view over the issuing Tty's output
+stream with minimum level equal to the requested level (Section 2.17). The
+issuing terminal task writes the `time_ms,level,module,message` column-name
+row, then for each matching log call formats the complete row directly into
+that view, which adds the line checksum and CRLF through the console output
+stream and flushes; there is no staging buffer, queue or retry, and a full or
+busy ring drops the unwritten bytes. Nothing is replayed:
 entries logged before registration or while no console is subscribed are
 lost. Levels are ordered `error` > `warning` > `info` > `debug`. `time_ms` is
 the entry's uptime in milliseconds; `module` is the logging namespace's own
 `LOG_MODULE_NAME` token: `executor`, `fan_control`, `sensors`, `console` or
 `recorder`. An invalid or missing level is `E_ARGUMENT`. The `log` module
-supplies a complete CSV row without column-name row, checksum or CRLF; the
-console module supplies the raw device, its staging buffer and the
-notification to the owning terminal task, while the executor owns the stream
-framing, checksum, termination rule and wire line buffer. The console device
-details are settled in the console review (OI-48). The command takes no write
-lock. Every reset clears the registration
-table and restarts the sequence, and nothing is persisted; Section 2.17
-defines the module. [P]
+writes each complete CSV row to every matching `base::OutputStream` device;
+the executor's output view over the issuing Tty supplies the framing, checksum
+and termination and the terminal task owns the stream lifecycle. Output is
+exclusive to the log stream on that Tty while the command is active; a full
+or busy output drops the row without retry. The command takes no write lock.
+Every reset clears the registration table and restarts the sequence, and
+nothing is persisted; Section 2.17 defines the module. [P]
 
 `version` returns a `key,value` body with `fw_version`, `build_date`,
 `build_id` and `protocol` rows. The executor formats and frames the static
-build and protocol rows and sends the response through the console
-endpoint. [P]
+build and protocol rows and writes the response through its Tty output
+stream. [P]
 
 `get`, `status`, `errors`, `log`, `version` and `help` take no write lock. [C]
 
@@ -2408,13 +2461,13 @@ executor owns the command metadata and help text, formats the text lines and
 adds checksums and framing. [P]
 
 `echo on` and `echo off` change only the issuing console and are never
-persisted; a reset returns both consoles to echo on. The parsed request is
-executed by the issuing terminal task, which updates its own per-console echo
-state and returns success. It does not take the write lock and is available
-during a test or factory mode. [P]
+persisted; a reset returns both consoles to echo on. The issuing terminal task
+executes the command by calling `Tty::set_echo_enabled` on its own Tty and
+returns success. It does not take the write lock and is available during a
+test or factory mode. [P]
 
 `reboot` is executed by the issuing terminal task. It sends the `OK` header
-through its console endpoint and waits until the UART is idle
+through its Tty output stream and waits until the output stream is idle
 (`tx_idle()` true), then calls `schedule::reboot()`, the normal reboot entry.
 The scheduler posts its exit service; every task — the two terminal tasks
 included — returns from its entry and retires only after the interface objects
@@ -2786,7 +2839,8 @@ entry owns both and gives each its watcher.
      deadline;
   4. per bus and per used ROM ID: reset, match ROM (`0x55` and the eight ROM
      bytes), then the nine scratchpad bytes;
-  5. consensus per group (Section 2.5.3) and publication.
+  5. consensus per group (Section 2.5.3), own `error_status` update and
+     publication.
 - Budget with three devices per bus and the flash idle: searches about
   150 ms, `Convert T` about 5 ms, the wait 750 ms and six scratchpad
   transactions about 85 ms - about 990 ms per cycle. An FMC stall of up to
@@ -2807,6 +2861,10 @@ entry owns both and gives each its watcher.
 - Before the first completed cycle no `ReadingDone` has arrived, so the
   consumers' copies stay NaN and no status exists for that window; boot
   cannot raise a sensor fault before a group was ever read. [P]
+- `sensors` publishes and clears its own `error_status` entry for each group
+  at the completed cycle that changes that group's status: `SensorWarning` or
+  `SensorSevere` with device `SensorCtrl` or `SensorEnv`. It updates no other
+  condition and the executor never publishes a sensor entry on its behalf. [C]
 
 #### 2.5.2 Commands, CRC8 and retries
 
@@ -3627,8 +3685,8 @@ depends on FG being available. [C]
   tests all five; a single number tests that channel. The executor takes the
   write lock and sends the request to the `coordinator` task, which starts the
   asynchronous `Tester::test_all()` or `Tester::test_one(fan)`; the issuing
-  terminal task keeps the console response open, formats and sends one row
-  per `FanTested` event through its console endpoint, and saves once at the
+  terminal task keeps the console response open, formats and writes one row
+  per `FanTested` event through its Tty output stream, and saves once at the
   end when the coordinator reports the threshold met. [C]
 - `fan_control` does not decide when a self-test starts: the `coordinator` task
   owns the timing, calls the tester when the system is idle for it, and
@@ -3865,12 +3923,15 @@ executor.
   sensor cycle so a consumer can tell a cycle completion from a state-only
   change. The event is posted by the task that publishes the change and runs
   in the `coordinator` task's dispatch context.
-- `temperature_control` never calls `executor`, never publishes `error_status`
-  or log entries, and keeps no system, test, factory, console or persistence
-  state. The executor consumes `StatusSource` to publish `SystemStatus`,
-  `FaultState` and the sensor and overtemperature `error_status` entries, to
-  drive the factory sensor step and to abort a running self-test when the
-  status requires it. Thermal and sensor-severe
+- `temperature_control` never calls `executor`, logs nothing for now (its own
+  log token for the overtemperature transition is OI-49) and keeps no system,
+  test, factory, console or persistence state. It publishes and clears
+  its own `Overtemperature` entry in `error_status` at the overheat latch
+  transition, in the temperature task context. The executor consumes
+  `StatusSource` to aggregate `SystemStatus` and `FaultState`, to drive the
+  factory sensor step and to abort a running self-test when the status
+  requires it, without publishing sensor or overtemperature entries on the
+  owner's behalf. Thermal and sensor-severe
   protection issue `Full` directly from the temperature task through
   `fan_control::set_full()`, so protection does not wait for the
   lower-priority business task.
@@ -4011,8 +4072,9 @@ Outputs:
   `set_speed(percent)` and `set_full()`; the per-channel effective results and
   fault arbitration stay in `fan_control` (Section 2.7.1).
 - The integer `TemperatureStatus` snapshot and its `StatusChanged` event
-  through `StatusSource`; the executor publishes system state and errors from
-  it.
+  through `StatusSource`; the executor aggregates system state and fault
+  arbitration from it, while this module publishes its own overtemperature
+  condition.
 
 A NaN value means the last cycle published nothing for that group; it is not
 by itself a fault, and the loop holds its state and skips the threshold tests
@@ -4286,7 +4348,10 @@ Recorder task path:
    temperature command output, resets the loop to `Off` and requests
    `fan_control::set_stop()`. Post the gate transition to the `coordinator`
    task so it stops any self-test or factory sequence; the sensor cycles keep
-   running. Clear both LED test blinks with `led::disable_test` and set
+   running. The executor publishes the `Undervoltage` entry in `error_status`
+   on this transition and clears it on release; the recorder task owns the
+   supervisor state and does not write the entry itself. Clear both LED test
+   blinks with `led::disable_test` and set
    READY's automatic pattern to `Blink`, so READY blinks and FAULT shows the
    other faults; the automatic FAULT target follows `error_status` with
    undervoltage excluded.
@@ -5322,22 +5387,24 @@ defaults until the user runs `update`. [P]
 
 ### 2.15 Factory test
 
-`test factory` is an interactive factory hardware test. It is available only
+`test factory` is an interactive factory hardware test and factory control
+belongs to the executor. It is available only
 from `Run` or `FaultFull`, not during startup, self-test or undervoltage. The
-executor starts it without changing anything and returns immediately; the
-test asks for confirmation through `status` and a printed question. The host
+executor's issuing terminal task starts it without changing anything and
+returns immediately; the executor's coordinator task runs the sequence, and
+the test asks for confirmation through `status` and a printed question. The host
 polls `factory_step` and `factory_prompt` and answers the printed question
 with `yes`, `no` or `abort`; these tokens are prompt answers, not commands.
 The factory test is the only interactive question-and-answer sequence. It
 formats the recorder but does not write a parameter record and does not
 require a loopback fixture. The console that started the test is the control
 console (the main test terminal), recorded by the executor, and is assumed
-good; the coordinator posts each question to that console's terminal task,
-which prints it through its console endpoint. The UART step's fixed string is
-posted the same way to the other terminal task. The coordinator never writes
-UART; prompt answers are parsed by the executor in the terminal task and
-validated and forwarded to the coordinator by it. These lines are the
-only unsolicited output. [C]
+good; the executor's coordinator task posts each question to that console's
+terminal task, which formats it and writes it through its Tty output stream.
+The UART step's fixed string is posted the same way to the other terminal
+task. The coordinator task never writes UART; prompt answers are parsed by the
+executor's terminal task and validated and forwarded to its coordinator task.
+These lines are the only unsolicited output. [C]
 
 1. Confirmation: clear `factory_result` to `none`, set `factory_step = confirm`
    and `factory_prompt = confirm`, and print
@@ -5502,7 +5569,7 @@ Prompt tokens:
 
 ### 2.17 Log
 
-- Purpose: forward leveled diagnostic lines live to registered line devices,
+- Purpose: forward leveled diagnostic lines live to registered output streams,
   mainly the `log` console command (Section 2.3.7). It keeps no history, ring
   or cache: a row is formatted, offered once and dropped if no matching device
   accepts it. Current active conditions are held by `error_status`
@@ -5534,69 +5601,72 @@ Prompt tokens:
   | `console` | `console::LOG_MODULE_NAME` | `console` |
   | `recorder` | `recorder::LOG_MODULE_NAME` | `recorder` |
 
-  There is no boot entry or `boot` token: the reset cause is reported only by
-  `status.reset_cause`. There is no `led` tag and `log` has no relation to the
+  The five tokens above are the settled set; adding a `temperature_control`
+  token for its own overtemperature transition is open with that module's
+  review. There is no boot entry or `boot` token: the reset cause is reported
+  only by `status.reset_cause`. There is no `led` tag and `log` has no relation to the
   `led` module; the tag names the source of an event, not a display target.
   The executor logs its system, parameter, self-test, factory and command
   state changes under its own token; `fan_control` and `recorder` log their
   own state changes, and the console module logs its I/O-level events under
   its token from the owning terminal task.
 - Init and workspace: `log::init()` runs once at startup in task context
-  before any log call or device registration, and reserves two fixed
-  workspace buffers from the `base` allocator: the entry's `text`
-  `base::LinearBuffer` with capacity `LOG_TEXT_CAPACITY` (512 bytes) and the
-  row `base::LinearBuffer` with capacity `LOG_LINE_CAPACITY` (1088 bytes).
-  Their capacities never change after `log::init()`, so no log call allocates.
-  The fixed module-private workspace holds the `LogEntry`, both buffers and the
-  bounded module-private sinks; it is static module state reused by every
-  call, not a per-call stack buffer. A log call resets both used lengths to 0
-  before formatting; the capacities stay fixed. The entry holds 8-byte time
-  (`clock::SteadyClock::TimePoint`), 4-byte `sequence`, the level, a
-  `base::StringView module` and the `base::LinearBuffer text`. The message
-  keeps at most `LOG_TEXT_CAPACITY` bytes in the buffer's used length
-  (`data_size()`); no terminator byte is stored. The bounded message sink
-  replaces CR, LF and NUL bytes in the input with spaces and stops storing
-  after 512 bytes, so overlong `write` or `writef` output is truncated; the
-  bounded row sink keeps the formatted row within 1088 bytes. The sinks check
-  the buffer capacity before writing, because `LinearBuffer::write` itself
-  treats a write past capacity as a defect. The cap is 512 bytes: it holds a
-  complete diagnostic message while keeping the fixed workspace within the
-  RAM budget. The types and constants are in Section 4.
+  before any log call or device registration, and reserves one fixed
+  workspace buffer from the `base` allocator: the entry's `text`
+  `base::LinearBuffer` with capacity `LOG_TEXT_CAPACITY` (512 bytes). Its
+  capacity never changes after `log::init()`, so no log call allocates. The
+  fixed module-private workspace holds the `LogEntry` and its buffer; it is
+  static module state reused by every call, not a per-call stack buffer. A
+  log call resets the used length to 0 before formatting; the capacity stays
+  fixed. The entry holds 8-byte time (`clock::SteadyClock::TimePoint`), 4-byte
+  `sequence`, the level, a `base::StringView module` and the
+  `base::LinearBuffer text`. The message keeps at most `LOG_TEXT_CAPACITY`
+  bytes in the buffer's used length (`data_size()`); no terminator byte is
+  stored. The bounded message sink replaces CR, LF and NUL bytes in the input
+  with spaces and stops storing after 512 bytes, so overlong `write` or
+  `writef` output is truncated; it checks the accepted count returned by the
+  nonblocking `LinearBuffer::write` and stops when the buffer is full. The cap
+  is 512 bytes: it holds a complete diagnostic message while
+  keeping the fixed workspace within the RAM budget. There is no separate row
+  buffer; rows are formatted directly into each matching output stream. The
+  types and constants are in Section 4.
 - Sequence: every call consumes one value from a 32-bit counter, including a
   call with no matching device, one filtered out by every device's level and
   one every matching device refuses. The counter starts at 0 at reset; a call
   stamps its current value and increments it modulo 2^32. The sequence stays
   in `LogEntry`; it is not a column of the CSV row.
-- Devices: `log::register_device(device, minimum_level)` registers one line
-  device and returns a move-only RAII `DeviceHandle`; destroying or
-  move-assigning the handle unregisters at most one slot. Registration runs
-  after `log::init()`. Multiple devices may be
-  registered at once, up to `LOG_DEVICE_CAPACITY` (4 proposed); a
-  registration when the table is full returns an empty handle and registers
-  nothing. Registration and handle destruction run in task context under the
-  same bounded critical section. The device object must outlive its handle. A
-  device receives entries whose severity is at or above its `minimum_level`:
-  `debug` receives every level, `error` only errors.
-- Device contract: a device provides
-  `bool write_line(base::StringView row)` and satisfies `log::Device`. It is
-  called in the logging caller's task context under the bounded log critical
-  section once for each matching registered device, with one complete row. It
-  must return promptly without blocking, allocating, calling `log`,
-  registering or destroying a handle, or retaining `row`; it returns true
-  when it takes the whole row and false to refuse it. A refusal drops the row
-  for that device only; there is no retry, queue, block or partial line. The
-  console endpoint supplies its own raw line device per console and, when
-  it takes a row, stages the whole row in its fixed buffer and notifies the
-  owning terminal task; it never sends from the log caller. The executor
-  registers that device for the console's `log` command and keeps the
-  returned handle in its own per-terminal session, and `log` exposes no
-  notification hook.
-- Writer: `log::write(LogLevel, module, text)` and `log::writef(LogLevel,
+- Devices: `log::register_device(device, minimum_level)` takes a
+  `base::OutputStream&` device and returns a move-only RAII `DeviceHandle`;
+  destroying or move-assigning the handle unregisters at most one slot.
+  Registration runs after `log::init()`. Multiple devices may be registered
+  at once, up to `LOG_DEVICE_CAPACITY` (4 proposed); a registration when the
+  table is full returns an empty handle and registers nothing. Registration
+  and handle destruction run in task context under the same bounded critical
+  section. The device object must outlive its handle. A device receives
+  entries whose severity is at or above its `minimum_level`: `debug` receives
+  every level, `error` only errors.
+- Device contract: the output stream is written in the logging caller's task
+  context under the bounded log critical section, once per matching registered
+  device, with one complete CSV row through `base::format_to`. It must be a
+  nonblocking `base::OutputStream` whose `write` accepts bytes promptly
+  without blocking, allocating, calling `log`, changing a registration or
+  retaining the written memory. When formatting succeeds, `log` calls
+  `device.flush()` to mark the end of the row; the device may use that call to
+  append its framing or commit its bytes. A short write or failed flush drops
+  the unwritten remainder for that device only; there is no retry, queue,
+  rollback or block, so a full stream may truncate the row. During an active
+  `log` command the executor supplies a nonbuffering framing view over the
+  issuing Tty's `console::OutputStream`; the view enables line checksum
+  tracking, appends the checksum and CRLF in `flush()` and flushes the console
+  stream without waiting. The executor registers the view for the command and
+  keeps the returned handle in its per-terminal session; output on that Tty is
+  exclusive to the view while the command is active.
+- Formatting: `log::write(LogLevel, module, text)` and `log::writef(LogLevel,
   module, format, args...)` take `module` and `text` as `base::StringView`
-  and take no `char*` argument; they use the `base` `Writer` and `Formatter`
-  facility over the bounded module-private sinks wrapped around the workspace
-  `base::LinearBuffer`s, with no bespoke printf subset. Each call runs in
-  task context, never allocates and uses the one fixed workspace instead of
+  and take no `char*` argument; they use the `base` `format_to` and `Formatter`
+  facility over a bounded message sink wrapped around the workspace
+  `base::LinearBuffer`, with no bespoke printf subset. Each call runs in task
+  context, never allocates and uses the one fixed message workspace instead of
   caller stack storage. It runs under one bounded interrupt-mask critical
   section at the priority-2 `BASEPRI` threshold used by the 1-wire bit
   sections: the priority-0 PA15 undervoltage EXTI and priority-1 SysTick stay
@@ -5604,14 +5674,16 @@ Prompt tokens:
   it samples `clock::SteadyClock::now()`, consumes the sequence and scans the
   device table; if no registered device accepts the level, it returns without
   formatting. Otherwise it fills the workspace entry, renders the sanitized,
-  truncated message into `entry.text`, formats one complete row into the
-  workspace row buffer (the prefix is at most 41 bytes and a fully quoted
-  512-byte message is at most 1026 bytes, so the row is at most 1067 bytes),
-  then calls `write_line` for every matching registered device in slot order.
-  The section is bounded by the 512-byte message, the 1088-byte row and at
-  most four prompt device calls, so task switches and the lower-priority
-  interrupts wait only for that work. A log call is never made from an ISR,
-  the CPU fault routine or the 1 ms paths.
+  truncated message into `entry.text`, and then for every matching registered
+  device formats the row directly into that stream (the prefix is at most 41
+  bytes and a fully quoted 512-byte message is at most 1026 bytes, so the row
+  is at most 1067 bytes) and calls `flush()`. The section is bounded by the
+  512-byte message, one row formatting per matching device and at most four
+  prompt device calls, so task switches and the lower-priority interrupts wait
+  only for that work. The Tty ring updates reachable from the view and the
+  watcher callbacks use short scheduler critical sections; formatting runs
+  outside those inner sections. A log call is never made from an ISR, the CPU
+  fault routine or the 1 ms paths.
 - Line format: one complete CSV data row `time_ms,level,module,message` with
   no column-name row, checksum or CRLF. `time_ms` is the entry's uptime in
   milliseconds, `level` is the lowercase severity token and `module` is the
@@ -5619,18 +5691,21 @@ Prompt tokens:
   quoted when it contains a comma, a double quote or leading or trailing
   whitespace, with embedded double quotes doubled. The row never contains CR
   or LF. The executor adds the column-name row, checksum, CRLF and stream
-  framing in the issuing terminal task and owns its wire line buffer; the
-  console review settles the raw device buffer and notification details
-  (OI-48).
+  framing in the issuing terminal task's nonbuffering view over `tty.output()`
+  and owns the stream lifecycle and termination framing; there is no row
+  buffer or staging.
 - What is logged: application modules record significant events, not periodic
   samples. Covered events are system state transitions, fault set and clear,
   undervoltage entry and release, self-test results, per-fan `min_pwm`
   changes, parameter updates, factory steps and reboot requests. `sensors`
   logs its group status transitions under its own token; `executor` logs
-  overtemperature, self-test, factory, parameter and system transitions under
-  its token, and `temperature_control` logs nothing. Drivers return status
-  to their callers; the caller logs. The 100 ms fan loop and the sensor
-  cycles write nothing while the state is unchanged. [P]
+  self-test, factory, parameter and system transitions under its token.
+  `temperature_control` owns the overtemperature transition and its
+  `error_status` entry; whether it logs that transition under a new
+  `temperature_control` token or logs nothing remains open in its module
+  review, and the executor never logs it on another module's behalf. Drivers
+  return status to their callers; the caller logs. The 100 ms fan loop and
+  the sensor cycles write nothing while the state is unchanged. [P]
 - Independence: `log` and `error_status` never call each other. A log call
   never adds, replaces or clears an active condition, and updating
   `error_status` never appends a log entry by itself; the module that owns the
@@ -5688,23 +5763,31 @@ Prompt tokens:
   identifiers and not a way to locate source code. The command never prints
   history or a cleared condition. The executor calls `error_status::snapshot()`
   in the issuing terminal task, adds the common header, CSV quoting and
-  per-line CRC and sends the framed response through its console endpoint. [C]
+  per-line CRC and writes the framed response through its Tty output stream. [C]
 - Ownership: a module publishes and clears the entries for the conditions it
   owns; `error_status` only stores them, derives the fixed level, token and
   message and updates the automatic FAULT state through `led::set`; it makes no
-  fault detection, arbitration or recovery decision. `fan_control` publishes
-  each channel's active fan fault (warning variants `UnderSpeedWarning`,
-  `EarlyAging`, `ReplaceWarning`; severe variants `FanMissing`, `UnderSpeedSevere`,
-  `ReplaceSevere`, `Unstable`, `OutOfRange`; device `Fan1` to `Fan5`), clears
-  the channel entry when its self-test starts and sets the result or restored
-  fault at completion or cancel. The executor publishes each sensor
-  group's `SensorWarning` or `SensorSevere` condition (device `SensorCtrl` or
-  `SensorEnv`), the protection `Undervoltage` and `Overtemperature` entries
-  (device `Power`), and the severe `FactoryTest` entries for failed factory
-  steps (failed item as device) or cancellation with no failed step (device
-  `None`). `sensors` logs its own group status transitions under its token,
-  while the executor logs protection, self-test, factory and system
-  transitions under the `executor` token. `recorder` publishes its active
+  fault detection, arbitration or recovery decision. Every condition has
+  exactly one owner and no module publishes or clears another module's
+  entries. `fan_control` publishes each channel's active fan fault (warning
+  variants `UnderSpeedWarning`, `EarlyAging`, `ReplaceWarning`; severe variants
+  `FanMissing`, `UnderSpeedSevere`, `ReplaceSevere`, `Unstable`, `OutOfRange`;
+  device `Fan1` to `Fan5`), clears the channel entry when its self-test starts
+  and sets the result or restored fault at completion or cancel. `sensors`
+  publishes and clears each sensor group's `SensorWarning` or `SensorSevere`
+  condition (device `SensorCtrl` or `SensorEnv`) at the completed cycle that
+  changes the group status. `temperature_control` publishes and clears the
+  protection `Overtemperature` entry (device `Power`) at the latch transition
+  that changes its overheat state. The executor publishes only its own
+  protection `Undervoltage` entry (device `Power`) and the severe `FactoryTest`
+  entries for failed factory steps (failed item as device) or cancellation with
+  no failed step (device `None`). The executor's coordinator task aggregates
+  `SystemStatus` and `FaultState` and observes sensor and temperature status to
+  arbitrate system state and self-test abort, but never calls
+  `error_status::set` or `clear` on behalf of another module. `sensors` logs
+  its own group status transitions under its token, while the executor logs
+  undervoltage, self-test, factory and system transitions under the `executor`
+  token. `recorder` publishes its active
   storage condition as
   `StorageWarning` or `StorageSevere` (device `Flash`). The level rules are
   fixed: a clean empty region or a successful load/rewrite raises no fault;
@@ -5717,12 +5800,14 @@ Prompt tokens:
   mode clears all normal entries before any factory step runs; while factory
   mode is active, normal producers do not publish entries and recorder storage
   reporting is suppressed except for the `StorageSevere` published by a
-  failed format (Section 2.13.9). When undervoltage aborts factory mode and
-  normal control resumes, the executor clears residual `FactoryTest` entries
-  and normal producers republish their active conditions. A producer updates
-  `error_status` at the same transition that changes its fault or status
-  state and clears the entry when the condition ends; when the transition is
-  also logged, the producer calls `log` separately in the same task context.
+  failed format (Section 2.13.9). The mechanism by which normal producers are
+  gated while factory mode is active remains open. When undervoltage aborts
+  factory mode and normal control resumes, the executor clears residual
+  `FactoryTest` entries and normal producers republish their active
+  conditions. A producer updates `error_status` at the same transition that
+  changes its fault or status state and clears the entry when the condition
+  ends; when the transition is also logged, the producer calls `log`
+  separately in the same task context.
 - Relation to `FaultState`: `FaultState` and `SystemStatus` continue to serve
   fault arbitration and `status`; `error_status` does not replace them and
   `errors` does not read them directly. Producers update `error_status` from
@@ -5815,32 +5900,33 @@ Prompt tokens:
 
 ### 2.19 Command executor
 
-- Purpose and split: `executor` owns both the system/business flows and the
-  console command service. It registers four tasks: `fault` (priority 1,
+- Purpose and split: `executor` owns system/business flows, factory control and
+  the console command service; every command execution and every factory
+  step/answer belongs to it. It registers four tasks: `fault` (priority 1,
   watchdog monitor and feed), `coordinator` (priority 7, system and business
   flows), and one terminal task per console, `terminal0` (USART0) and
   `terminal1` (USART1), both at priority 8. The coordinator owns the system
   state machine, global fault arbitration, self-test and factory sequencing,
-  the parameter manager, `SystemStatus` and `error_status` publication, and
-  watchdog check-ins, and consumes the temperature status through
-  `temperature_control::get_status_source()`. Each terminal task assembles
-  lines, echoes input, accepts Ctrl-C and backspace, enforces the 96-character
-  limit, validates the optional `#<CRC32>`, performs lexical parsing and
-  semantic validation, executes every command and factory prompt answer,
-  gathers integer/string query data, formats all responses, prompts and log
-  rows with base formatting, and adds CSV quoting, per-line CRC, CRLF and
-  framing. The `console` module owns only the two console I/O endpoints over
-  `uart::Port` and their raw log line devices: it moves received and
-  transmitted bytes and never parses, formats, checksums or interprets a
-  line. The executor never accesses UART registers directly. [C]
-- Console has no task: each `uart::Port` requires exactly one consumer, one
-  submitting task and one `TxDone` watcher, and its terminal task is that
-  owner. A console endpoint has no timer, poll loop or autonomous work; RX
-  data, TX completion and log-device readiness all post events to the owning
-  terminal task, which performs the work. A third console task would add a
-  stack and wait context and force TX ownership handoff or cross-task relaying
-  with nothing of its own to run, so `console` registers no task
-  (Section 1.5). [C]
+  the parameter manager, `SystemStatus`/`FaultState` publication, its own
+  `Undervoltage`/`FactoryTest` `error_status` entries, and watchdog check-ins,
+  and consumes the temperature status through
+  `temperature_control::get_status_source()`. Each terminal task owns its
+  `console::Tty` and watcher, assembles lines from the Tty input stream,
+  accepts Ctrl-C and backspace, enforces the 96-character limit, validates the
+  optional `#<CRC32>`, performs lexical parsing and semantic validation,
+  executes every command and factory prompt answer, gathers integer/string
+  query data, formats all responses, prompts and log rows with base formatting,
+  and adds CSV quoting, per-line CRC, CRLF and framing through the Tty output
+  stream. The `console` module owns only the two taskless `console::Tty`
+  objects over `uart::Port`: it buffers, echoes and moves bytes and never
+  parses, formats, checksums or interprets a line. The executor never accesses
+  UART registers directly. [C]
+- Console has no task: each `uart::Port` needs one owning `Tty`, one watcher
+  and one event dispatcher, and its terminal task supplies that watcher. A Tty
+  has no timer, poll loop or autonomous work; RX data and TX completion post
+  port events to the owning terminal task, which dispatches them and wakes the
+  stream waiters. A third console task would add a stack and wait context with
+  nothing of its own to run, so `console` registers no task (Section 1.5). [C]
 - Cross-task coordination and state: the coordinator and the terminal tasks
   exchange bounded executor-internal requests and progress events through
   each task's watcher. A terminal task submits parameter staging/reset/discard
@@ -5848,9 +5934,9 @@ Prompt tokens:
   prompt answers, `test led` state checks, and `reboot` cancellation to the
   coordinator; the coordinator posts test progress rows, prompt deliveries,
   the factory format request, completion notices and factory-state changes
-  back. Per-terminal session state — parser, line assembly, echo setting,
-  output/wire line buffer, console endpoint copy, `log` device handle and open
-  response stream — is touched only by its owning terminal task. Shared state —
+  back. Per-terminal session state — parser, line assembly, Tty and its
+  watcher, echo switch, log view handle and open response stream — is touched
+  only by its owning terminal task. Shared state —
   the write lock, active command and originating console, bounded FIFO
   entries, factory control console, startup enable flag, pending request and
   event routing, and the coordinator's staged and published parameter
@@ -5865,25 +5951,23 @@ Prompt tokens:
   `terminal1`; the command service stays disabled until step 12 makes the
   consoles available (Section 1.7). While disabled, each terminal task drains
   and discards received input and produces no response. Each terminal task
-  opens its console endpoint and port when it begins. On a normal shutdown the
-  coordinator releases its `Tester` and `StatusSource` copies before the fans
-  are cut (Section 1.7); each terminal task cancels its log stream, releases
-  its `log` device handle while the console raw device is still alive, drops
-  its endpoint and port copies and returns; the shared volatile state is
-  discarded on reset. An abnormal reset never runs this path. [C]
-- Boundary with the console I/O endpoint: the endpoint delivers received
-  bytes and transmits complete wire lines or raw echo bytes by ownership
-  through the port; its line buffer is the only output staging and the
-  executor never touches `uart::Port` or the wire registers. Each endpoint
-  also provides its console's raw `log` line device, which stages one whole
-  row in a fixed buffer from the logging caller and notifies the owning
-  terminal task without sending. A line rejected by checksum or lexical parse
-  is formatted as `FAILED` with `E_CHECKSUM`, `E_SYNTAX` or
-  `E_UNKNOWN_COMMAND` by the same terminal task without execution. The
-  executor's output-formatting sources are the only place that converts
-  integer snapshots to `F32`; its coordinator and its parser, command, lock
-  and request/event sources are integer-only, and no formatted value crosses
-  tasks. [C]
+  constructs its `console::Tty` with its port and watcher when it begins. On a
+  normal shutdown the coordinator releases its `Tester` and `StatusSource`
+  copies before the fans are cut (Section 1.7); each terminal task cancels its
+  log stream, releases its `log` device handle while the Tty output stream is
+  still alive, destroys its Tty (unregistering its watch handles before
+  releasing the port and ring buffers) and returns; the shared volatile state
+  is discarded on reset. An abnormal reset never runs this path. [C]
+- Boundary with the console I/O streams: `Tty` owns the port, RX and TX rings,
+  nonblocking streams, echo and line CRC state; it delivers received bytes
+  and transmits ring segments through the port. The executor builds and
+  formats every line and never touches `uart::Port` or the wire registers. A
+  line rejected by checksum or lexical parse is formatted as `FAILED` with
+  `E_CHECKSUM`, `E_SYNTAX` or `E_UNKNOWN_COMMAND` by the same terminal task
+  without execution. The executor's output-formatting sources are the only
+  place that converts integer snapshots to `F32`; its coordinator and its
+  parser, command, lock and request/event sources are integer-only, and no
+  formatted value crosses tasks. [C]
 - Write lock: the executor owns one global write lock as logical state, not
   an RTOS mutex. It records the active write command, its originating console
   and its phase, and a bounded FIFO of waiting parsed requests (at most one
@@ -5915,7 +5999,8 @@ Prompt tokens:
   - `get`: no lock; the terminal task reads the coordinator's published
     parameter/live snapshot and the live statistics
     (`schedule::cpu_usage_permille()` and `base::ram_stats()`), formats the
-    integer/string fields in the requested order and sends the framed rows. [C]
+    integer/string fields in the requested order and writes the framed rows
+    through its Tty output stream. [C]
   - `update`: the terminal task holds the lock and asks the coordinator to
     validate the staged set and build the complete candidate through
     `recorder::set` (RAM only), then calls `recorder::save` once. On `Saved`
@@ -5947,14 +6032,15 @@ Prompt tokens:
     `E_BUSY`. The terminal tasks track the factory state from coordinator
     events: during `Confirm` normal commands still run; once factory mode is
     active (after `yes`) all writes other than prompt answers and `reboot` are
-    rejected with `E_BUSY`. The coordinator emits prompt events to the target
-    terminal task — each question to the control console's terminal task and
-    the fixed UART test string to the other console's terminal task — and each
-    target task formats and sends through its own console endpoint. When the
-    factory sequence reaches its format step, the coordinator posts the format
-    request to the issuing terminal task, which calls `recorder::format()`
-    once and forwards the `FormatResult` to the coordinator; a `Failed` result
-    publishes `StorageSevere` even in factory mode (Section 2.13.9). Bare
+    rejected with `E_BUSY`. The executor's coordinator task emits prompt events
+    to the target terminal task — each question to the control console's
+    terminal task and the fixed UART test string to the other console's
+    terminal task — and each target task formats and writes through its own
+    Tty output stream. When the factory sequence reaches its format step, the
+    coordinator task posts the format request to the issuing terminal task,
+    which calls `recorder::format()` once and forwards the `FormatResult` to
+    the coordinator task; a `Failed` result publishes `StorageSevere` even in
+    factory mode (Section 2.13.9). Bare
     tokens are recognized and parsed by the terminal parser before normal
     command parsing, validated for prompt/state and control-console ownership
     (`yes`/`no` only on the control console, `abort` on both), forwarded to
@@ -5967,33 +6053,36 @@ Prompt tokens:
     validate the current state, rejects with `E_BUSY` during self-test or
     factory mode and with `E_STATE` during undervoltage, then calls
     `led::enable_test(Id)` for `on` or `led::disable_test(Id)` for `off` and
-    formats the result. [P]
+    formats and writes the result. [P]
   - `errors`: no lock; the terminal task calls `error_status::snapshot()`,
-    formats the rows, sends the framed response and destroys the move-only
+    formats the rows, writes the framed response and destroys the move-only
     list in the same task. [C]
-  - `log`: no lock; the terminal task validates the requested level, gets its
-    console endpoint's raw line device, calls `log::register_device(device,
-    minimum_level)` and keeps the returned handle in its session. The console
-    device stages a notified row without sending; the terminal task formats
-    the column-name row and each frame (checksum, CRLF and termination rule)
-    and sends them through its console endpoint. Invalid or missing level is
-    `E_ARGUMENT`. [P]
+  - `log`: no lock; the terminal task validates the requested level, creates
+    a nonbuffering framing view over its Tty output stream, enables its line
+    checksum tracking, calls `log::register_device(view, minimum_level)` and
+    keeps the returned handle in its session. The view writes each matching
+    row directly, appends the checksum and CRLF in `flush()` and flushes
+    without waiting; output on that Tty is exclusive to the view while the
+    command is active, and a full or busy ring drops unwritten bytes with no
+    queue or retry. The terminal task writes the column-name row before
+    registering, and cancels the stream by destroying the handle when ending
+    the command. Invalid or missing level is `E_ARGUMENT`. [P]
   - `status`: no lock; the terminal task gathers the coordinator's published
     `SystemStatus`/`FaultState` snapshot, the live temperature status, the
     CPU/RAM statistics, the live `led::test_enabled(Id)` flags and the live
     `recorder::get_state()` value, formats the complete `key,value` body in
-    the whitelisted output formatter and sends it. There is no record count
+    the whitelisted output formatter and writes it. There is no record count
     row. [C]
   - `version`, `help`: no lock; the executor owns the command metadata,
     formats the static version rows or help text lines in the issuing
     terminal task, adds checksums and framing and sends them. [P]
-  - `echo`: no lock; the issuing terminal task updates its own per-console
-    echo setting and returns success; the setting applies to its own input
-    echo only. [P]
+  - `echo`: no lock; the issuing terminal task calls `Tty::set_echo_enabled` on
+    its own Tty and returns success; the setting applies to its own input echo
+    only. [P]
   - `reboot`: bypasses the lock. The issuing terminal task asks the
-    coordinator to cancel any active self-test/factory sequence, sends the
-    `OK` header through its console endpoint and waits for the UART to become
-    idle (`tx_idle()`), then calls `schedule::reboot()`. Normal shutdown
+    coordinator to cancel any active self-test/factory sequence, writes the
+    `OK` header through its Tty output stream, flushes it and waits for
+    `tx_idle()`, then calls `schedule::reboot()`. Normal shutdown
     retires the coordinator, both terminal tasks and every other task,
     `fan_control` cuts the channels and `main` runs the destructors; any
     still-open test stream ends at reset. Staged values are never saved and
@@ -6002,17 +6091,19 @@ Prompt tokens:
   command-induced state changes under its `executor` token from the task that
   owns the transition. `fan_control`, `sensors` and `recorder` log their own
   state changes; the console module logs its I/O-level events under its
-  `console` token from the owning terminal task. The coordinator publishes
-  active fault conditions through `error_status::set` and `clear`; the
+  `console` token from the owning terminal task. The executor publishes only
+  its own `Undervoltage` and `FactoryTest` entries through
+  `error_status::set` and `clear`; it never publishes or clears sensor,
+  overtemperature, fan or storage entries on another module's behalf. The
   terminal tasks' only `log` calls are the issuing `log` subscription, and
   they never call `error_status::set` or `led::set` outside the command paths
   above. [P]
-- Interface note: the exact console I/O endpoint and raw line device
-  interface, the coordinator-to-terminal request variants and progress event
-  or wakeup shape, the business activation API, and the static FIFO and shared
-  state layouts are settled in the console and executor module reviews; the
-  responsibilities, four-task model, console taskless rule, lock rules and
-  command flows above are normative. [O]
+- Interface note: the `console::Tty`/stream interface is settled in
+  Section 2.3.1 and Section 4; the coordinator-to-terminal request variants
+  and progress event or wakeup shape, the business activation API, and the
+  static FIFO and shared state layouts are settled in the executor module
+  review; the responsibilities, four-task model, console taskless rule, lock
+  rules and command flows above are normative. [O]
 
 ---
 
@@ -6141,8 +6232,8 @@ incomplete channel's `min_pwm` and `min_pwm_learned` are unchanged; completed
 console-triggered rows keep their updates. [P]
 
 A console-triggered test is requested through the executor in the issuing
-terminal task, which holds the write lock, formats and sends the
-`FanTested`/`TestDone` rows through that console's endpoint; the power-on and
+terminal task, which holds the write lock, formats and writes the
+`FanTested`/`TestDone` rows through its Tty output stream; the power-on and
 recovery tests are started by the coordinator directly and produce no console
 rows. In both cases the coordinator task starts and sequences the `Tester`.
 For a console-triggered test, at `TestDone` the issuing terminal task
@@ -6210,14 +6301,14 @@ The format step leaves the recorder empty with its record caches cleared and
 its superblock cache invalidated, and no factory step writes a parameter
 record. [P]
 
-The coordinator task owns the factory state and prompt state. The executor's
-terminal tasks record the control console at `test factory`, execute the
-format call when the coordinator requests the format step, carry prompt lines
-and the fixed UART test string between the coordinator and the target
-terminal tasks, parse the bare tokens and validate prompt ownership/state,
-forward accepted answers to the coordinator and format every printed line and
-response; the console I/O module only transmits the complete wire lines
-through the target console endpoint. [C]
+Factory control belongs to the executor: its coordinator task owns the factory
+state and prompt state. The executor's terminal tasks record the control
+console at `test factory`, execute the format call when the coordinator
+requests the format step, carry prompt lines and the fixed UART test string
+between the coordinator and the target terminal tasks, parse the bare tokens
+and validate prompt ownership/state, forward accepted answers to the
+coordinator and format every printed line and response; the console I/O
+module only buffers, echoes and transmits bytes through each Tty. [C]
 
 ---
 
@@ -6322,9 +6413,127 @@ public:
 };
 
 /**
- * @brief An owning linear byte buffer with a capacity and a used length.
+ * @brief Event posted when an input stream has data to read.
  */
-class LinearBuffer
+enum class InputEvent : U16
+{
+    ReadReady, ///< At least one byte can be read or a line is complete.
+};
+
+/**
+ * @brief Event posted when an output stream can accept data.
+ */
+enum class OutputEvent : U16
+{
+    WriteReady, ///< The stream has room for at least one byte.
+};
+
+/**
+ * @brief Nonblocking byte input interface.
+ *
+ * @note Every method returns immediately; no method blocks or waits for data.
+ * A caller that gets no progress waits for readiness on an
+ * `AsyncInputStream` before retrying.
+ */
+class InputStream
+{
+public:
+    /**
+     * @brief Reports the next byte without consuming it.
+     *
+     * @return The next byte as 0-255, or -1 when no byte is available.
+     */
+    virtual S32 peek() noexcept = 0;
+    /**
+     * @brief Consumes one byte.
+     *
+     * @return The byte as 0-255, or -1 when no byte is available.
+     */
+    virtual S32 read_byte() noexcept = 0;
+    /**
+     * @brief Copies available bytes into `out`.
+     *
+     * @param[in, out] out Destination; the first `return` bytes are written.
+     *
+     * @return Copied byte count, or 0 when no byte is available.
+     */
+    virtual Size read(Span<Byte> out) noexcept = 0;
+    /**
+     * @brief Reads one line from the stream without waiting.
+     *
+     * @note Returns 0 with nothing consumed when no complete line is
+     * available and `out` is not full. When a line terminator is reached, the
+     * bytes before it are copied, the terminator (CRLF or lone LF) is
+     * consumed and stripped, and the copied count is returned; the remainder
+     * stays in the stream. When `out` fills before a terminator, the copied
+     * count is returned immediately and the remainder stays; the caller must
+     * read it with further calls. A complete empty line consumes its
+     * terminator and returns 0.
+     *
+     * @param[in, out] out Destination for the line bytes, without terminator.
+     *
+     * @return Copied byte count, or 0 when no complete line is available and
+     * the span is not full.
+     */
+    virtual S32 read_line(Span<Byte> out) noexcept = 0;
+};
+/**
+ * @brief Nonblocking byte output interface.
+ *
+ * @note Every method returns immediately; no method blocks or waits for room.
+ * Partial writes are allowed, and a caller that cannot make progress waits
+ * for readiness on an `AsyncOutputStream` before retrying.
+ */
+class OutputStream
+{
+public:
+    /**
+     * @brief Writes one byte when the stream has room.
+     *
+     * @param[in] value Byte to append.
+     *
+     * @return 1 when accepted, 0 when the stream is full or busy.
+     */
+    virtual Size write(Byte value) noexcept = 0;
+    /**
+     * @brief Appends as many bytes as the stream accepts.
+     *
+     * @param[in] bytes Bytes to append.
+     *
+     * @return Accepted byte count, from 0 through `bytes.size()`.
+     */
+    virtual Size write(Span<const Byte> bytes) noexcept = 0;
+    /**
+     * @brief Commits buffered output early.
+     *
+     * @return True when the stream has no pending output to wait for, false
+     * when committed output is still in flight; buffered data is retained for
+     * a later call.
+     */
+    virtual bool flush() noexcept = 0;
+};
+
+/**
+ * @brief Nonblocking input stream with readiness notification.
+ */
+class AsyncInputStream : public InputStream, public IWatched<InputEvent>
+{
+};
+
+/**
+ * @brief Nonblocking output stream with readiness notification.
+ */
+class AsyncOutputStream : public OutputStream, public IWatched<OutputEvent>
+{
+};
+
+/**
+ * @brief An owning linear byte buffer with a capacity and a used length.
+ *
+ * @note Implements `OutputStream`: `write` appends up to the remaining
+ * capacity and returns the accepted count, and `flush` is always true.
+ */
+class LinearBuffer : public OutputStream
 {
 public:
     LinearBuffer() noexcept;
@@ -6338,8 +6547,9 @@ public:
     void resize_buffer(U32 buffer_size, bool copy) noexcept;
     void resize_data(U32 data_size) noexcept;
 
-    void write(Byte value) noexcept;
-    void write(Span<const Byte> bytes) noexcept;
+    Size write(Byte value) noexcept override;
+    Size write(Span<const Byte> bytes) noexcept override;
+    bool flush() noexcept override;
 
     Byte* data() noexcept;
     const Byte* data() const noexcept;
@@ -6383,10 +6593,15 @@ public:
 };
 
 /**
- * @brief An owning wrap-around byte ring; one writer and one reader
- * context.
+ * @brief An owning wrap-around byte ring implementing both stream interfaces.
+ *
+ * @note One writer and one reader context; ring updates shared across task
+ * contexts use a short scheduler critical section. `write` accepts up to the
+ * free space and returns the count; `flush` is always true. `read_line`
+ * follows the `InputStream` contract and leaves an overlong remainder in the
+ * ring.
  */
-class RingBuffer
+class RingBuffer : public InputStream, public OutputStream
 {
 public:
     RingBuffer() noexcept;
@@ -6401,9 +6616,13 @@ public:
     U32 used() const noexcept;
     U32 free() const noexcept;
 
-    void write(Byte value) noexcept;
-    void write(Span<const Byte> bytes) noexcept;
-    U32 read(Span<Byte> out) noexcept;
+    S32 peek() noexcept override;
+    S32 read_byte() noexcept override;
+    Size read(Span<Byte> out) noexcept override;
+    S32 read_line(Span<Byte> out) noexcept override;
+    Size write(Byte value) noexcept override;
+    Size write(Span<const Byte> bytes) noexcept override;
+    bool flush() noexcept override;
 };
 
 /**
@@ -6872,58 +7091,31 @@ public:
  *
  * The primary is declared only. Each specialization provides
  * `constexpr void parse(Span<const char> spec)` and
- * `template <typename Sink> void write(Sink& out, const T& value) const`.
+ * `bool write(OutputStream& out, const T& value) const`; `write` returns
+ * false as soon as the stream accepts fewer bytes than requested.
  */
 template <typename T>
 struct Formatter;
 
 /**
- * @brief A text sink over a byte backend with `write(Byte)` and
- * `write(Span<const Byte>)`.
+ * @brief Formats one validated format expansion into an output stream.
+ *
+ * @note Expands through a fold expression into nonblocking `write` calls.
+ * Stops at the first short write: no retry, rollback or allocation. Returns
+ * true when the stream accepted every byte.
+ *
+ * @tparam Args Argument types accepted by the format string.
+ * @param[in, out] out Destination stream.
+ * @param[in] format Compile-time-checked format string.
+ * @param[in] args Arguments to format.
+ *
+ * @return True when every formatted byte was accepted, false after a short
+ * write.
  */
-template <typename Backend>
-class Writer
-{
-public:
-    /**
-     * @brief Creates the sink over one backend.
-     *
-     * @param[in] backend Storage that receives the bytes.
-     * @param[in] checksum_enabled Track the CRC-32 of every byte written.
-     */
-    explicit Writer(Backend& backend, bool checksum_enabled = false) noexcept;
-
-    /**
-     * @brief Reports the tracking state.
-     *
-     * @return True when CRC-32 tracking is on.
-     */
-    bool checksum_enabled() const noexcept;
-    /**
-     * @brief Turns CRC-32 tracking on or off.
-     *
-     * @note Set before the first byte; the accumulator is not recomputed.
-     *
-     * @param[in] enabled Track or stop tracking.
-     */
-    void set_checksum_enabled(bool enabled) noexcept;
-
-    void write(Byte value) noexcept;
-    void write(Span<const Byte> bytes) noexcept;
-
-    template <typename... Args>
-    void format(FormatString<typename TypeIdentity<Args>::Type...> fmt,
-                Args&&... args) noexcept;
-
-    /**
-     * @brief Appends the checksum suffix.
-     *
-     * @note Appends `#` and the eight uppercase hex digits of the CRC-32
-     * over the bytes written so far; the suffix is not covered; does
-     * nothing when tracking is off.
-     */
-    void append_checksum() noexcept;
-};
+template <typename... Args>
+bool format_to(OutputStream& out,
+               FormatString<typename TypeIdentity<Args>::Type...> fmt,
+               Args&&... args) noexcept;
 
 /**
  * @brief Whether a callable accepts one argument list.
@@ -7049,6 +7241,114 @@ concept MatchesEventCallback =
     };
 
 } // namespace base
+
+namespace console
+{
+
+/**
+ * @brief Console output stream with TX line checksum controls.
+ *
+ * @note Nonblocking `base::AsyncOutputStream` over the Tty TX ring; written
+ * bytes feed a CRC-32/ISO-HDLC accumulator for the current line while
+ * tracking is enabled. `flush()` commits pending bytes early and returns
+ * false while output remains in flight, retaining the ring contents.
+ */
+class OutputStream : public base::AsyncOutputStream
+{
+public:
+    /**
+     * @brief Reports whether line CRC tracking is on.
+     *
+     * @return True when written bytes feed the CRC accumulator.
+     */
+    bool checksum_enabled() const noexcept;
+    /**
+     * @brief Turns line CRC tracking on or off.
+     *
+     * @note Set before the first byte of a line; the accumulator is not
+     * recomputed.
+     *
+     * @param[in] enabled Track or stop tracking.
+     */
+    void set_checksum_enabled(bool enabled) noexcept;
+    /**
+     * @brief Appends the checksum suffix when tracking is on.
+     *
+     * @note Appends `#` and the eight uppercase hexadecimal digits of the
+     * CRC-32 over the current line's bytes; the suffix is not covered.
+     * Tracking off does nothing.
+     */
+    void append_checksum() noexcept;
+    /**
+     * @brief Reports whether all committed output has left the UART.
+     *
+     * @return True when no committed bytes remain in the ring, no segment is
+     * in flight and the wire is idle.
+     */
+    bool tx_idle() const noexcept;
+};
+
+/**
+ * @brief Taskless owner of one console's UART, rings, streams and echo.
+ *
+ * @note The owning terminal task constructs one Tty with its watcher; the
+ * Tty registers the port's `RxData` and `TxDone` callbacks there, so
+ * callbacks and ordinary stream calls run in that task's context. A `log`
+ * framing view writes the TX ring from the logging caller's context under the
+ * log critical section; ring updates reachable from more than one context use
+ * short scheduler critical sections. The Tty input stream carries raw input
+ * bytes; `read_line` consumes and strips CRLF or lone LF, and returns 0 with
+ * nothing consumed when no complete line is available and the span is not
+ * full. Echo is enabled by default and echoes subsequent input bytes with
+ * Linux terminal behavior, bypassing line CRC and sharing the TX ring.
+ */
+class Tty
+{
+public:
+    /**
+     * @brief Creates the Tty and its port on the given watcher.
+     *
+     * @param[in] which Console served by this Tty.
+     * @param[in, out] watcher Terminal task watcher for port callbacks.
+     */
+    Tty(uart::Which which, base::Watcher& watcher) noexcept;
+    /**
+     * @brief Unregisters watch handles, then releases port and rings.
+     */
+    ~Tty() noexcept;
+
+    Tty(const Tty&) = delete;
+    Tty& operator=(const Tty&) = delete;
+    Tty(Tty&&) = delete;
+    Tty& operator=(Tty&&) = delete;
+
+    /**
+     * @brief Returns the nonblocking input stream.
+     *
+     * @return Input stream over the Tty RX ring.
+     */
+    base::AsyncInputStream& input() noexcept;
+    /**
+     * @brief Returns the console output stream.
+     *
+     * @return Output stream over the line-buffered TX ring.
+     */
+    OutputStream& output() noexcept;
+    /**
+     * @brief Reports the echo switch.
+     *
+     * @return True when subsequent input bytes are echoed.
+     */
+    bool echo_enabled() const noexcept;
+    /**
+     * @brief Changes the echo switch for subsequent input bytes.
+     *
+     * @param[in] enabled Enable or disable echo.
+     */
+    void set_echo_enabled(bool enabled) noexcept;
+};
+
+} // namespace console
 
 namespace base::chrono
 {
@@ -7403,8 +7703,7 @@ struct ResetInfo
 };
 
 inline constexpr U32 LOG_TEXT_CAPACITY   = 512;  ///< Message buffer capacity, bytes.
-inline constexpr U32 LOG_LINE_CAPACITY   = 1088; ///< Formatted row buffer capacity, bytes.
-inline constexpr U32 LOG_DEVICE_CAPACITY = 4;    ///< Registered line-device slots.
+inline constexpr U32 LOG_DEVICE_CAPACITY = 4;    ///< Registered output-stream slots.
 
 /**
  * @brief Severity of one log entry.
@@ -7439,31 +7738,13 @@ namespace log
 {
 
 /**
- * @brief Reserves the fixed log workspace buffers once at startup.
+ * @brief Reserves the fixed log message workspace once at startup.
  *
  * @note Startup only, in task context before any log call or device
- * registration; allocates `LOG_TEXT_CAPACITY` and `LOG_LINE_CAPACITY` bytes
- * once. The buffer capacities never change afterwards, so no log call
- * allocates.
+ * registration; allocates `LOG_TEXT_CAPACITY` bytes once. The buffer capacity
+ * never changes afterwards, so no log call allocates.
  */
 void init() noexcept;
-
-/**
- * @brief A line device that accepts complete formatted rows.
- *
- * @note `write_line` is called in the logging caller's task context under the
- * log critical section, with task switches and lower-priority interrupts
- * masked; PA15 and SysTick stay live. It receives one complete row and must
- * return promptly without blocking, allocating, calling `log`, changing a
- * registration or retaining `row`; false refuses the row for this device only
- * (Section 2.17).
- *
- * @tparam T Candidate device type.
- */
-template <typename T>
-concept Device = requires(T& device, base::StringView row) {
-    static_cast<bool>(device.write_line(row));
-};
 
 /**
  * @brief RAII handle owning one device registration.
@@ -7522,19 +7803,23 @@ public:
 };
 
 /**
- * @brief Registers a line device for live rows.
+ * @brief Registers an output stream for live rows.
  *
- * @note Task context only; the device must outlive the returned handle.
- * When `LOG_DEVICE_CAPACITY` slots are occupied, returns an empty handle
- * and registers nothing.
+ * @note Task context only; the stream must outlive the returned handle and be
+ * a nonblocking `base::OutputStream` that does not block, allocate, call
+ * `log`, change a registration or retain written memory. Each matching row is
+ * formatted into the stream with `base::format_to`, then `flush()` is called
+ * to mark its end; a short write or failed flush drops the unwritten
+ * remainder for this stream only (Section 2.17). When `LOG_DEVICE_CAPACITY`
+ * slots are occupied, returns an empty handle and registers nothing.
  *
- * @tparam T Device type satisfying `Device`.
- * @param[in, out] device Device called with each matching complete row.
+ * @param[in, out] device Stream receiving each matching row.
  * @param[in] minimum_level Lowest severity received, inclusive.
- * @return Move-only handle that unregisters the device on destruction.
+ *
+ * @return Move-only handle that unregisters the stream on destruction.
  */
-template <Device T>
-DeviceHandle register_device(T& device, LogLevel minimum_level) noexcept;
+DeviceHandle register_device(base::OutputStream& device,
+                             LogLevel minimum_level) noexcept;
 
 /**
  * @brief Submits one diagnostic line at the given level and module.
@@ -8473,43 +8758,34 @@ cannot be formatted, and the build fails at the format call.
 
 `base::Formatter<T>` renders one supported type. `parse` reads the spec
 text; the same function serves the `consteval` check and the runtime pass,
-so validation and rendering cannot disagree. `write` is a template over the
-sink and is inline by construction. A format call expands through a fold
-expression into straight-line byte writes: no type-erased argument array,
-no function pointer, no allocation and no runtime recursion. The price is
-code, not data: each argument type combination instantiates its own
-conversion code.
+so validation and rendering cannot disagree. `write` takes an
+`OutputStream&` and returns false as soon as the stream accepts a short
+write. `base::format_to` expands through a fold expression into straight-line
+nonblocking writes: no type-erased argument array, no function pointer, no
+allocation and no runtime recursion. It returns true when the stream accepted
+every byte. The price is code, not data: each argument type combination
+instantiates its own conversion code. There is no `base::Writer`; `format_to`
+is the only formatting front end in the firmware. Raw quoting and escaping
+use `OutputStream::write` directly, and `LinearBuffer` and `RingBuffer`
+implement `OutputStream`, so responses, help text, prompts and log rows format
+directly into their destination stream. `LinearBuffer::write` accepts up to
+its remaining capacity and returns the accepted count.
 
-`base::Writer<Backend>` is a non-owning text sink over any byte backend with
-`write(Byte)` and `write(Span<const Byte>)` overloads: `LinearBuffer`,
-`RingBuffer`, or a bounded module-private sink such as the `log` message and
-row sinks wrapped around its workspace `LinearBuffer`s. It keeps no position
-of its own, because the backend's append point is the position (`data_size` or
-the write cursor). `write`
-appends raw bytes for output that is not formatted, such as quoted and
-escaped echo text; `format` appends one validated format expansion.
-Neither buffer type formats: the `Writer` is the only formatting front end
-in the firmware. A `Writer` is constructed per use over the buffer it
-fills; formatting a response line into a `LinearBuffer` through it is what
-produces the bytes that `uart::Port::send` takes.
-
-The `Writer` also carries the per-line checksum as a property. With
-tracking on, every byte written through `write` or `format` also feeds a
-CRC-32/ISO-HDLC accumulator, and `append_checksum` appends `#` and the
-eight uppercase hexadecimal digits of the value over the bytes written so
-far, without covering the suffix itself. The accumulator starts fresh with
-the ISO-HDLC initial value at construction and tracks only bytes written
-through this `Writer`, so one `Writer` serves one line; the
-property is given to the constructor or set with `set_checksum_enabled`
-before the first byte, and `checksum_enabled` reads it. The executor enables
-tracking
-in the issuing terminal task for every response line, including body rows and
-`help` lines, and leaves it off for the local echo, which is not a framed
-line.
+The console output stream carries the per-line checksum as a property. With
+tracking on, every byte written through it feeds a CRC-32/ISO-HDLC
+accumulator; `append_checksum` appends `#` and the eight uppercase hexadecimal
+digits of the current line, without covering the suffix itself. The
+accumulator starts with the ISO-HDLC initial value and resets after the line
+is committed; the switch persists across lines and is read with
+`checksum_enabled` or changed with `set_checksum_enabled`. The executor
+enables tracking in the issuing terminal task for every response line,
+including body rows and `help` lines, and local echo bypasses the accumulator
+and is not a framed line.
 
 Every linear byte buffer in the firmware is a `base::LinearBuffer`; its
-wrap-around sibling is `base::RingBuffer`. Ring windows, DMA staging windows
-and fixed-layout records keep their own storage.
+wrap-around sibling is `base::RingBuffer`. Both implement the nonblocking
+stream interfaces; ring windows, DMA staging windows and fixed-layout records
+keep their own storage.
 
 Interfaces:
 
@@ -8567,6 +8843,16 @@ Interfaces:
   boot, a successful `update`, factory defaults and a learned-row reload. `get_state()` reports the live
   state without flash access or allocation; there is no record count and no
   `is_busy`.
+- `uart::init()` configures both USARTs and DMA channels without enabling
+  either port; `uart::usart0()` and `uart::usart1()` return weak-handle
+  `SharedPtr<uart::Port>` copies. `Port(which, rx_ring)` enables the port and
+  takes a Tty-owned RX ring, `send(TxSegment&&)` starts one contiguous TX ring
+  segment and `take_sent()` returns the completed handle as the release
+  credential; `TxDone` means the wire is idle. `console::Tty(which, watcher)`
+  owns its port, RX ring, provisional 1152 B line-buffered TX ring, nonblocking
+  `AsyncInputStream`/console `OutputStream` pair, echo and line CRC state; its
+  destructor unregisters watch handles before releasing the port and rings
+  (Section 2.3.1).
 - `temperature_control::init()` creates the module-private
   `base::SharedPtr<StatusSource>` and registers the `temperature` task;
   `temperature_control::get_status_source()` returns a copy to the
@@ -8574,14 +8860,16 @@ Interfaces:
   integer `TemperatureStatus` copied under a short priority-2 `BASEPRI`
   critical section, and `StatusChanged` is posted after every completed
   sensor cycle, on an overheat-latch change and on enable or disable state
-  changes. The coordinator consumes it to publish `SystemStatus`,
-  `FaultState`, the sensor and overtemperature `error_status` entries, the
-  factory sensor step result and self-test aborts (Section 2.9).
-  `temperature_control::set_parameters(parameters)` replaces the loop's
-  runtime copy; `enable()`/`disable()` resume or suspend command output from
-  `Off`, and `disable()` requests `fan_control::set_stop()`; sensor cycles run
-  continuously while the output is disabled. `temperature_control` never calls
-  `executor`, logs nothing and publishes no `error_status` entries.
+  changes. The coordinator consumes it to aggregate `SystemStatus` and
+  `FaultState`, drive the factory sensor step result and self-test aborts, and
+  never publishes sensor or overtemperature entries on another module's
+  behalf (Section 2.9). `temperature_control` publishes and clears its own
+  `Overtemperature` entry at the latch transition; `sensors` owns its group
+  entries. `temperature_control::set_parameters(parameters)` replaces the
+  loop's runtime copy; `enable()`/`disable()` resume or suspend command output
+  from `Off`, and `disable()` requests `fan_control::set_stop()`; sensor
+  cycles run continuously while the output is disabled. `temperature_control`
+  never calls `executor` and logs nothing.
 - The `temperature` task creates one `sensors::TemperatureReader` per group
   when it begins, hands each the task's watcher so it registers its own
   `one_wire` completion callbacks and one-shot conversion deadline watches,
@@ -8699,19 +8987,19 @@ Interfaces:
   task at `schedule::init()` and ends in `schedule::idle_task()`. Only a
   normal shutdown returns `main` from the idle loop; it then runs the global
   destructors and the terminal `platform::reboot()`.
-- `log::init()` reserves the fixed message and row
-  `base::LinearBuffer`s once at startup; `log::write(LogLevel,
-  base::StringView, base::StringView)`, `log::writef(...)`,
-  `log::register_device(...)` and the RAII
-  `log::DeviceHandle` stamp, format and forward complete CSV rows to
-  registered line devices in the caller's task context, using one fixed
-  module-private entry/row workspace under one bounded interrupt-mask
-  critical section; with no matching device the row is dropped without
-  formatting (Section 2.17). `module` is the source namespace's
-  `LOG_MODULE_NAME` `base::StringView`. The module keeps no ring, cache or
-  history and is outside the `SystemStatus` snapshot; only its device table,
-  sequence counter and fixed workspace are volatile state and its workspace
-  buffers are allocated only in `log::init()`.
+- `log::init()` reserves the fixed message `base::LinearBuffer` once at
+  startup; `log::write(LogLevel, base::StringView, base::StringView)`,
+  `log::writef(...)`, `log::register_device(base::OutputStream&,
+  LogLevel)` and the RAII `log::DeviceHandle` stamp and format complete CSV
+  rows directly into each matching registered output stream in the caller's
+  task context, using one fixed module-private entry/message workspace under
+  one bounded interrupt-mask critical section; `format_to` writes the row and
+  `flush()` marks its end, and with no matching device the row is dropped
+  without formatting (Section 2.17). `module` is the source namespace's
+  `LOG_MODULE_NAME` `base::StringView`. The module keeps no ring, row buffer,
+  staging, cache or history and is outside the `SystemStatus` snapshot; only
+  its device table, sequence counter and fixed message workspace are volatile
+  state and its workspace buffer is allocated only in `log::init()`.
 - `led::init()`, `led::set(led::Id, led::Pattern)`, `led::enable_test(Id)`,
   `led::disable_test(Id)` and `led::test_enabled(Id)` are the module's whole
   interface; `Id` selects `Ready` or `Fault` and `Pattern` selects `Off`,
@@ -8768,11 +9056,11 @@ Interfaces:
   factory and parameter-manager state machines, status and `error_status`
   publication, watchdog check-ins, and the `Tester`/`StatusSource` copies; it
   never writes UART registers or formats console output. Each terminal task
-  takes its own console I/O endpoint from `console`, the sole owner of the
-  `uart::Port` copies and line buffers; the console module owns no task. The
-  terminal tasks own line assembly, echo, parsing, checksum validation,
-  semantic execution, response, prompt and log-row formatting, framing and
-  CRC, and the command-flow bookkeeping; they call the console endpoints,
+  constructs and owns its `console::Tty` over `uart::Port`; `console` owns no
+  task and only supplies the taskless Tty/stream objects. The terminal tasks
+  own line assembly, echo control, parsing, checksum validation, semantic
+  execution, response, prompt and log-row formatting, framing and CRC, and the
+  command-flow bookkeeping; they use the Tty input/output streams,
   `recorder::save`/`format`, `error_status::snapshot`, `log::register_device`,
   `led::enable_test`/`disable_test`, `schedule::reboot`, `version`/`help` and
   the scheduler/base statistics getters. The coordinator and terminal tasks
@@ -8782,10 +9070,10 @@ Interfaces:
   allocate or call a service. `test fan` appends the synthetic
   `0,severe,save_failed,0,0` final row when its one end-of-test save fails or
   is blocked; `status` reads `recorder_state` live from
-  `recorder::get_state()` and carries no record count. The exact console
-  endpoint, raw line-device notification shape, request variants and static
-  queue layout are settled in the console and executor module reviews
-  (OI-47, OI-48).
+  `recorder::get_state()` and carries no record count. The Tty/stream API and
+  port segment ownership are settled in Sections 2.3.1 and 4; the
+  coordinator-to-terminal request variants, progress event shape and static
+  queue layout remain to be settled in the executor module review (OI-47).
 
 ---
 
@@ -8795,7 +9083,7 @@ Interfaces:
 | --- | --- | --- |
 | Core clock | 84 MHz | C |
 | Arithmetic | Integer and Q16 fixed point outside the `temperature` task and the executor's output-formatting sources; the whitelisted sources of the `temperature` task (sensor reading and filter, temperature algorithm) and the whitelisted executor output-formatting sources (run in `terminal0`/`terminal1`) use single-precision hardware floating point under a hard-float ABI with lazy stacking; the executor parser/command/lock/relay sources, the `console` module, the `executor` module and all other code are integer-only; no `F64` anywhere | C |
-| Executor state | `fault` priority 1, `coordinator` priority 7 and two terminal tasks `terminal0`/`terminal1` priority 8, each with its own stack counted in the stack budget; no heap allocation beyond the transient `ErrorList` and command snapshots counted elsewhere; per-terminal parser, line assembly, echo, output wire buffer, log handle and console endpoint copy; shared module-static lock/FIFO, active-command, factory control-console, startup-enable, request/event and coordinator business state guarded by short scheduler critical sections; `executor` is the system log token | P |
+| Executor state | `fault` priority 1, `coordinator` priority 7 and two terminal tasks `terminal0`/`terminal1` priority 8, each with its own stack counted in the stack budget; no heap allocation beyond the transient `ErrorList` and command snapshots counted elsewhere; per-terminal parser, line assembly, echo switch, log framing view and handle, and open-response bookkeeping; the Tty owns the port, rings and wire buffers; shared module-static lock/FIFO, active-command, factory control-console, startup-enable, request/event and coordinator business state guarded by short scheduler critical sections; `executor` is the system log token | P |
 | PWM period | 40 us (25 kHz) | C |
 | FG edge time base | TIMER14 free-running at 1 MHz, 1 us per count | C |
 | F4 count resolution | 30 RPM at the 1 s window, one pulse of quantization | C |
@@ -8833,10 +9121,9 @@ Interfaces:
 | CPU fault reaction | `BKPT` halt with a debugger attached; immediate `SYSRESETREQ` reset otherwise; no task involvement | C |
 | Watchdog | estimated during implementation | O |
 | Recorder region | initial estimate: last 16 KB (16 clusters, 64 B blocks, 48 B records); introduced by CMake `configure_file` and derived at compile time, recalculated later from actual flash usage | P |
-| Log state | device registration table, 32-bit sequence counter and fixed workspace holding two `base::LinearBuffer`s: 512 B message and 1088 B row allocated once by `log::init()`, 1,600 B of heap plus under 100 B of static state; no ring, cache, per-call allocation or per-call stack row buffer; volatile; follows the RAM budget | P |
+| Log state | device registration table, 32-bit sequence counter and fixed workspace holding one 512 B message `base::LinearBuffer` allocated once by `log::init()`, 512 B of heap plus under 100 B of static state; rows format directly into registered output streams with no row buffer, ring, cache, per-call allocation or per-call stack row buffer; volatile; follows the RAM budget | P |
 | Error status list | One heap node (type, device, previous, next; 12 B node payload plus the `base` allocator block) per active condition and a 12 B static `base::LinkedList` header (head, tail, count): no static entry array; ownership bounds active entries to 10 normal and 11 factory-failure entries; a non-empty `errors` snapshot allocates one move-only `error_status::ErrorList` row array sized to the active count (32 B per row, 352 B for 11 rows), held only while the response is formatted; list allocation and release run outside critical sections; volatile; node, header and heap budgets follow the RAM budget | P |
-| UART port objects | 32 B DMA staging window and a 256 B RX `base::RingBuffer` per port, 288 B each, 576 B of heap while both ports are alive; one `base::LinearBuffer` wire line per console endpoint, about 224 B, allocated with the endpoint/port and reused for every line | P |
-| Console raw line devices | One fixed 1,088 B raw-row staging buffer and pending flag per console, 2,176 B total, allocated with the endpoint/port and reused for every log row; the console endpoint supplies it to the executor's `log` subscription and notifies the owning terminal task without sending | P |
+| UART port and Tty buffers | Per live console: `uart::Port` 32 B DMA staging window, `console::Tty` 256 B RX `base::RingBuffer` and provisional 1152 B line-buffered TX `base::RingBuffer`, 1,440 B per console, 2,880 B for both, allocated with the port/Tty and freed with them; no separate wire line buffer or raw log staging buffer | P |
 | LED state | Module-static state per LED (automatic pattern, test flag, blink phase) and the private priority-5 task context; no heap allocation and no timer hardware; the 100 ms task tick owns blink advance; follows the RAM budget | P |
 
 Flash and SRAM budgets are not frozen. The implementation must produce a map
@@ -8865,7 +9152,7 @@ dynamic allocation is allowed in the control path.
 | OI-22 | AFC1524DG current rating | Verify the current rating on the actual fan label/datasheet | Hardware check |
 | OI-30 | Cold power-on gate | 600 ms is proposed at power-on; confirm whether a cold start should use the same gate or a shorter confirmation | Confirm |
 | OI-32 | Factory fan test thresholds and timing | Drive 100% through the bottom-layer scheduler for up to 10 s until FG and stable RPM; full-speed RPM within 100-20000 inclusive and >=70% of `nominal_rpm`; 50% step with measurable RPM drop; EN-off FG stop within 1 s | Bench tuning |
-| OI-34 | Factory prompt and abort behavior | `test factory` is executed by the executor, whose issuing terminal task records the control console, asks the coordinator to start the test and returns; `status` exposes `factory_step` and `factory_prompt`; the coordinator emits prompts, posts each question to the control console's terminal task and the UART test string to the other terminal task, and each target task formats and sends through its console endpoint; the terminal parser parses bare `yes`/`no`/`abort` tokens, validates ownership/state and forwards accepted answers to the coordinator; `abort` or Ctrl-C aborts; the coordinator checks in with the watchdog while waiting for the host | Confirm |
+| OI-34 | Factory prompt and abort behavior | `test factory` is executed by the executor, whose issuing terminal task records the control console, asks the coordinator to start the test and returns; `status` exposes `factory_step` and `factory_prompt`; the coordinator emits prompts, posts each question to the control console's terminal task and the UART test string to the other terminal task, and each target task formats and writes through its Tty output stream; the terminal parser parses bare `yes`/`no`/`abort` tokens, validates ownership/state and forwards accepted answers to the coordinator; `abort` or Ctrl-C aborts; the coordinator checks in with the watchdog while waiting for the host | Confirm |
 | OI-37 | Console protocol schema stability | Protocol version starts at 1; adding `status` keys or CSV columns is backward compatible; removing or renaming a key or changing a CRC rule requires a version bump | Confirm |
 | OI-38 | 1-wire bit timing under preemption | TIMER16 1 MHz polling with BASEPRI-raising critical sections of at most 100 us that leave the priority-0 EXTI unmasked; verify every slot constant, the stretched edges and the PA15 latency with a logic analyzer | Bench test |
 | OI-39 | Per-fan PWM loop gains and deadband | PI with feedforward; bumpless handoff on starting or leaving `Full`; freeze integrator while an upward staircase step is pending; use applied duty for anti-windup and deadband; hold inside 0.5% of the target or 5 RPM with exit at 1.0% or 10 RPM; whole-percent duty steps; F4 holds with a 30 RPM floor and exits at 60 RPM because its 1 s count window quantizes to 30 RPM; tune gains and oscillation detector | Bench tuning |
@@ -8876,7 +9163,8 @@ dynamic allocation is allowed in the control path.
 | OI-45 | Factory fan test channel control | The factory fan step needs per-channel 100%, 50% and EN-off FG-stop commands through the bottom-layer scheduler, while the current `Tester` exposes only `test_one`/`test_all` and global setters; define the coordinator/factory-to-`fan_control` path during the executor and factory review, keeping `fan_control` the only writer of fan GPIOs | Resolve in executor/factory review |
 | OI-46 | Acoustic minimum running speed | `min_speed_percent` defaults to 0 and can only raise the shared lower limit above the learned start floors; where a fan model has audible low-duty noise, choose a nonzero value from a bench duty/noise sweep | Bench tuning |
 | OI-47 | Executor request/reply interface | Section 2.19 fixes the four-task model (`fault`, `coordinator`, `terminal0`, `terminal1`), shared-state critical sections, lock/FIFO rules and command flows; the request variant table, event/wakeup shape, static FIFO layout and per-terminal session state are settled in the executor module review | Resolve in executor module review |
-| OI-48 | Console I/O endpoint and raw line device | Section 2.19 and 2.3.1 fix the taskless I/O-only boundary, console-no-task rule, endpoint ownership of port and line buffers and the raw log line-device staging/notification contract; the exact C++ endpoint API (`receive`, wire-line send/reclaim, raw echo bytes, raw line-device registration) and notification mechanics are settled in the console module review | Resolve in console module review |
+| OI-48 | Console I/O streams and port handles | Settled in Sections 2.3.1 and 4: `console::Tty` owns the port, RX ring, provisional 1152 B line-buffered TX ring, nonblocking `AsyncInputStream`/console `OutputStream`, echo and line CRC state; `uart::Port` uses move-only `TxSegment` handles and `take_sent()` release credentials; log uses a nonbuffering framing view over `tty.output()` with no raw line device | Settled |
+| OI-49 | `temperature_control` log token | `temperature_control` owns the overtemperature transition and its `error_status` entry; whether it publishes a `temperature_control` log token for that transition or logs nothing is not yet decided and must not be inferred from the executor token | Resolve in temperature module review |
 
 ---
 
@@ -9000,6 +9288,7 @@ dynamic allocation is allowed in the control path.
 | 1.14 | 2026-12-16 | Widen the superblock `skip` field from `u8` to `u16` as directed: offsets 10-11 carry the field with 52 reserved bytes at 12-63, the unary encoding spans 0-16 (`0xFFFF` = 0 through `0x0000` = 16), torn decoding caps at 16, runtime increments and the usable-chain check cover `skip <= 16`, and the whole-word `BPEN` update still touches only the aligned word at offsets 8-11 (bitmap copy B plus `skip`) leaving bytes 12-63 unprogrammed; update Sections 2.13.1, 2.13.4, 2.13.5 and 2.13.9 and `docs/requirements.md` FR-020 and acceptance test |
 | 1.15 | 2026-12-16 | Apply the remaining `recorder` review directives: automatic power-on and recovery self-tests update only fan faults and never learned parameters, recorder caches or the persisted record, while only user-initiated console `test fan` rows and `update` change and persist parameters; the read/write caches are the single current recorder image, so the read snapshot is both save candidate and later `load()` value with no separate last-saved copy; `recorder::set` validates the complete `Parameters` against all requirements ranges and cross-field rules including learned fields and treats an invalid set as a caller defect, while `load` and recovery trust decoded fields after layout identifier, magic, schema and CRC checks only; add a compile-time `layout` identifier at superblock offsets 12-13 (reserved 14-63, 50 B) derived from geometry and schema with compile-time cluster bound 2-18, reject mismatched layouts and require at least two good clusters forming a distinct reachable skip chain; add sequence `0x0000` as invalid/reserved and make format invalidate every old superblock sequence to `0x0000` under `BPEN` before erasing, complete that consistency phase and the current FMC operation under undervoltage, and fail severely when no usable layout can be established or a residual valid record remains; define undervoltage blocking at superblock/record consistency so a verified record completes its bitmap and stale-copy consistency writes and returns `Saved`, while consistency-write failure returns `Failed` with `StorageWarning`, a block before record validity returns `BlockedUndervoltage` with unchanged caches and no fault, and recovery stale-copy repair completes but abnormal-block retirement or fallback rewrite stops under undervoltage; update Sections 1.1, 1.2, 1.7, 1.8, 2.3.5, 2.8.1, 2.8.3, 2.13.1-2.13.9, 2.14, 2.15, 2.18, 3.6, 4, 5, Appendix A and `docs/requirements.md` v0.68 |
 | 1.16 | 2026-12-17 | Merge `controller` into `executor` as directed: `executor` owns system state and fault arbitration, self-test/factory sequencing, the parameter manager, status/error publication, watchdog check-ins and the console command service, registering four tasks — `fault` priority 1, `coordinator` priority 7 and `terminal0`/`terminal1` priority 8; the system/business task is named `coordinator` and `controller` is removed from the layers, task table, module map, startup, state machines, interfaces and requirements; terminal tasks submit parameter, self-test, factory and reboot requests to the coordinator and handle bounded progress, prompt and format events, while the coordinator never formats console output or touches UART; only issuing terminal tasks call `recorder::save`/`format` for `update`, qualifying `test fan` and the factory format request, and format responses, prompts and log rows; the `controller` log token becomes `executor`, which logs its system, parameter, self-test, factory and command-induced transitions; executor `fault`/`coordinator` tasks, business flows, parser, command, lock and request/event sources are integer-only, and only terminal-task output formatters are on the `F32` whitelist; update Sections 1.1, 1.2.1, 1.4-1.8, 2.3, 2.7-2.9, 2.13-2.19, 3.1, 3.4, 3.6, 4, 5, 6, Appendix A and `docs/requirements.md` v0.69; the `fault` watchdog task remains registered under `executor`, correcting the initial three-task proposal |
+| 1.17 | 2026-12-18 | Apply the `executor` factory/command ownership directive and synchronize stream, Tty and own-fault ownership (design v1.17, requirements v0.70): factory control belongs to the `executor` coordinator task and every command and prompt answer is executed by the issuing terminal task; `console::Tty` owns one `uart::Port`, RX ring, provisional 1152 B line-buffered TX ring, nonblocking `AsyncInputStream`/console `OutputStream`, echo, line CRC and `WatchHandle`s, while only the owning terminal submits/reclaims port segments and a `log` framing view may write the shared TX ring from a logging caller under short scheduler critical sections; `log` formats rows directly into registered nonblocking output streams and flushes, with no history, row buffer, staging, cache or raw line device, one 512 B message workspace, and a nonbuffering framing view over `tty.output()` for the `log` command; each producer publishes and clears its own `error_status` entry (`sensors` groups, `temperature_control` `Overtemperature`, `fan_control` fan faults, `recorder` storage and `executor` only `Undervoltage`/`FactoryTest`) and the coordinator only aggregates `SystemStatus`/`FaultState`, observes status and never proxies another owner's entries; update Sections 1.1, 1.4-1.8, 2.3.1-2.3.7, 2.5, 2.8.1, 2.9, 2.11, 2.14-2.19, 3.4, 3.6, 4, 5, 6 and Appendix A; mark OI-48 settled and add OI-49 for the unresolved `temperature_control` log token |
 
 ---
 
@@ -9037,9 +9326,9 @@ human form for terminal use; host software uses the checksummed form.
 | `echo` | `echo {on\|off}` | Header only; per console and not persisted |
 
 The `log` body is a live stream: rows arrive only while the subscription is
-active, no past entries are replayed, the executor registers the issuing
-console endpoint's raw line device, and the executor defines and sends the
-framing.
+active, no past entries are replayed, the executor registers a nonbuffering
+framing view over the issuing console's Tty output stream, and the executor
+defines and sends the framing.
 
 `set` accepts the seven user parameters `name`, `nominal_rpm`, `max_rpm`,
 `min_speed_percent`, `target_temp`, `stop_temp` and `overheat_temp`; `get` also
