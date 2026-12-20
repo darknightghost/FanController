@@ -323,15 +323,26 @@ Per-conductor current and ratings:
 | FG | below 1 mA | below 1 mA | 10 k pull-up on the controller |
 | PWM | below 10 mA | below 10 mA | sinks the fan-internal pull-up only |
 
+Conductor color and gauge (the same in every channel):
+
+| Conductor | Color | Gauge |
+| --- | --- | --- |
+| VCC | red | AWG 22 |
+| GND | black | AWG 22 |
+| FG | yellow | AWG 26 |
+| PWM | blue | AWG 26 |
+
 - One pin per conductor; do not double pins. The AFC current sits at 73 % of
   the contact rating, about 0.1 W per contact.
+- Length: 20 cm (200 mm) finished conductor length, controller CN6 to panel
+  CN4; dress the slack on the panel side (Section 6.7).
 - Each VCC wire is protected by the channel fuse on the controller (1.5 A T
   for AFB, 3.15 A T for AFC; see README.md). No inline fuse is needed in the
   harness.
 - The GND wire of each channel is adjacent to its VCC wire, so the loop area
   stays small. Do not share one GND pin across channels.
-- Colors follow the 4-wire fan convention: red VCC, black GND, yellow FG,
-  blue PWM. Label FAN1-FAN5 on both ends.
+- Colors follow the 4-wire fan convention (table above); label FAN1-FAN5 on
+  both ends.
 - Panel jacks CN7-CN11 use the standard 4-wire fan pin order
   (GND, VCC, FG, PWM), so fans plug into the panel directly.
 
@@ -375,8 +386,10 @@ route it separately from the 24 V fan bundle. AWG 26.
 - Terminals: JST SXH-001T-P0.6 or 2501-compatible crimp contacts; housings
   XHP-2/5/6/20 or domestic A2541H equivalents. The 20P harness is
   single-row 2.54 mm discrete-wire crimp, not a 1.27 mm IDC ribbon.
-- Length: finished conductor length 70-100 mm (never below 50 mm) so the
-  panel can be lifted for service; dress the slack on the panel side.
+- Length: the 20P fan bus (controller CN6 to panel CN4) is 20 cm (200 mm)
+  finished conductor length; the LED, reset and temperature harnesses are
+  70-100 mm (never below 50 mm). The slack lets the panel be lifted for
+  service; dress it on the panel side.
 - Bundle: the 20P harness is the trunk; the LED, reset and temperature
   harnesses follow it. Keep the reset and temperature harnesses off the
   24 V bundle.
@@ -418,15 +431,15 @@ or add a fan-side adapter; never exceed the contact rating.
 
 ### 6.9 Wire selection summary
 
-| Wire | Conductors | AWG | Cross-section | GB designation |
-| --- | --- | --- | --- | --- |
-| 20P fan bus, VCC / GND | per channel | AWG 22 | 0.32 mm2 | 0.3 mm2 |
-| 20P fan bus, FG / PWM | per channel | AWG 26 | 0.13 mm2 | 0.12 mm2 |
-| 6P LED harness | all | AWG 26 | 0.13 mm2 | 0.12 mm2 |
-| 2P reset harness | both | AWG 26 | 0.13 mm2 | 0.12 mm2 |
-| 5P temperature harness | all | AWG 26 | 0.13 mm2 | 0.12 mm2 |
-| Fan VCC / GND (fan cable) | per fan | AWG 24 / 22 | 0.20 / 0.32 mm2 | 0.2 / 0.3 mm2 |
-| Fan FG / PWM (fan cable) | per fan | AWG 26 | 0.13 mm2 | 0.12 mm2 |
+| Wire | Conductors | Color | AWG | Cross-section | GB designation |
+| --- | --- | --- | --- | --- | --- |
+| 20P fan bus, VCC / GND | per channel | red (VCC), black (GND) | AWG 22 | 0.32 mm2 | 0.3 mm2 |
+| 20P fan bus, FG / PWM | per channel | yellow (FG), blue (PWM) | AWG 26 | 0.13 mm2 | 0.12 mm2 |
+| 6P LED harness | all | — | AWG 26 | 0.13 mm2 | 0.12 mm2 |
+| 2P reset harness | both | — | AWG 26 | 0.13 mm2 | 0.12 mm2 |
+| 5P temperature harness | all | — | AWG 26 | 0.13 mm2 | 0.12 mm2 |
+| Fan VCC / GND (fan cable) | per fan | — | AWG 24 / 22 | 0.20 / 0.32 mm2 | 0.2 / 0.3 mm2 |
+| Fan FG / PWM (fan cable) | per fan | — | AWG 26 | 0.13 mm2 | 0.12 mm2 |
 
 AWG 24 (0.20 mm2) may substitute for AWG 22 wherever the crimp barrel or the
 bend radius demands it, provided the conductor current stays below 1 A.
@@ -499,3 +512,4 @@ the bench (requirements HR-007).
 | --- | --- | --- |
 | 0.1 | 2026-12-09 | Initial version. Split out of the requirements document; the panel harness specification is folded in here. |
 | 0.2 | 2026-12-09 | Add the fan cabling section (gauge per fan build, jack rating item) and a wire selection summary covering every harness conductor in AWG and GB terms; expand the fuse section with the sizing rationale, the per-build fuse sets and the supply pairing. |
+| 0.3 | 2026-12-20 | Set the 20P fan bus finished length to 20 cm (controller CN6 to panel CN4) and fix its conductor colors (red VCC, black GND at AWG 22; yellow FG, blue PWM at AWG 26); the LED, reset and temperature harnesses stay 70-100 mm. |
