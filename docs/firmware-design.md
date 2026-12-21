@@ -1,7 +1,7 @@
 # Fan Controller Firmware - Design
 
-**Status:** Draft v1.18 for review. This document does not approve implementation.
-**Date:** 2026-12-20
+**Status:** Draft v1.20 for review. This document does not approve implementation.
+**Date:** 2026-12-21
 **Target board:** `BoardController`, GD32F330CBT6
 **Scope:** controller firmware only. Hardware changes are out of scope.
 **Companion documents:** [requirements.md](requirements.md) contains the firmware requirements and system context; [hardware-design.md](hardware-design.md) describes the hardware.
@@ -45,6 +45,7 @@ Section numbers refer to this document. A reference of the form
 | console IO | led | sensors | fan_control | recorder               |
 +---------------------------- services ------------------------------+
 | schedule: tasks, tick entry, critical sections, CPU/stack stats    |
+| watchdog: per-worker freshness slots, FWDGT start/feed/prereboot   |
 | log: leveled live forwarding to registered output streams          |
 | error_status: active conditions, errors body, FAULT update         |
 | base: streams, buffers, async wait, formatting, memory, RAM stats  |
@@ -66,54 +67,61 @@ Dependency rules:
   consumption, the adaptive outer loop, the thermal and sensor-severe
   protection, and the `Off`/`Percent`/`Full` requests to `fan_control`. It
   exposes only the minimal `init`, `set_parameters`, `get_parameters`,
-  `get_status`, `enable` and `disable` interface. It loads and stores its own
-  fields of the shared `Parameters` record, starts disabled, and has no
-  self-test, factory, console, parameter-manager or status-source logic and
-  never calls `executor`.
+  `get_status`, `enable` and `disable` interface. It self-loads its persisted
+  fields from the shared `Parameters` record and receives a runtime copy,
+  including the current learned floors, through `set_parameters()`. It starts
+  disabled, and has no self-test, factory, console, parameter-manager or
+  status-source logic and never calls `executor`.
 - `executor` owns the system state machine, global fault arbitration,
   self-test and factory sequencing, parameter staging and update commands,
   system coordination, `SystemStatus` and `FaultState` publication, its own
-  `Undervoltage` and `FactoryTest` `error_status` entries, watchdog check-ins
-  and the console command service. Factory control and every command
-  execution belong to the executor: its `coordinator` task runs the system,
-  factory and business flows, its `terminal0` and `terminal1` tasks run the
-  console sessions, and its `fault` task monitors the watchdog check-ins. It
-  polls `temperature_control::get_status()` when it needs a snapshot, updates
-  temperature parameters only through the terminal-command path, and drives
-  `temperature_control::enable()`/`disable()` for startup, factory mode and
-  undervoltage recovery. It does not run the temperature loop, does not supply
-  boot parameters, and publishes no condition owned by `sensors`,
+  `Undervoltage` and `FactoryTest` `error_status` entries, and the console
+  command service. Factory control and every command execution belong to the
+  executor: its `coordinator` task runs the system, factory and business
+  flows, and its `terminal0` and `terminal1` tasks run the console sessions.
+  It reads `temperature_control::get_status()` on demand when it needs a
+  snapshot, updates temperature parameters only through the runtime-copy path,
+  and drives `temperature_control::enable()`/`disable()` for startup, factory
+  mode and undervoltage recovery. It does not run the temperature loop, does
+  not supply boot parameters, and publishes no condition owned by `sensors`,
   `temperature_control`, `fan_control` or `recorder`.
+- `watchdog` is taskless and owns the FWDGT configuration, one freshness slot
+  for every non-idle registered worker task, the permanent failure latch and
+  the one-way PreReboot state. Its `init`, `start`, `feed` and `prereboot`
+  functions are called by boot/main and by every monitored task after its
+  waits and flash operations (Section 2.16).
 - `recorder` owns the flash layout, the write sequencing, the record caches,
-  the shared `Parameters` record, the serialization of complete-record writes,
-  the undervoltage supervisor and the storage fault publication; `flashrom`
-  only performs FMC operations. It owns no defaults: `load` returns null when
-  no valid record exists, and each consuming module supplies and loads its own
-  fields' defaults. Only the executor calls `recorder::save` and
-  `recorder::format`.
+  the persisted seven-field user `Parameters` record, the serialization of
+  complete-record writes, the undervoltage supervisor and the storage fault
+  publication; `flashrom` only performs FMC operations. It owns no defaults:
+  `load` returns null when no valid record exists, and each consuming module
+  supplies and self-loads its own persisted fields' defaults. Runtime-only
+  learned floors never enter the recorder. Only the executor calls
+  `recorder::save` and `recorder::format`.
 - `console` is the taskless console I/O module for the two UART ports: each
   console owns a `console::Tty` with its `uart::Port`, RX/TX rings,
   nonblocking input/output streams, CRC state, echo state and watcher
-  registrations. `Tty` moves received bytes, applies the Linux-style echo
-  rule, commits and transmits TX ring segments through the port, returns
-  completed segments, and reports stream readiness; it never parses
-  commands, checksums or interprets lines, and has no task of its own.
+  registrations. `Tty` moves received bytes, applies the byte echo rule
+  (printable bytes unchanged, control bytes as `^X`, CRLF line endings, no
+  line editing or backspace erase), commits and transmits TX ring segments
+  through the port, returns completed segments, and reports stream readiness;
+  it never parses commands, checksums or interprets lines, and has no task of
+  its own.
 - The executor's two terminal tasks, `terminal0` for USART0 and `terminal1`
-  for USART1, own the console command handling: line assembly from the Tty
-  input stream, optional command checksum and lexical parsing, semantic
-  validation, every command and factory prompt answer execution, response
-  formatting/framing and line CRC, the bookkeeping for the global write lock
-  and its FIFO, the active command and control console, self-test result
-  streaming, factory prompt routing, `test led`, `reboot`, and the read
-  queries over `executor`, `error_status`, `log`, `led` and scheduler
-  statistics. Each terminal task owns its `console::Tty`, dispatches its
-  watcher and supplies the only port submitter/reclaimer; ordinary stream
-  calls run there, while a `log` framing view writes the shared ring from the
-  logging caller's task under short scheduler critical sections. Shared executor state is protected by short
-  scheduler critical sections; no other task parses or executes console
-  input. The terminal tasks submit parameter-manager, self-test, factory and
-  reboot requests to the coordinator and receive its progress events; the
-  coordinator never formats console output or touches UART.
+  for USART1, own the console session handling: line assembly and the 96-byte
+  input buffer/discard policy, optional command checksum and lexical parsing,
+  semantic validation, every command and factory prompt answer execution,
+  response formatting/framing and line CRC, request and message slots with the
+  coordinator, `echo`, `test led`, `reboot`, and the read queries over
+  `executor`, `error_status`, `log`, `led` and scheduler statistics. Each
+  terminal task owns its `console::Tty`, dispatches its watcher and supplies
+  the only port submitter/reclaimer; ordinary stream calls run there, while a
+  `log` framing view writes the shared ring from the logging caller's task
+  under short scheduler critical sections. Shared executor state is protected
+  by short scheduler critical sections; no other task parses or executes
+  console input. Terminal tasks post requests through per-terminal slots and
+  consume coordinator messages; the coordinator never formats console output
+  or touches UART.
 - `base` owns the unified nonblocking stream interfaces
   (`InputStream`, `OutputStream`, `AsyncInputStream`, `AsyncOutputStream`),
   the asynchronous wait framework (`IWatched`/`Watcher`, including one-shot
@@ -287,21 +295,22 @@ Floating-point rules: [C]
   arithmetic only; the temperature-algorithm and sensor sources of the
   `temperature` task and the executor's output-formatting sources that run
   in the `terminal0`/`terminal1` tasks are the only code that may use
-  floating point. The executor's `fault` and `coordinator` tasks, system and
+  floating point. The executor's `coordinator` task, system and
   business code (parameter manager, self-test, factory sequencing,
-  status/error publication), and its parser, command execution, write lock
-  and read-gathering code are integer-only and not whitelisted, as is the
-  `console` I/O module.
+  status/error publication), and its parser, command execution, slot and
+  message relay code are integer-only and not whitelisted, as are the
+  `console` I/O module and the taskless `watchdog` module.
 - The whitelist is the CMake variable `FLOAT_ALLOWED_SOURCES`, a list of
   translation units, initially the `firmware/source/sensors/` files, the
   `firmware/source/temperature_control/` files that implement the sensor
   reading, consensus, filter and the temperature algorithm, and the
   `firmware/source/executor/` files that format numeric output. It is per
-  file. The executor's `fault` and `coordinator` tasks, parameter manager,
+  file. The executor's `coordinator` task, parameter manager,
   self-test and factory sequencing, status and error publication, parsing,
-  command execution, write lock, read gathering and relay sources and the
-  `console` module are integer-only and not on the whitelist; only the
-  whitelisted output-formatting files in `terminal0`/`terminal1` may convert
+  command execution, slot/message relay and read-gathering sources, the
+  `console` module and the taskless `watchdog` module are integer-only and not
+  on the whitelist; only the whitelisted output-formatting files in
+  `terminal0`/`terminal1` may convert
   the integers they gather to single-precision output locally.
 - The whole program uses the hard-float ABI: `-mfpu=fpv4-sp-d16
   -mfloat-abi=hard` for every C and C++ object; soft-float and hard-float
@@ -380,15 +389,20 @@ Floating-point rules: [C]
   would delay every interrupt, including the undervoltage ISR. [C]
 - The flash is not assumed readable while the FMC is busy. No interrupt can
   run during an FMC operation: a pending PA15 edge is serviced when the
-  operation completes, and the 322 ms worst case stays inside the 2 s
-  watchdog timeout and inside the 3.3 V hold-up (Section 2.11). [C]
+  operation completes. One 322 ms worst-case operation leaves about 0.5 s
+  margin inside the 1.33 s shortest possible FWDGT timeout and stays inside
+  the 3.3 V hold-up (Section 2.11). Multi-operation save and format sequences
+  call `watchdog::feed()` between operations, and the paused `SteadyClock`
+  consumes no freshness lease while the core is frozen (Sections 2.12 and
+  2.16). [C]
 - ISRs acknowledge hardware and post events. Deferred work runs in tasks.
 - Critical sections are short and disable interrupts. They must not call flash,
   UART, 1-wire or the allocator.
-- Parameter reads use RCU: the writer takes a write lock, builds an immutable
-  snapshot, publishes it, and read-side critical sections disable preemption.
-  On a single core the old snapshot can be reused immediately after the
-  read-side section ends.
+- Parameter reads use RCU: the coordinator builds an immutable snapshot,
+  publishes it under a short critical section, and read-side critical sections
+  disable preemption. On a single core the old snapshot can be reused
+  immediately after the read-side section ends. There is no executor global
+  write lock; persisted-record writes are serialized by command admission.
 - Static allocation is the default. tinyalloc may back the `base` allocator for
   objects that cannot be statically sized, but only code inside `base` touches
   it. It is never used in ISRs or the fan fast path.
@@ -845,7 +859,7 @@ the hold-up (Section 6). [C]
 #### 1.4.1 CPU execution faults
 
 CPU execution faults are fatal and never return to the interrupted code. They
-do not post an event, and the `fault` task cannot recover them.
+do not post an event, and no task can recover them.
 
 - The configurable fault handlers are enabled (`SCB->SHCSR` MEMFAULTENA,
   BUSFAULTENA and USGFAULTENA) by `platform::init()` at the start of `main`,
@@ -888,13 +902,14 @@ do not post an event, and the `fault` task cannot recover them.
 - Both reboot kinds mask interrupts and restore the pin states before the
   reset; they differ in what runs first. The normal reboot is provided by
   the scheduler: `schedule::reboot()` (Sections 1.5 and 1.7) retires every
-  task and `main` then runs the global destructors before the terminal
-  `platform::reboot()` restores the pins and requests `SYSRESETREQ`; it is
-  reported as `software`. The abnormal `platform::reboot_abnormal()` is
-  register-only, runs from any context even before `platform::init()`,
-  writes the marker with the given status and is reported as `fault`. The
-  HXTAL timeout in `platform::init()` takes the abnormal path with zeroed
-  status.
+  task with one final `watchdog::feed()` per monitored task, `main` calls
+  `watchdog::prereboot()` and then runs the global destructors, performs the
+  final `watchdog::feed()`, before the terminal `platform::reboot()` restores
+  the pins and requests `SYSRESETREQ`; it is reported as `software`. The
+  abnormal `platform::reboot_abnormal()` is register-only, runs from any
+  context even before `platform::init()`, writes the marker with the given
+  status and is reported as `fault`. The HXTAL timeout in `platform::init()`
+  takes the abnormal path with zeroed status.
 
 ### 1.5 Task decomposition
 
@@ -904,46 +919,47 @@ and stack-usage reports are available.
 
 | Task | Priority | Wake sources | Responsibilities |
 | --- | --- | --- | --- |
-| `fault` | 1 | Critical-task check-in changes, startup state changes | Watchdog monitor and feed only: feeds FWDGT while every critical task checked in within its window and withholds the feed otherwise |
 | `recorder` | 2 | Write requests, undervoltage events | Undervoltage supervisor (debounce, recovery gate, write blocking), block/cluster writes, recovery, parameter persistence |
 | `one_wire` | 3 | Bus operation requests | Reset/presence, bit/byte timing and the ROM search on both buses; posts results as events; no DS18B20 protocol |
 | `fan` | 4 | 100 ms timer, command changes | FG statistics snapshot and F4 counter sampling, fan channel state machines, per-fan speed loops, mandatory sequential anti-inrush ramps, self-test ramp/measure |
 | `led` | 5 | 100 ms sleep | READY/FAULT automatic patterns, per-LED test blink; private task |
 | `temperature` | 6 | Conversion deadline watch, `one_wire` completions, 5 s control timer, enable/disable requests | DS18B20 sensor cycles while enabled (Section 2.5), sensor reading and filter consumption, 5 s adaptive outer loop, thermal and sensor-severe protection and the `Off`/`Percent`/`Full` request; maintains the integer `TemperatureStatus` and logs every control decision |
-| `coordinator` | 7 | `fan_control` test events, terminal requests, fault and gate events, step timers | System state and fault arbitration, self-test and factory sequencing, parameter staging, system coordination, `SystemStatus`/`FaultState` and own-fault publication, critical-task check-ins; polls temperature status when needed |
-| `terminal0` | 8 | USART0 stream events, its command progress events, coordinator command and factory events routed to USART0 | USART0 console session: line assembly from the Tty input stream, command execution and formatting/framing, command progress, log stream; owns the USART0 `console::Tty` and dispatches its watcher |
-| `terminal1` | 8 | USART1 stream events, its command progress events, coordinator command and factory events routed to USART1 | USART1 console session: line assembly from the Tty input stream, command execution and formatting/framing, command progress, log stream; owns the USART1 `console::Tty` and dispatches its watcher |
+| `coordinator` | 7 | `fan_control` test events, terminal work ports, fault and gate events, step timers | System state and fault arbitration, self-test and factory sequencing, parameter staging, terminal slots and arbitration, system coordination, `SystemStatus`/`FaultState` and own-fault publication; reads temperature status on demand |
+| `terminal0` | 8 | USART0 stream events, its work port, coordinator messages for USART0 | USART0 console session: line assembly, input framing and checksum/parsing, command execution and formatting/framing, local reads, log stream; owns the USART0 `console::Tty` and dispatches its watcher |
+| `terminal1` | 8 | USART1 stream events, its work port, coordinator messages for USART1 | USART1 console session: line assembly, input framing and checksum/parsing, command execution and formatting/framing, local reads, log stream; owns the USART1 `console::Tty` and dispatches its watcher |
 | `idle` | 9 | Always ready | Loop executing WFI only |
 
 Every task except `idle` is registered by its owning module in that module's
-`init`: `executor` registers `fault`, `coordinator`, `terminal0` and
-`terminal1`; `temperature_control` registers `temperature`; `recorder`
-registers `recorder`; `one_wire` registers `one_wire`; `fan_control` registers
-`fan`; and `led` registers `led`. `console` registers no task. A registration only
+`init`: `executor` registers `coordinator`, `terminal0` and `terminal1`;
+`temperature_control` registers `temperature`; `recorder` registers
+`recorder`; `one_wire` registers `one_wire`; `fan_control` registers `fan`;
+and `led` registers `led`. A registration only
 records the entry, priority and stack size; the task becomes ready only when
 `schedule::start_tasks()` starts the registered set at the end of the boot
 sequence (Section 1.7). `idle` is the boot context and is never registered.
 Every worker task additionally watches the scheduler-owned exit service, so
 a normal shutdown (Section 1.7) reaches it like a regular event. [C]
 
-`executor` owns four registered tasks: `fault` (priority 1, watchdog monitor
-and feed), `coordinator` (priority 7, system and business flows), and one
-terminal task per console, `terminal0` and `terminal1` (priority 8). Each
+`executor` owns three registered tasks: `coordinator` (priority 7, system and
+business flows), and one terminal task per console, `terminal0` and
+`terminal1` (priority 8). Each
 terminal task runs the executor's line parser, command execution and formatter
 for its own console and is the only task that touches that console's parser,
 output stream and log-subscription state. The coordinator owns the parameter
-manager, system state, self-test and factory sequencing, `SystemStatus`,
-`FaultState` and the executor's own `Undervoltage`/`FactoryTest` entries. The
-two groups exchange internal requests and progress events: terminal tasks
-submit parameter, self-test, factory and reboot requests and receive command
-progress or prompt events from the coordinator. The shared executor state —
-system and parameter-manager state, the global write lock, bounded FIFO,
-active command, control console, staged parameter set, factory routing and
-per-terminal log handles — is module-static; every cross-task state transition
-runs in a short scheduler critical section that never blocks, allocates or
-calls a recorder or other module service, while all waiting happens in the
-waiting task's watcher. A queued writer sleeps until the active command
-releases the lock and posts its grant event.
+manager, system state, self-test and factory sequencing, terminal arbitration
+and FIFO, `SystemStatus`, `FaultState` and the executor's own
+`Undervoltage`/`FactoryTest` entries. The two groups exchange an internal
+request slot, an internal message slot and nullary work-port events:
+terminal tasks write a request into their slot and post the coordinator work
+port; the coordinator writes a message into a terminal's slot and posts that
+terminal's work port. The shared executor state — terminal session slots,
+request and message slots, passive/session modes, arbitration queue, active
+command state, staged parameter set, factory state and per-terminal log
+handles — is module-static; every cross-task state transition runs in a short
+scheduler critical section that never blocks, allocates or calls a recorder or
+other module service, while all waiting happens in the waiting task's watcher.
+A waiting cross-terminal command is queued in the coordinator's FIFO and
+granted by a `QueueGranted` message after earlier conflicting commands end.
 
 `console` is taskless and has no worker thread: each `console::Tty` owns one
 `uart::Port`, its RX/TX rings, streams, echo and line CRC state, and
@@ -989,8 +1005,8 @@ The CPU fault vectors are fatal and never post: with a debugger attached they
 halt at the fault point, otherwise they reset the MCU (Section 1.4.1). All
 other exceptions and interrupt events post to their owning task. The
 `coordinator` task owns runtime fault arbitration and the system state
-machine; the `fault` task only monitors critical-task check-ins and feeds
-the watchdog. The PA15
+machine; the taskless `watchdog` module supervises every non-idle worker
+task's freshness and reloads FWDGT (Section 2.16). The PA15
 EXTI is the exception among the interrupt sources: it cuts the fan enables
 directly and posts to `recorder`, whose supervisor owns the recovery
 gate. [C]
@@ -1003,7 +1019,7 @@ only in the executor's whitelisted output-formatting sources
 The `coordinator` task runs the business flows, self-test and factory
 sequencing, parameter manager and `SystemStatus`/`FaultState` publication and
 stays integer-only. The executor's terminal tasks parse, execute and format
-console commands and own the global write lock in Section 2.19; their
+console commands and operate the per-terminal slots in Section 2.19; their
 parser/command code stays integer-only, while output-formatting sources may
 use single-precision float. The terminal tasks gather read data for their own
 formatter and send internal requests to the coordinator; they use only their
@@ -1012,8 +1028,11 @@ bits and bytes, runs the ROM search and reports completion, and the gaps
 between slots have no timing limit, so reusing the caller's watcher costs
 nothing.
 
-The `log` and `error_status` modules have no tasks of their own, and
-`console` is taskless I/O as described above. A log call runs in one bounded
+The `log`, `error_status` and `watchdog` modules have no tasks of their own,
+and `console` is taskless I/O as described above. `watchdog` has no task,
+stack or timer of its own: the FWDGT peripheral is the timer, `start()` arms
+it once, and monitored tasks call `feed()` in their own contexts after waits
+and flash operations (Section 2.16). A log call runs in one bounded
 critical section: it stamps the entry in a fixed module-private workspace and,
 when a matching device is registered, formats one row there and writes it to
 each matching `base::OutputStream` without waiting; with no matching device
@@ -1044,11 +1063,16 @@ at most the two terminal tasks at the same priority; the one that became
 ready first runs first, and no time slicing exists: the ready order is FIFO.
 [C]
 
-While factory mode is active, temperature output is disabled with sensor
+While factory execution is active, temperature output is disabled with sensor
 cycles stopped and normal fan-fault arbitration is suspended; the factory test
-ignores undervoltage completely, and every upward fan output change still
-passes through `fan_control`'s bottom-layer anti-inrush scheduler. The `fan`
-task remains the only writer of the fan GPIOs. [C]
+ignores undervoltage completely, including the post-factory recovery
+self-test, and every upward fan output change still passes through
+`fan_control`'s bottom-layer anti-inrush scheduler. Fans are off except during
+the factory fan step. The `fan` task remains the only writer of the fan GPIOs.
+When the factory run ends by summary pass/fail or Abort/Ctrl-C, the sequence
+restores build-default user parameters, clears runtime learned values,
+re-enables temperature control and triggers the recovery self-test while
+terminals remain in factory execution until that self-test completes. [C]
 
 ### 1.6 Module map
 
@@ -1059,16 +1083,17 @@ task remains the only writer of the fan GPIOs. [C]
 | `gpio` | Pin-level helper library with no pins of its own and no `init`: mode, output latch, alternate-function selection, EXTI line configuration (mask, edge, pending clear) | platform |
 | `timer` | PWM (TIMER0/1/15) and the glitch-free handover of its own five pins (latch low, compare 0, then alternate function); the F4 pulse counter on TIMER2 with its own alternate-function input pin | platform, gpio |
 | `uart` | USART0/1 and DMA0: two `Port` services created by `console::Tty` through per-port weak handles and freed on the last release (the constructor enables, the destructor disables), pin and register setup, RX staging into the Tty-owned ring, TX DMA over a ring segment handle and completion reclaim; no task and no line or stream state | platform, gpio, base, schedule |
-| `one_wire` | Bit-banged 1-wire master; two `Bus` services over the wait framework, created by `init` and fetched through `get_bus(Which)`; owns the free-running TIMER16 at 1 MHz; the `one_wire` task executes reset/presence, bit/byte and search requests and posts completion events | gpio, platform, base, schedule |
+| `one_wire` | Bit-banged 1-wire master; two `Bus` services over the wait framework, created by `init` and fetched through `get_bus(Which)`; owns the free-running TIMER16 at 1 MHz; the `one_wire` task executes reset/presence, bit/byte and search requests and posts completion events | gpio, platform, base, schedule, watchdog |
 | `sensors` | DS18B20 protocol: cycle sequencing, commands, CRC8, abort/abandon of an in-flight cycle, group consensus, the 30 s group filter, one-shot direct read for the factory step, and its own `SensorWarning`/`SensorSevere` publication and clearing; runs in the `temperature` task for normal cycles and in the `coordinator` task for the factory direct read | one_wire, clock, error_status, log, base |
-| `fan_control` | EN/PWM/FG channel driver with its own pin configuration (EN outputs and FG EXTI inputs), the four FG edge handlers (EXTI7/EXTI4/EXTI0/EXTI1) updating per-channel period statistics, F4 `TIMER2` counter sampling, freeze discard, per-fan speed loops, the bottom-layer anti-inrush scheduler for every upward PWM change, asynchronous `Tester`, global channel setters, the per-channel NoFg stop rule, the undervoltage hold/cut interface, `set_parameters` terminal-command input, parameter self-load and learned-value read-modify-write, per-loop decision logging, and the channel cut at task retirement | gpio, timer, clock, recorder, error_status, log, base, schedule |
-| `temperature_control` | Temperature domain only: minimal synchronous interface (`init`, `set_parameters`, `get_parameters`, `get_status`, `enable`, `disable`), own-field parameter loading and defaults, sensor cycle start/abort/stop, 5 s adaptive outer loop with velocity-form PID and gain adaptation, thermal and sensor-severe `Full` protection, overheat latch, self-publication/clearing of `Overtemperature`, per-decision debug logging and the integer `TemperatureStatus` snapshot; outputs only the three global fan commands; no self-test, factory, console, system or status-source logic | sensors, one_wire, fan_control, recorder, error_status, clock, log, base, schedule |
-| `led` | LED pins, READY/FAULT automatic patterns, per-LED fixed test blink and the private 100 ms pattern task; module-static state, no heap, no exposed task entry | gpio, schedule |
-| `console` | Taskless two-console I/O: one `Tty` per UART owning its `uart::Port`, RX ring (drop-newest on full), Linux line-buffered TX ring (provisional 1152 B), nonblocking `AsyncInputStream`/console `OutputStream` pair, Linux-style echo with enable switch, and line CRC-32 controls over the output stream; port segment handles are returned as release credentials. Port callbacks and ordinary stream calls run in the terminal task, whose watcher owns the port; a `log` framing view writes the shared ring from the logging caller's task under short scheduler critical sections, while only the terminal task submits/reclaims port segments; no command parsing, line limits, Ctrl-C semantics, formatting, framing decisions or task | uart, base |
-| `executor` | Four module-owned tasks: `fault` (priority 1, watchdog monitor), `coordinator` (priority 7, system/business and factory control), `terminal0` and `terminal1` (priority 8, one per console). System state, global fault arbitration, self-test and factory sequencing, parameter staging and update commands, `SystemStatus`/`FaultState` and its own `Undervoltage`/`FactoryTest` publication, watchdog check-ins; polls `temperature_control::get_status()` and never runs the temperature loop, supplies boot parameters or proxies other modules' error entries. Terminal tasks: line assembly from `Tty` input, Ctrl-C, CRLF and 96-byte limit, optional command-checksum validation, lexical parsing, semantic validation, every command and factory prompt answer execution, response/prompt/log formatting and framing (CRC via the Tty output stream, CRLF, CSV quoting, help, version, error text); global write lock and bounded FIFO, active command and owning console, per-terminal session/parser state, parameter staging/update transaction and the sole `recorder::save` and `recorder::format`, self-test result stream, factory prompt routing, `test led`, `reboot` coordination, read-query gathering over coordinator snapshots and live statistics, `log` subscription over the Tty output; internal request/progress events between terminal tasks and coordinator, shared state in short critical sections; owns both `console::Tty` objects and all four task stacks; integer system/command code plus whitelisted terminal formatting sources | temperature_control, sensors, fan_control, recorder, console, error_status, log, led, schedule, base, clock |
-| `recorder` | Undervoltage supervisor and task; record/block/cluster/superblock layout captured as a CMake geometry estimate with compile-time derived constants, write and recovery, the shared complete `Parameters` record with serialized complete-record writes, write cache plus immutable `SharedPtr` read cache (lazy first-access load), RAM-only `set`, flash-only `save`, executor-only `format`, superblock cache invalidation after cluster activation or format, storage fault publication | flashrom, error_status, log, base, schedule |
+| `fan_control` | EN/PWM/FG channel driver with its own pin configuration (EN outputs and FG EXTI inputs), the four FG edge handlers (EXTI7/EXTI4/EXTI0/EXTI1) updating per-channel period statistics, F4 `TIMER2` counter sampling, freeze discard, per-fan speed loops, the bottom-layer anti-inrush scheduler for every upward PWM change, asynchronous `Tester`, global channel setters, the per-channel NoFg stop rule, the undervoltage hold/cut interface, runtime parameter copy with RAM-only learned floors, per-loop decision logging, and the channel cut at task retirement | gpio, timer, clock, error_status, log, base, schedule, watchdog |
+| `temperature_control` | Temperature domain only: minimal synchronous interface (`init`, `set_parameters`, `get_parameters`, `get_status`, `enable`, `disable`), own-field persisted-parameter loading and defaults plus runtime copy with learned floors, sensor cycle start/abort/stop, 5 s adaptive outer loop with velocity-form PID and gain adaptation, thermal and sensor-severe `Full` protection, overheat latch, self-publication/clearing of `Overtemperature`, per-decision debug logging and the integer `TemperatureStatus` snapshot; outputs only the three global fan commands; no self-test, factory, console, system or status-source logic | sensors, one_wire, fan_control, recorder, error_status, clock, log, base, schedule, watchdog |
+| `led` | LED pins, READY/FAULT automatic patterns, per-LED fixed test blink and the private 100 ms pattern task; module-static state, no heap, no exposed task entry | gpio, schedule, watchdog |
+| `console` | Taskless two-console I/O: one `Tty` per UART owning its `uart::Port`, RX ring (drop-newest on full), line-buffered TX ring (provisional 1152 B), nonblocking `AsyncInputStream`/console `OutputStream` pair, byte echo with enable switch (printable unchanged, control bytes as `^X`, CRLF endings, no line editing), and line CRC-32 controls over the output stream; port segment handles are returned as release credentials. Port callbacks and ordinary stream calls run in the terminal task, whose watcher owns the port; a `log` framing view writes the shared ring from the logging caller's task under short scheduler critical sections, while only the terminal task submits/reclaims port segments; no command parsing, line limits, Ctrl-C semantics, formatting, framing decisions or task | uart, base |
+| `executor` | Three module-owned tasks: `coordinator` (priority 7, system/business and factory control), `terminal0` and `terminal1` (priority 8, one per console). System state, global fault arbitration, self-test and factory sequencing, parameter staging and update commands, command-class arbitration and bounded cross-terminal FIFO, terminal slots/messages, `SystemStatus`/`FaultState` and its own `Undervoltage`/`FactoryTest` publication; reads `temperature_control::get_status()` on demand and never runs the temperature loop, supplies boot parameters or proxies other modules' error entries. Terminal tasks: line assembly from `Tty` input, 96-byte input buffer and discard policy, Ctrl-C, CRLF and optional command-checksum validation, lexical parsing, semantic validation, every command and factory prompt answer execution, response/prompt/log formatting and framing (CRC via the Tty output stream, CRLF, CSV quoting, help, version, error text), parameter staging/update transaction and the sole `recorder::save` and `recorder::format`, self-test result stream, factory prompt routing, `test led`, `reboot` full-frame drain, read-query gathering over coordinator snapshots and live statistics, `log` subscription over the Tty output; per-terminal request/message slots with nullary work ports, shared state in short critical sections; owns both `console::Tty` objects and all three task stacks; integer system/command code plus whitelisted terminal formatting sources | temperature_control, sensors, fan_control, recorder, console, error_status, log, led, schedule, base, clock, watchdog |
+| `recorder` | Undervoltage supervisor and task; record/block/cluster/superblock layout captured as a CMake geometry estimate with compile-time derived constants, write and recovery, the persisted seven-field user `Parameters` record with serialized complete-record writes, write cache plus immutable `SharedPtr` read cache (lazy first-access load), RAM-only `set`, flash-only `save`, executor-only `format`, superblock cache invalidation after cluster activation or format, storage fault publication; runtime learned floors are never stored | flashrom, error_status, log, base, schedule, watchdog |
 | `flashrom` | FMC ownership (`BPEN`, lock), the zero-based `Reader`/`Writer` over the recorder region, synchronous page erase and word programming with error status | platform, base |
-| `schedule` | Scheduler core: task registration and `start_tasks`, task control blocks and stacks, ready selection, the exit service (`IWatched`), the normal reboot `schedule::reboot()` and task retirement, the idle task and its WFI loop with the shutdown return, tick entry, deadline-ordered sleeper list, `WaitPort` implementation and task sleep, critical sections, stack painting and CPU usage statistics | platform, clock, base |
+| `schedule` | Scheduler core: task registration and `start_tasks`, current task ID and registered-task queries for `watchdog`, task control blocks and stacks, ready selection, the exit service (`IWatched`), the normal reboot `schedule::reboot()` and task retirement, the idle task and its WFI loop with the shutdown return, tick entry, deadline-ordered sleeper list, `WaitPort` implementation and task sleep, critical sections, stack painting and CPU usage statistics | platform, clock, base |
+| `watchdog` | Taskless FWDGT supervision: one freshness slot per non-idle worker task, permanent failure latch, `init`/`start`/`feed`/`prereboot`; configures `/32` and reload `2499` without starting, starts before tasks with all slots stamped and an initial reload, checks all existing slot timestamps against a 1 s paused-`SteadyClock` window before refreshing the caller and reloading, progress feeds after each `flashrom::Writer` operation, and one-way PreReboot direct reload ignoring slots and latch; no task, stack, allocation or log token | platform, clock, schedule, base |
 | `error_status` | Current active warning, protection and fault `base::LinkedList`, the fixed full-speed bit of every condition (with its query), the `errors` command body (fixed field tokens, fixed messages, ready-rendered rows) and the automatic FAULT LED update applied through the `led` interface: set and clear by the owning modules, move-only snapshot read-out; no GPIO access, history or persistence | led, schedule, base |
 | `log` | Leveled live row forwarding: fixed transient entry and 512 B message workspace, `base::format_to` CSV row, registered `base::OutputStream` devices with RAII handles, nonblocking write and flush, level filtering; no row buffer, staging, cache or persistence | schedule, clock, base |
 | `base` | The fixed-width type aliases (`U8`-`U64`, `S8`-`S64`, `UintPtr`, `IntPtr`, `Size`, `F32`, `F64`) and `Byte`, the freestanding equivalent of `std::byte` (a scoped enumeration over `unsigned char` with the standard bitwise and shift operators and `to_integer`; Section 1.2.1), the minimal freestanding chrono (`Duration`/`TimePoint` templates, the `Seconds`/`Milliseconds`/`Microseconds` aliases, exact `duration_cast`, wrapped-difference comparison), the async wait framework (`IWatched`/`Watcher`/`WaitPort`, `EventCallback` and `EventCallbackRegister`, including one-shot deadline watches), unified nonblocking `InputStream`/`OutputStream` and console-only `AsyncInputStream`/`AsyncOutputStream` interfaces, `LinearBuffer` and `RingBuffer` implementing the matching stream interfaces, containers including the non-intrusive `LinkedList<T>` and its detached `NodeHandle`, the text types (`StringView`, a non-owning `char` view with a string-literal constructor and text equality, and `String`, which owns text over a `LinearBuffer`), stream formatting (`format_to` over an `OutputStream`, inline `Formatter` specializations, the `to_text` hook that formats enumerations and a literal-only `FormatString` checked at compile time), allocator wrapper, smart pointers (`SharedPtr` with atomic counts, `WeakPtr` with atomic `lock` and control blocks kept alive by the weak handles, `UniquePtr` in the move-only array form with a fixed allocator deleter), utility code, the freestanding type-trait subset that classifies template arguments, RAM statistics | 3rdparty/tinyalloc |
@@ -1108,9 +1133,11 @@ Header and source layout: [C]
   and the relevant low-level module.
 - `firmware/source/main.cpp` is the power-on orchestration. It belongs to no
   module: it runs the global constructors, calls the module initializers in
-  the order of Section 1.7, calls `schedule::start_tasks()` as the last boot
-  step, enters `schedule::idle_task()` and, when a normal shutdown returns
-  from it, walks `.fini_array` in reverse order and calls
+  the order of Section 1.7, calls `watchdog::start()` with interrupts masked
+  and then `schedule::start_tasks()` as the last boot step, enters
+  `schedule::idle_task()` and, when a normal shutdown returns from it with
+  interrupts masked, calls `watchdog::prereboot()`, walks `.fini_array` in
+  reverse order, calls `watchdog::feed()` once immediately before
   `platform::reboot()`.
 - `base` and the third-party wrapper follow the same split.
 
@@ -1212,21 +1239,29 @@ peripheral gate. [C]
    caches and registers its task, no flash is touched yet. Each `console::Tty`
    creates its `uart::Port` when the owning terminal task begins; the
    `console` module registers no task, and `executor::init()` clears its shared
-   state and registers `fault`, `coordinator`, `terminal0` and `terminal1`.
-   The command service remains disabled until step 12; until then both terminal
-   tasks discard received input.
-9. Each parameter-owning module loads its fields of the shared record through
-   `recorder::load()` during its own `init()`, which performs the recorder's
-   first access: it scans the clusters and loads the superblock and record
-   caches (Section 2.13.6). When no valid record exists `load()` returns an
-   empty pointer and the module uses its own build defaults without seeding
-   the recorder; the executor neither builds nor pushes boot defaults. This is
-   not a flash write and is not a save. A clean empty region raises no storage
+   state and registers `coordinator`, `terminal0` and `terminal1`. Call
+   `watchdog::init()` to clear the watchdog state and program FWDGT for
+   prescaler `/32` and reload `2499` without starting the counter. The command
+   service remains disabled until step 12; until then both terminal tasks
+   discard received input.
+9. Each parameter-owning module loads its persisted fields from the shared
+   seven-field record through `recorder::load()` during its own `init()`,
+   which performs the recorder's first access: it scans the clusters and loads
+   the superblock and record caches (Section 2.13.6). When no valid record
+   exists `load()` returns an empty pointer and the module uses its own build
+   defaults without seeding the recorder; the executor neither builds nor
+   pushes boot defaults. Runtime learned floors initialize to defaults in
+   `fan_control` and are never persisted. This is not a flash write and is not a
+   save. A clean empty region raises no storage
    fault; a damaged region raises the storage fault defined in Section 2.13.6.
    No module obtains defaults from the recorder. `temperature_control::init()`
    starts disabled and creates no sensor cycle until the executor enables it
    after startup completes.
-10. Mask interrupts (`PRIMASK`) and call `schedule::start_tasks()`: it
+10. Mask interrupts (`PRIMASK`), call `watchdog::start()`, then call
+    `schedule::start_tasks()`. `start()` stamps every non-idle registered
+    worker task slot with the current `SteadyClock` time and writes `0xCCCC`
+    followed immediately by `0xAAAA` to FWDGT, so the first interval uses the
+    configured reload rather than the reset default. `start_tasks()` then
     paints the stacks of the registered tasks, marks the whole set ready and
     pends the first switch. Unmask; the pending PendSV is taken immediately,
     so no interrupt can observe or preempt a partially started task set.
@@ -1240,18 +1275,20 @@ peripheral gate. [C]
     stays disabled while it runs, and READY stays `Blink` until `TestDone`.
     Temperature output stays disabled with no sensor cycles for the whole
     startup and power-on self-test; `temperature_control` is enabled only
-    after startup completes.
+    after startup completes. FWDGT was already armed by `watchdog::start()`
+    in step 10, so the watchdog covers the self-test, and every worker task
+    feeds it after each timed wait.
 12. When the `TestDone` event arrives, complete startup: call
     `temperature_control::enable()` so temperature control starts a fresh
     cycle and loop, set READY to `On` with `led::set(Id::Ready, Pattern::On)`,
     mark a pass or warning as ready, and on a severe result whose full-speed
     bit is set enter `FaultFull` with the fans at `Full` and FAULT solid; a
     severe storage fault whose full-speed bit is clear keeps the normal fan
-    command and only lights FAULT solid. Enable the watchdog and enable the
-    executor command service on both terminals, which also makes the consoles
-    available. From this point READY stays solid in every run-time state,
-    including faults; console `test fan` tests do not change it. Until this
-    point console input is discarded.
+    command and only lights FAULT solid. Enable the executor command service
+    on both terminals, which also makes the consoles available. From this
+    point READY stays solid in every run-time state, including faults;
+    console `test fan` tests do not change it. Until this point console input
+    is discarded.
 13. If undervoltage occurs at any point, the PA15 path cuts the fans
     immediately and the recorder task calls `fan_control`'s undervoltage hold
     first; the coordinator then aborts the current operation and calls
@@ -1276,8 +1313,9 @@ normal shutdown and never on its own.
 
 A normal shutdown is provided by the scheduler; the `reboot` command is its
 only software trigger, and the issuing terminal task enters it only after
-its console `Tty` output stream has sent and flushed the `OK` header through
-its UART port (Section 2.19). `schedule::reboot()` sets the
+its console `Tty` output stream has sent the complete `OK` frame including its
+terminating blank line and `tx_idle()` confirms the wire is idle
+(Section 2.19). `schedule::reboot()` sets the
 shutdown state, posts
 the exit service — a scheduler-owned `IWatched` that every task watches —
 and wakes every sleeper with an immediate expiry, so no task waits out its
@@ -1303,21 +1341,35 @@ handle while its `console::Tty` output is still alive, then destroys its
 port and ring buffers, and returns; the console module has no task and
 nothing to retire, and the shared executor state is discarded on reset.
 `schedule` retires each task
-as it exits; when the last registered task has been retired, the idle loop
-masks interrupts (`PRIMASK`) and returns from `schedule::idle_task()`.
-`main` then walks
-`.fini_array` in reverse order (the global destructors), and
-`platform::reboot()` performs the terminal register work: every output
-latch high, every port back to its power-on configuration,
-`AIRCR.SYSRESETREQ`. The watchdog stays armed until the reset, so a task
-that never exits cannot stall the shutdown.
+as it exits; every monitored worker task calls one final normal
+`watchdog::feed()` immediately before returning from its entry while its task
+identity is still valid, and any timed waits while retiring also feed on
+return. When the last registered task has been retired, the idle loop masks
+interrupts (`PRIMASK`) and returns from `schedule::idle_task()`. `main` then
+calls `watchdog::prereboot()`, which one-way enters PreReboot and directly
+reloads FWDGT while ignoring slots and the failure latch, walks `.fini_array`
+in reverse order (the global destructors), calls `watchdog::feed()` once more
+immediately before `platform::reboot()` (in PreReboot `feed()` is a direct
+hardware reload), and `platform::reboot()` performs the terminal register
+work: every output latch high, every port back to its power-on configuration,
+`AIRCR.SYSRESETREQ`. The watchdog remains armed throughout: a task that never
+exits prevents the idle return, and remaining Running supervision either
+observes the stale slot on a later feed and latches failure with the reload
+withheld or the hardware expires because no reload is issued; both reset as
+`watchdog`, while a hang in `main` or a destructor after the final reload
+times out unless another PreReboot `feed()` occurred.
+A normal reset reports reset cause `software`; a watchdog timeout reports
+`watchdog`. A failure latch already set during shutdown is ignored by
+`prereboot()`, so that path can still end as a normal `software` reset with
+no diagnostic record. In every reset the fan enables return to their
+high-impedance power-on state and the fans stop.
 
 ### 1.8 Fault model and priority
 
 | Priority | Condition | Fan command | READY | FAULT | Recovery |
 | --- | --- | --- | --- | --- | --- |
 | 1 | Undervoltage | `Off` (hardware path) | Blink | Shows other faults; off if none | `POWER_LOW` high for about 600 ms, then self-test |
-| 2 | Factory test active (`test factory`) | Test steps drive outputs through the bottom-layer scheduler; fans off otherwise | Solid | Off during the test; solid after a failed or canceled test | `reboot` or watchdog reset; factory ignores undervoltage completely |
+| 2 | Factory test active (`test factory`) | Test steps drive outputs through the bottom-layer scheduler; fans off otherwise | Solid | Off during the test; solid after a failed or canceled test until the recovery self-test completes | Summary pass/fail or Abort/Ctrl-C restores build-default user parameters, clears runtime learned values, re-enables temperature and triggers the recovery self-test; `FactoryFinished` returns both terminals only after recovery `TestDone`; factory ignores undervoltage completely through recovery |
 | 3 | Severe non-fan fault: sensor group damaged | `Full` | Solid | Solid | Sensor: next valid complete read |
 | 4 | Overtemperature | `Full` | Solid | Off; only other faults show | Temperature falls below `overheat_temp - 2 degC` |
 | 5 | Self-test running | Tested channel detached from speed control with its fan fault cleared; the other four keep normal command and global `Full` | Blink until `TestDone` during a power-on or recovery self-test; solid during a console `test fan` after startup | Existing non-fan fault pattern | Test completes, is canceled or aborts; completed rows stay committed |
@@ -1340,9 +1392,9 @@ Fault details:
   group conditions (`SensorWarning`/`SensorSevere`) at the completed cycle,
   and `temperature_control` publishes and clears `Overtemperature` at the
   latch transition. `temperature_control` also issues `Full` directly for a
-  severe sensor group or overtemperature; the `coordinator` task polls
-  `temperature_control::get_status()` for `SystemStatus`/`FaultState` and
-  self-test abort, without publishing either condition on the owner's behalf.
+  severe sensor group or overtemperature; the `coordinator` task reads
+  `temperature_control::get_status()` on demand for `SystemStatus`/`FaultState`
+  and test abort, without publishing either condition on the owner's behalf.
   This keeps thermal protection immediate and leaves each module's error entry
   with its owner.
 - A severe `NoFg` on any channel immediately forces that channel to `Off`
@@ -1390,14 +1442,19 @@ Fault details:
   fan-fault arbitration, clears normal error entries, and ignores
   undervoltage completely, including the PA15 EXTI/ISR hardware cut, hold,
   gate, abort and `Undervoltage` entry. Every upward PWM change still passes
-  the bottom-layer anti-inrush scheduler. A failed or canceled factory test
-  after confirmation raises the severe `factory_test` fault and keeps the
-  system in factory mode with fans off until reset. A `no` at the
-  confirmation prompt changes nothing and raises no fault. Factory suppression
+  the bottom-layer anti-inrush scheduler. A `no`, `abort` or Ctrl-C before
+  confirmation ends the takeover without changing hardware or parameters and
+  raises no fault. Summary pass/fail and Abort/Ctrl-C both enter the exit path:
+  restore build-default seven user parameters, clear runtime learned values,
+  re-enable temperature control and trigger the recovery self-test while
+  undervoltage remains ignored and terminals stay in factory execution until
+  recovery `TestDone`; a failed or canceled run publishes severe `FactoryTest`
+  entries retained until the next factory entry or reset. Factory suppression
   is per-module and needs no central `error_status` gate: `sensors` and
   `temperature_control` publish nothing because temperature is disabled and
   cycles are stopped, `fan_control` suspends normal fault arbitration, and
-  undervoltage is not handled while factory mode is active. Only the
+  undervoltage is not handled during factory execution from takeover through
+  recovery. Only the
   executor's `FactoryTest` entry and a failed factory `recorder::format()`
   (`StorageSevere`, Section 2.13.9) are published. [C]
 - A sensor warning is not a severe fault. A sensor group is severe only after
@@ -1848,22 +1905,25 @@ public:
   may continue while a segment is in flight as long as the ring has space;
   only a full ring makes `write` accept 0 bytes. A handle is returned and its
   range freed before that range can be overwritten. [C]
-- TX ring is line-buffered like a Linux terminal for ordinary stream writes:
-  writes append bytes to the pending line; a newline or filling the ring
-  commits pending bytes for transmission, and `flush()` commits early. The
-  provisional capacity is 1152 B per Tty and is revisited with the RAM budget
-  during implementation (Section 5). `write` is nonblocking and returns the
-  accepted byte count, possibly partial; it returns 0 when the ring is full,
-  and no caller blocks on the console. A log row written through the framing
-  view is admitted as a complete framed row: its bytes stay in the pending
-  line until `flush()`, and the row is committed only when the ring has room
-  for the entire framed row; otherwise the whole row is discarded without
-  committing any byte. A segment in flight on the UART never by itself drops
-  a row. `flush()` returns true when the committed bytes need no further
-  waiting or false when committed output is still in flight; `tx_idle()` is
-  true when no committed bytes remain in the ring, no segment is in flight
-  and the wire is idle, and the `reboot` path uses it to confirm that its `OK`
-  header left the UART. [C]
+- TX ring is line-buffered for whole-line transmission: ordinary stream writes
+  append bytes to the pending line; a newline or filling the ring commits
+  pending bytes for transmission, and `flush()` commits early. The provisional
+  capacity is 1152 B per Tty and is revisited with the RAM budget during
+  implementation (Section 5). `write` is nonblocking and returns the accepted
+  byte count, possibly partial; it returns 0 when the ring is full, and no
+  caller blocks on the console. A log row written through the framing view is
+  admitted as a complete framed row: its bytes stay in the pending line until
+  `flush()`, and the row is committed only when the ring has room for the
+  entire framed row; otherwise the whole row is discarded without committing
+  any byte. A segment in flight on the UART never by itself drops a row.
+  Output is line-atomic, not frame-contiguous: a response, prompt, echo or log
+  line is committed whole, but whole lines from another flow may interleave
+  between the lines of an open frame. `flush()` returns true when the
+  committed bytes need no further waiting or false when committed output is
+  still in flight; `tx_idle()` is true when no committed bytes remain in the
+  ring, no segment is in flight and the wire is idle, and the `reboot` path
+  uses it to confirm that its complete response including the terminating
+  blank line left the UART. [C]
 - The console streams implement the unified nonblocking interfaces of
   Section 4: `input()` is a `base::AsyncInputStream` (`InputEvent::ReadReady`)
   over the Tty RX ring and `output()` is a `console::OutputStream` (a
@@ -1877,18 +1937,20 @@ public:
   caller must keep calling while bytes remain. No stream method blocks or
   waits; a caller probes synchronously and waits for `ReadReady`/`WriteReady`
   only when the stream reports no progress. [C]
-- Echo is owned by Tty, not by the command parser. With echo enabled
-  (the default after reset), each input byte is echoed with Linux terminal
-  behavior: printable bytes unchanged, backspace erased with the terminal's
-  erase convention, control bytes as `^X`, and line endings as CRLF. The
-  switch affects subsequent input bytes; `echo off` disables all echo,
-  including line endings. Echo bytes share the TX ring with normal output:
-  they are written and immediately committed behind already committed data,
-  with no separate echo buffer, and are dropped when the ring is full. Echo
-  bypasses the line CRC and is not part of any response line. The input
-  stream still carries the raw input bytes to the terminal task, which owns
-  line assembly, the 96-character limit, backspace semantics, Ctrl-C and
-  overlong-line policy; Tty never parses a command. [C]
+- Echo is owned by Tty, not by the command parser. With echo enabled (the
+  default after reset), printable bytes are echoed unchanged, control bytes
+  are echoed as `^` followed by the corresponding uppercase letter (for
+  example `0x03` as `^C`), and line endings are echoed as CRLF. The console
+  does no line editing and has no backspace or erase behavior; line editing
+  belongs to the host terminal. The switch affects subsequent input bytes;
+  `echo off` disables all echo, including line endings. Echo bytes share the
+  TX ring with normal output: they are written and immediately committed
+  behind already committed data, with no separate echo buffer, and are
+  dropped when the ring is full. Echo bypasses the line CRC and is not part
+  of any response line. The input stream still carries the raw input bytes
+  to the terminal task, which owns line assembly, the 96-byte buffer,
+  overlong-line discard, Ctrl-C handling and overlong-line policy; Tty never
+  parses a command. [C]
 - The console output stream adds line CRC control to the `OutputStream`
   contract: `set_checksum_enabled(bool)`, `checksum_enabled()`,
   `append_checksum()` and `tx_idle()`. With tracking on, every byte written
@@ -1938,15 +2000,19 @@ public:
   request to the control console's terminal task and the fixed UART test
   string to the other terminal task. Each target terminal task formats the
   line and writes it to its Tty output stream; Tty only moves the bytes.
-  Prompt lines carry no checksum,
-  so a host can tell them apart. Whether a reply frame must stay contiguous
-  across a prompt remains open. [O]
+  Prompt lines carry no checksum, so a host can tell them apart. Output is
+  line-atomic: a whole prompt line may appear between the lines of an open
+  response frame, and no participant relies on frame contiguity. [C]
 - Input is line-based. A line ends with CRLF; a lone LF is also accepted for
-  bench terminals. Lines are at most 96 characters excluding the terminator.
-  Empty and whitespace-only lines are ignored and produce no response. The
-  terminal task discards backspace-edited characters while assembling the
-  line, and Ctrl-C clears the current line and cancels a running test. There
-  is no command history and no line editing beyond backspace. [C]
+  bench terminals. Lines are at most 96 bytes excluding the terminator. Empty
+  and whitespace-only lines are ignored and produce no response. The
+  terminal task owns the 96-byte assembly buffer: bytes beyond the limit are
+  discarded until the line terminator, the line fails with `FAILED,E_SYNTAX`,
+  and the header echo carries the portion actually accepted (the first 96
+  bytes), not an empty field. There is no MCU line editing, no backspace
+  handling and no command history; backspace and cursor editing stay on the
+  host terminal. Ctrl-C is a control doorbell, not a command byte in the
+  line buffer. [C]
 - A command may optionally end with `#<CRC32>`, using the same checksum rule
   as responses; Section 2.3.2 defines the coverage and the rejection
   behavior. The plain command is the human form for terminal use; host
@@ -1964,40 +2030,48 @@ public:
   command state with the other terminal task through the executor's
   critical-section-protected state. The executor never accesses UART
   registers directly. [C]
-- Outside factory mode and an active `log` stream, the firmware sends no
-  prompt, boot banner, unsolicited line or broadcast; the host polls `status`
-  for progress. In factory mode only, it prints one plain-text question on the
-  control console for each active `factory_prompt` and, during the UART step,
-  a fixed test string on the other console. Section 2.15 defines these lines.
-  A `log` stream sends only the rows requested by its `log` command
-  (Section 2.3.7). [C]
+- Outside factory execution and an active `log` stream, the firmware sends
+  no prompt, boot banner, unsolicited line or broadcast, and the host never
+  polls `status` to drive the factory test. During `test factory` only, the
+  firmware prints one plain-text question on the control console for each
+  active prompt and, during the UART step, a fixed test string three times
+  on the other console. Section 2.15 defines these lines. A `log` stream
+  sends only its header, column-name row and requested live rows (Section
+  2.3.7). [C]
 - The command service is unavailable until startup completes. The power-on
   self-test is part of startup and is not cancelable from a console. Until
   step 12 enables it, both terminal tasks drain and discard input and produce
   no response; the host retries later. A console-triggered test later is
-  cancelable. [C]
-- The `executor` owns one global write lock and the FIFO of waiting write
-  requests in its shared module state; the active command records its
-  originating console. A second writer waits in FIFO order, except during
-  `test fan` or factory mode, where another writer is rejected with `E_BUSY`.
-  The factory prompt answers `yes`, `no` and `abort` in Section 2.3.6 are the
-  only writes accepted in factory mode, parsed and validated by the
-  executor. Read commands, `log`, `version`, `help` and the console-local
-  `echo` setting take no lock; they read an RCU snapshot or the terminal's
-  own session state. [C]
-- Fault handling and undervoltage status bypass the lock and go directly
-  through the modules that own them. A low-voltage event must never wait for a
-  console command. The executor does not delay those events. Ctrl-C is a
-  control character, not a command; it is accepted on both consoles without
-  the lock, and the executor's terminal parser asks the coordinator to cancel
-  the active self-test or abort the factory test. [C]
+  cancelable except for factory recovery, which follows the factory rules.
+  [C]
+- Command admission is by command class, not by a global write lock:
+  `Read` commands are mutually non-exclusive and compatible with `Set`
+  commands; `Set` commands are mutually exclusive; `Update`, `Test` and
+  `Reboot` are exclusive with every other command. The coordinator keeps a
+  FIFO of at most two waiting commands, one per terminal. A command from
+  another terminal that conflicts with an active or earlier-waiting command
+  waits in FIFO order, and a waiting exclusive command blocks later arrivals;
+  a command is admitted only when compatible with every active command and
+  every earlier waiting command. A terminal has at most one active command:
+  another request from that same terminal while it is active or queued is
+  rejected immediately with `E_BUSY` and is not queued; only Ctrl-C is
+  accepted while that terminal has a queued or active command. Ctrl-C
+  withdraws a queued command without executing it. Section 2.19 defines the
+  shared slots and messages. [C]
+- Fault handling and undervoltage status bypass command admission and go
+  directly through the modules that own them. A low-voltage event must never
+  wait for a console command. The executor does not delay those events.
+  Ctrl-C is a control character, not a command; each terminal task posts it
+  directly so the coordinator can cancel an active test, withdraw a queued
+  command, end `log` or abort factory execution as Section 2.19 specifies.
+  [C]
 - `echo on` and `echo off` are per console and are not persisted. The default
   after reset is on. The issuing terminal task executes `echo` by calling
-  `Tty::set_echo_enabled`; Tty then echoes subsequent raw input according to
-  its Linux-style rule. Local echo is separate from the header echo field,
-  which always carries the command text. The response is sent in both cases.
-  A host that needs a clean stream sends `echo off` first and ignores the
-  echoed command before the first response header.
+  `Tty::set_echo_enabled`; Tty then echoes subsequent raw input by the byte
+  rule above. Local echo is separate from the header echo field, which always
+  carries the command text accepted into the line buffer. The response is
+  sent in both cases. A host that needs a clean stream sends `echo off` first
+  and ignores the echoed command before the first response header.
 
 #### 2.3.2 Response framing
 
@@ -2086,18 +2160,20 @@ Command checksum rules (optional):
 - A command without a suffix remains valid. The checksum is an integrity
   option for hosts that want it, not a requirement.
 
-Factory questions are the only unsolicited output. While factory mode is
-active, the firmware prints a plain-text question ending in CRLF on the control
-console, for example:
+Factory questions are the only unsolicited output. During `test factory`, the
+firmware prints a plain-text question ending in CRLF on the control console,
+for example:
 
 ```text
 FACTORY: READY LED blink test done; reply yes or no
 ```
 
-During the UART step it also prints a fixed test string on the console under
-test. These lines are not framed responses, have no checksum and are not
-commands. The answer to a question still uses the header/body framing above,
-with the answer token as the echo and no body. [C]
+During the UART step it also prints a fixed test string three times, each copy
+ending in CRLF, on the console under test. These lines are not framed
+responses, have no checksum and are not commands. Prompt answers use the
+header/body framing above, with the accepted token as the echo and no body.
+Output is line-atomic: a whole prompt or log line may appear between the lines
+of an open response frame. [C]
 
 Example, with the CRLF line endings omitted:
 
@@ -2136,31 +2212,39 @@ E_CHECKSUM,checksum mismatch#4D846279
 
 #### 2.3.3 Command set
 
-| Command | Syntax | Lock | Action |
+| Command | Syntax | Class | Action |
 | --- | --- | --- | --- |
-| `set` | `set NAME VALUE` | W | Stage one parameter value; no effect on running control until `update` |
-| `get` | `get {NAME...\|all}` | R | Print the named readable values or statistics, or the whole set listed in Section 2.3.4 |
-| `discard` | `discard {NAME\|all}` | W | Drop the staged value of one parameter, or the whole staged set |
-| `reset` | `reset {all\|NAME}` | W | Stage build defaults for all parameters or one parameter; `update` is required |
-| `update` | `update` | W | Validate the staged set, write and verify a record, publish it and clear the staged set |
-| `test fan` | `test fan {1\|2\|3\|4\|5\|all}` | W | Run a self-test through the asynchronous `Tester` while the issuing console waits for the framed rows; every tested channel is detached from speed control and its fault cleared, and its completed result updates control parameters and its new fault; single-channel and `all` have the same per-channel effect |
-| `test factory` | `test factory` | W | Start the interactive factory hardware test; its printed questions are answered with `yes`, `no` or `abort`, which are not commands; Section 2.15 |
-| `test led` | `test led {ready\|fault} {on\|off}` | W | Enable the fixed 1 Hz 50% test blink on one front-panel LED, or disable it and return that LED to its latest automatic pattern; Section 2.10 |
-| `reboot` | `reboot` | none | Turn all fans off, return the pins to their power-on state and reset the MCU |
-| `version` | `version` | R | Print firmware version and build information |
-| `status` | `status` | R | Print the system, settings, CPU and RAM statistics, temperature, fan, fault, test, factory and recorder state |
-| `errors` | `errors` | R | Print the body owned by `error_status`: current active warnings, protections and faults only; Section 2.18 |
-| `log` | `log {error\|warning\|info\|debug}` | R | Stream live rows at or above the given level on the issuing console; no replay; Section 2.17 |
-| `help` | `help [COMMAND]` | R | Print the command overview, or the syntax of one command |
-| `echo` | `echo {on\|off}` | local | Enable or disable local echo on this console |
+| `set` | `set NAME VALUE` | `Set` | Stage one parameter value; no effect on running control until `update` |
+| `get` | `get {NAME...\|all}` | `Read` | Print the named readable values or statistics, or the whole set listed in Section 2.3.4 |
+| `discard` | `discard {NAME\|all}` | `Set` | Drop the staged value of one parameter, or the whole staged set |
+| `reset` | `reset {all\|NAME}` | `Set` | Stage build defaults for all parameters or one parameter; `update` is required |
+| `update` | `update` | `Update` | Validate the staged set, write and verify the persisted seven-field record, publish it and clear the staged set |
+| `test fan` | `test fan {1\|2\|3\|4\|5\|all}` | `Test` | Run a self-test through the asynchronous `Tester` while the issuing console waits for the framed rows; every tested channel is detached from speed control and its fault cleared, and its completed result updates runtime control parameters and its new fault; single-channel and `all` have the same per-channel effect |
+| `test factory` | `test factory` | `Test` | Start the interactive factory hardware test; it takes over the other console immediately, prints questions answered with `yes`, `no` or `abort`, and holds both consoles until recovery self-test completes; Section 2.15 |
+| `test led` | `test led {ready\|fault} {on\|off}` | `Test` | Enable the fixed 1 Hz 50% test blink on one front-panel LED, or disable it and return that LED to its latest automatic pattern; Section 2.10 |
+| `reboot` | `reboot` | `Reboot` | Send the complete response including the blank line, wait for wire idle, turn all fans off, return the pins to their power-on state and reset the MCU |
+| `version` | `version` | `Read` | Print firmware version and build information |
+| `status` | `status` | `Read` | Print the system, settings, CPU and RAM statistics, temperature, fan, fault, test and recorder state |
+| `errors` | `errors` | `Read` | Print the body owned by `error_status`: current active warnings, protections and faults only; Section 2.18 |
+| `log` | `log {error\|warning\|info\|debug}` | `Read` | Stream live rows at or above the given level on the issuing console; no replay; Section 2.17 |
+| `help` | `help [COMMAND]` | `Read` | Print the command overview, or the syntax of one command |
+| `echo` | `echo {on\|off}` | `Local` | Enable or disable local echo on this console |
 
-The executor owns the lock and executes every command in this table; the
-`Lock` column states the class it applies, and `local` means no lock and a
-change to the issuing Tty's own echo switch. `reboot` is accepted
-without the write lock because it cuts fan power itself: the issuing terminal
-task cancels a running test or factory test, sends the `OK` header through
-its Tty output stream and flushes it, waits until `tx_idle()` reports the
-wire idle, then calls `schedule::reboot()` (Section 2.19). [C]
+The executor owns command admission and executes every command in this table.
+`Read` commands are mutually non-exclusive and compatible with `Set` commands;
+`Set` commands are mutually exclusive and never write flash; `Update`, `Test`
+and `Reboot` are exclusive with every other command. Only cross-terminal
+conflicts wait in FIFO order; a second command from a terminal that already
+has an active or queued command is rejected with `E_BUSY` and only Ctrl-C is
+accepted there. `Local` changes only the issuing Tty's own echo switch and is
+not part of cross-terminal exclusion. Section 2.19 defines admission, the
+shared slots and the resulting messages. [C]
+
+`reboot` is admitted as an exclusive command and never cancels another
+command or bypasses admission. Once admitted, the issuing terminal task sends
+the complete `OK` frame including the terminating blank line, waits until
+`tx_idle()` reports the wire idle, then calls `schedule::reboot()` (Section
+2.19). [C]
 
 Every command in this table may carry the optional `#<CRC32>` suffix defined
 in Section 2.3.2; the syntaxes above omit it. [C]
@@ -2183,8 +2267,11 @@ default and after `reset name`. An absolute range violation is rejected at
 the fixed 1 Hz, 50% test blink on that LED, and `off` disables it and returns
 that LED immediately to its latest automatic pattern. The two LEDs are
 independent. Any other name or action is rejected. Success has no body. The
-command is rejected with `E_BUSY` while a self-test is running or in factory
-mode, and with `E_STATE` during undervoltage. [P]
+command is an ordinary `Test` exclusive command: a conflicting command on the
+other terminal waits in FIFO order; a same-terminal request while that
+terminal is active or queued is rejected with `E_BUSY`. It is rejected with
+`E_STATE` during undervoltage or while factory execution (including recovery)
+holds the terminals. [P]
 
 Appendix A consolidates the usage, success body and a CRC-valid example for
 every command. Sections 2.3 and the module sections it references are
@@ -2206,8 +2293,9 @@ finally `cpu_usage`, `ram_used` and `ram_total`.
 each per-fan learned name and live values may be mixed. `all` cannot be
 combined with names,
 duplicate or unknown names are rejected, and `get` without an argument is an
-error. `get` is a read command and uses a published snapshot without the write
-lock. [P]
+error. `get` is a `Read` command: it reads the coordinator's published
+runtime snapshot and live statistics without writing flash or disturbing the
+active stages. [P]
 
 The parameter names and the commands that accept them:
 
@@ -2250,157 +2338,199 @@ Parameter changes use this staged transaction:
   `fan1_min_pwm_learned` is rejected. Staged defaults do
   not take effect until `update`. Success has no body. [C]
 - A successful `update` is driven by the executor's issuing terminal task:
-  it asks the coordinator to validate the whole staged set and build the
-  complete candidate through `recorder::set` (RAM only), then calls
-  `recorder::save` once itself. An invalid staged set returns
-  `FAILED,E_RANGE` before any `set` or save. On `Saved`, the coordinator
-  publishes the new snapshot and updates the running layers; success has no
-  body. On `Failed`, the command returns
-  `FAILED,E_STORAGE`; on `BlockedUndervoltage`, `FAILED,E_STATE`. Both
-  failures keep the old active set and layers, retain the staged set for a
-  retry, and leave the candidate in the recorder cache without automatic
-  revert; `Failed` also publishes `StorageWarning` (Section 2.13.8). [C]
-- If no staged value differs from the active set, `update` writes nothing and
-  clears the staged set. [C]
+  it sends an `UpdatePrepare` request; the coordinator validates the whole
+  staged set cross-parameter rules and compares it with the active seven user
+  parameters. With no difference it clears the staged set and replies
+  `NoChange`; success has no body and no flash operation starts. Otherwise
+  the coordinator builds the seven-field persisted candidate and calls
+  `recorder::set` (RAM only), replying `Prepared`. The terminal task then calls
+  `recorder::save` once and reports
+  `UpdateCommit{Saved|Failed|BlockedUndervoltage}`. An
+  invalid staged set returns `FAILED,E_RANGE` before any flash access.
+  On `Saved`, the coordinator updates the runtime parameter copy and both
+  layers while preserving the runtime learned floors; success has no body.
+  On `Failed`, the command returns `FAILED,E_STORAGE`; on
+  `BlockedUndervoltage`, `FAILED,E_STATE`. Both failures keep the old active
+  runtime set, the staged set for a retry and the recorder cache candidate
+  without automatic revert; `Failed` also publishes `StorageWarning`
+  (Section 2.13.8). [C]
+- If no staged value differs from the active set, `update` writes nothing,
+  clears the staged set and returns `OK` with no body. [C]
 - `discard all` drops the whole staged set; `discard NAME` drops only that
   parameter's staged value. Neither changes the active set or running control.
-  A named discard with no staged value returns `OK` with a `message` body row
-  `no staged value#<CRC32>`. `discard` without an argument, a read-only name
-  such as `fan1_min_pwm` or `fan1_min_pwm_learned`, and multiple names are
-  errors. [P]
+  A named discard with no staged value returns a full `OK` response with a
+  `message` body row `no staged value#<CRC32>` followed by the blank line.
+  `discard` without an argument, a read-only name such as `fan1_min_pwm` or
+  `fan1_min_pwm_learned`, and multiple names are errors. [P]
 - Cross-parameter rules are checked at `update`, not at `set` or `reset`, so
   values can be staged in any order. The rules are `max_rpm <= nominal_rpm`,
   `stop_temp < target_temp < overheat_temp` and the 2 degC gaps in
   requirements Section 3.3. [C]
-- The staged set is global to the executor, not per console. The write lock
-  serializes access, and each stage, reset or discard publishes a new snapshot
-  for lock-free `get`. [P]
+- The staged set is global to the executor, not per console. `Set` commands
+  are mutually exclusive; the coordinator serializes stage, reset and discard
+  through command admission and publishes a coherent runtime snapshot for
+  `Read` commands. [P]
 
 #### 2.3.5 Self-test command
 
-`test fan {1|2|3|4|5|all}` is executed by the executor: the issuing terminal
-task acquires the write lock and asks the coordinator to start a self-test
-through the asynchronous `Tester`, and holds the lock and the issuing
-console's open response until the test finishes. The response is:
+`test fan {1|2|3|4|5|all}` is an exclusive `Test` command executed by the
+executor: the issuing terminal task submits `TestFanStart` to the coordinator,
+which validates state and starts the asynchronous `Tester` with console
+ownership, and keeps the issuing console's open response until the test
+finishes. The response is:
 
 1. The `OK` header.
 2. The `fan,result,detail,rpm,start_pwm` column-name row, sent immediately.
 3. One data row for each fan as that fan's result is committed.
-4. The terminating blank line after `TestDone`.
+4. The terminating blank line after `TestDone`, which also releases the
+   active command.
 
 `result` is `pass`, `warning`, `severe` or `canceled`. `detail` is `ok`,
 `early_aging`, `replace`, `no_fg`, `unstable`, `out_of_range`, `undervoltage`
-or `canceled`; the synthetic end-of-save row uses `save_failed` as defined
-below.
+or `canceled`.
 `rpm` is the measured stable speed, or 0 when none was obtained. `start_pwm` is
 the first PWM duty that produced stable FG, or 0 when no stable FG was found;
 a canceled or aborted row reports `rpm` 0 and the `start_pwm` found so far or
 0. The column-name row is sent even if the test is canceled before the first
 fan completes. [P]
 
-While the command is running, the executor holds the write lock and the
-issuing terminal task keeps the command active; the other terminal task runs
-independently, so the other console remains responsive. The other console may
-use `get`, `status`, `errors`, `log`, `version`, `help` and `echo`; another
-write command is rejected with `FAILED,E_BUSY` instead of waiting behind the
-test. The coordinator posts test progress and completion events to the issuing
-terminal task; the terminal task wakes, formats each committed row and writes
-it through its Tty output stream. Ctrl-C on either console is parsed by the
-executor in that terminal task, which asks the coordinator to cancel through
-`Tester::cancel()`. A cancel
-while a fan is in progress emits a `canceled` row for that fan and no rows for
-untested fans; the tested channel's saved command is restored to its pre-test
-or latest global-set request, its pre-test fault is restored, and its per-fan
-learned values are unchanged. Overtemperature
+While the command is running, the issuing terminal keeps the command active
+and accepts only Ctrl-C; another command from that same terminal is rejected
+with `FAILED,E_BUSY` and only Ctrl-C is accepted. Because `Test` is exclusive
+with every other command, a command arriving on the other terminal waits in
+the coordinator's FIFO and produces no response until the active command ends
+or is canceled; the other console is not polled and receives no unsolicited
+output. The coordinator receives `Tester` progress and completion events and
+posts `TestRow` and `TestDone` messages to the issuing terminal task; the
+terminal task formats each committed row and writes it through its Tty
+output stream. Ctrl-C on either console posts a cancellation request to the
+coordinator, which calls `Tester::cancel()`. A cancel while a fan is in
+progress emits a `canceled` row for that in-progress fan and no rows for
+untested fans; completed rows stay committed. The in-progress channel's
+pre-test fault is restored and its runtime learned values are unchanged;
+untested channels are unchanged, including their learned values. Overtemperature
 or a severe full-speed fault (a severe non-fan fault whose full-speed bit is
-set) aborts the active test the same way, with detail
-`canceled`; undervoltage emits detail `undervoltage` if a fan is in progress.
-Completed rows stay committed and only those rows update fan faults and their
-own channel's learned values; the in-progress and untested channels keep their
-previous learned values.
-If the command cannot start because factory mode, a pending factory
-confirmation, or another test is active, the header is
-`FAILED` with `E_BUSY`; if undervoltage is active, it is `FAILED` with
-`E_STATE`. [C]
+set) aborts the active test the same way, with detail `canceled`;
+undervoltage emits detail `undervoltage` if a fan is in progress. If the
+command cannot start because factory execution including recovery holds the
+terminals, the header is `FAILED` with `E_BUSY`; if undervoltage is active,
+it is `FAILED` with `E_STATE`. [C]
 
 Every completed test row replaces the tested channel's fan fault: a pass clears
 it, a warning or severe sets its level and exact reason. A single-channel test
 and each fan of `test fan all` use the same per-channel procedure and have the
-same effect; every completed test row updates only that channel's learned
-`min_pwm[i]` and `min_pwm_learned[i]` (Section 2.8.3). Completed rows in a
-canceled or aborted test stay committed, including their learned update; the
-in-progress channel's earlier learned values remain unchanged. When the coordinator reports `TestDone` with the save threshold met, the
-issuing terminal task calls `recorder::save` once; only after that call and
-the coordinator's completion does the terminal task send the terminating
-blank line through its Tty output stream and release the lock, so the host can
-read the new per-fan values with
-`get fan1_min_pwm` to `fan5_min_pwm` as soon as the response ends. A save
-result other than `Saved` appends one final synthetic row
-`0,severe,save_failed,0,0` before the blank line: `save_failed` is a
-response-only detail token for this row, the row marks the persistence failure
-without changing any fan fault, and `Failed` also publishes `StorageWarning`
-while `BlockedUndervoltage` does not. The learned and runtime values stay
-updated without automatic revert (Section 2.13.8). The
-power-on and recovery tests are not console commands and do not produce a
-response body; they update only fan faults and leave learned values and the
-recorder cache unchanged. [P]
+same effect; every completed test row updates only that channel's runtime
+learned `min_pwm[i]` and `min_pwm_learned[i]` in `fan_control` (Section 2.8.3)
+and refreshes the coordinator's runtime parameter copy and the temperature
+runtime copy through `temperature_control::set_parameters` with the new floor
+values, never the recorder. Completed rows in a canceled or aborted test stay
+committed, including their runtime learned update; the in-progress channel's
+earlier learned values remain unchanged. `test fan` has no save step, no
+persistence threshold and no `save_failed` row: `TestDone` makes the terminal
+task append the terminating blank line and release the command, after which
+`get fan1_min_pwm` to `fan5_min_pwm` already reports the runtime values. The
+runtime learned values and runtime parameter copy stay updated without
+automatic revert and are lost on reboot or factory exit (Sections 2.13.8 and
+2.14). The power-on and recovery tests are not console commands, do not
+produce a response body, update only fan faults, and leave learned values and
+the recorder cache unchanged. [P]
 
 #### 2.3.6 Factory-test command
 
 `test factory` is executed by the executor and factory control belongs to the
-executor: the issuing terminal task takes the write lock, asks the executor's
-coordinator task to start the interactive factory hardware test, records the
-issuing console as the control console and returns
-immediately with an `OK` header and no body. The start command changes
-nothing; after confirmation the coordinator requests the issuing terminal task
-to run `recorder::format()` as described in Section 2.13.9 and forward the
-`FormatResult`. It is rejected with
-`E_BUSY` while a console `test fan`, a pending factory confirmation or
-another factory test is active, and with `E_STATE` outside `Run` or
-`FaultFull` or during undervoltage. The executor's coordinator task then enters `Confirm`
-and sets `factory_step` to `confirm` and `factory_prompt` to `confirm` in
-`status`.
+executor's coordinator/terminal command flow, not to a separate module. It is
+a `Test` exclusive command with immediate takeover semantics: the coordinator
+starts the takeover as soon as it receives the request, before any
+confirmation. On the control terminal, the command receives the complete
+`OK` header and terminating blank line, then the first interactive `confirm`
+prompt; the command remains active and the terminal remains held until
+`FactoryFinished` after the recovery self-test. It is rejected with
+`E_BUSY` while factory execution is already active and with `E_STATE`
+outside `Run` or `FaultFull`; the factory flow itself has no undervoltage
+check. [C]
 
-While a prompt is pending, the printed question is answered with one bare
-token, not a command; the executor's terminal parser recognizes the token
-before normal command parsing and validates it for its console:
+The takeover state is set atomically on receipt. The other terminal becomes
+the passive terminal: its queued, unexecuted command is canceled silently and
+receives no response; an active `test fan` is canceled through
+`Tester::cancel()`, which emits the in-progress `canceled` row and terminating
+blank line; an active `log` is closed with its terminating blank line; a
+running `update` flash operation is allowed to finish and its command
+completes naturally; active short commands complete normally; blank lines
+terminate open streams. When the passive terminal has finished all of that
+and reports `passive_ready`, the coordinator makes the issuing terminal the
+control terminal and enters `Confirm`. After takeover the passive terminal
+accepts only `abort` and Ctrl-C; it cannot start normal commands or `reboot`.
+Until recovery completes, the factory execution, including recovery self-test,
+counts as a factory-test execution and returns neither terminal to normal
+command service. [C]
 
-- `yes`: accept the current prompt.
-- `no`: reject the current prompt.
-- `abort`: abort the factory test at any step.
+While the factory test holds the terminals, the printed question is answered
+with one bare whole-line token, not a command; the executor's terminal parser
+recognizes the token before normal command parsing and validates it for its
+console:
 
-The tokens are case-insensitive and are recognized by the executor's
-terminal parser before normal command parsing. They accept the same optional
-`#<CRC32>` suffix as commands; the executor strips the suffix before matching
-and from the echo, validates the state and ownership, forwards accepted
-answers to the coordinator, and formats the `OK` or `FAILED` header result and
-no body. An accepted answer clears `factory_prompt` to `none` before the step
-advances. `yes` or `no` without an active prompt is `FAILED,E_STATE`.
-`abort` outside factory mode is `FAILED,E_STATE`. For every prompt, only the
-control console recorded by the executor at `test factory` may answer `yes`
-or `no`; the `uart0` or `uart1` token names the other console whose fixed test
-string is being checked. Any other console may read `status`, `errors` and
-`log` but its answers are rejected with `FAILED,E_BUSY`. `abort` and Ctrl-C
-are accepted on both consoles. Any other input is parsed as a normal command
-and follows the factory-mode rules. This is the only interactive
-question-and-answer sequence in the console. [P]
+- `yes`: accept the current prompt, on the control terminal only.
+- `no`: reject the current prompt, on the control terminal only.
+- `abort`: abort the factory test at any step, on either terminal.
+- Ctrl-C: abort the factory test at any step, on either terminal.
 
-The factory prompt tokens and their answers are defined in Section 2.15. Each
-prompt is printed as a plain-text line on the control console: the executor's
-coordinator task posts the prompt event to the target console's terminal task,
-which formats it and writes it through its Tty output stream; the prompt is
-also published in `status` for polling. The UART-step fixed string is posted
-the same way to the other terminal task (Section 2.19).
+The tokens are case-insensitive and accept the same optional `#<CRC32>`
+suffix as commands; the executor strips the suffix before matching and from
+the echo, validates the state and ownership, and forwards accepted answers to
+the coordinator. An accepted answer clears the active prompt and advances the
+state before its `OK` response is written; the response is a framed `OK` with
+the token echo and no body (`abort` also returns a framed `OK`), while a
+Ctrl-C abort may not produce a response. `yes` or `no` without an active
+control prompt is `FAILED,E_STATE`; `abort` outside factory execution is
+`FAILED,E_STATE`. During factory execution any other line is rejected: an
+invalid prompt answer is `FAILED,E_SYNTAX`, a `yes`/`no` from the passive
+terminal or a normal command from either terminal is `FAILED,E_BUSY`. The
+prompt is shipped only as a plain prompt line to the control terminal via
+`FactoryPrompt`; there is no status polling and no factory prompt or step is
+published in `status`. During the UART step the passive terminal outputs the
+fixed test string three times, each ending in CRLF, and waits until its TX
+ring and wire are idle before the coordinator prompts the control terminal.
+This is the only interactive question-and-answer sequence in the console. [P]
+
+The factory prompt tokens and their answers are defined in Section 2.15.
+Before any hardware change, `no`, `abort` or Ctrl-C at the `confirm` prompt
+ends the factory test, returns both terminals to their previous normal command
+service and restores the previous running state: no build defaults are
+loaded, no recovery self-test is triggered, no hardware changes are made and
+no factory fault is published. On `yes` (and for steps after confirmation),
+the coordinator disables temperature control so sensor cycles stop or are
+abandoned, aborts any self-test, clears both LED test blinks, stops all fans
+through `fan_control::set_stop()` and clears all `error_status` entries. [C]
+
+After the summary pass/fail result or an `Abort`/Ctrl-C during execution,
+the exit path restores the seven user parameters to build defaults, clears and
+resets the runtime learned floors, re-enables temperature control and
+triggers the recovery self-test; failure `FactoryTest` entries stay retained
+until the normal clearing condition of Section 2.18. The recovery self-test
+counts as factory-test execution: the terminals are not returned and no
+normal command or `reboot` is accepted until its `TestDone`; `FactoryFinished`
+is sent to both terminals only after that `TestDone`. Factory execution
+ignores undervoltage completely, including the recovery self-test: no PA15
+path, flag, event, fan hold, gate, abort, recovery or `Undervoltage` /
+`BlockedUndervoltage` result participates in a factory test. The only
+persistence write in the factory flow is the `recorder::format()` requested
+after confirmation; query/list views during the factory flow use build
+default values (`min_speed_percent = 0`, zero/unlearned floors) without
+calling runtime setters or `recorder::set`, format clears the recorder
+caches, and a reboot after factory exit self-loads the defaults from the
+formatted recorder. [C]
 
 #### 2.3.7 Read commands
 
-`status` returns a `key,value` body. It is a complete snapshot: every active
-setting, both sensor temperatures, the speed of all five fans, and the CPU and
-RAM statistics are included. The issuing terminal task gathers the published
-`SystemStatus`/`FaultState` snapshot, the live statistics, the live LED test
-flags and the live recorder state without a lock; the executor's
-terminal-task formatter renders the rows and values and writes them through
-its Tty output stream. All keys below are always present. A comma-separated key list or a `fanN` range
+`status` is a normal-state `Read` command returning a `key,value` body. It is
+a complete snapshot: every active setting, both sensor temperatures, the speed
+of all five fans, and the CPU and RAM statistics are included. The issuing
+terminal task gathers the coordinator's published `SystemStatus`/`FaultState`
+snapshot, the live statistics, the live LED test flags and the live recorder
+state under short critical sections; the executor's terminal-task formatter
+renders the rows and values and writes them through its Tty output stream.
+`status` is not a factory polling interface and has no factory step, prompt or
+result fields. All keys below are always present. A comma-separated key list or a `fanN` range
 in the table produces one row per key, in the order shown. Values are decimal
 unless stated otherwise.
 
@@ -2433,9 +2563,6 @@ unless stated otherwise.
 | `test_kind` | `none`, `power_on` or `fan` |
 | `test_state` | `idle`, `prepare`, `search`, `ramp`, `settle`, `measure`, `restore`, `done` or `canceled` |
 | `test_current_fan` | `0` for none, otherwise `1` to `5` |
-| `factory_step` | `idle`, `confirm`, `format`, `led`, `uart`, `fan`, `sensor`, `summary` or `aborted` |
-| `factory_prompt` | `none` or the token from Section 2.15 |
-| `factory_result` | `none`, `pass`, `fail` or `canceled` |
 | `led_ready_test` | `auto` or `blink`; READY test blink disabled or enabled, read live from `led::test_enabled(Id::Ready)` |
 | `led_fault_test` | `auto` or `blink`; FAULT test blink disabled or enabled, read live from `led::test_enabled(Id::Fault)` |
 | `recorder_state` | `ready`, `empty`, `formatting` or `error`, read live from `recorder::get_state()` |
@@ -2465,40 +2592,49 @@ a `type,level,device,message` column-name row followed by one row per active
 condition, and only the column-name row when none is active. The executor
 calls `error_status::snapshot()` in the issuing terminal task, formats the
 rows in its output formatter, writes them through its Tty output stream and
-destroys the move-only list in the same task. It takes no argument and no
-write lock. [C]
+destroys the move-only list in the same task. It takes no argument and is a
+`Read` command. [C]
 
 `log {error|warning|info|debug}` starts a live log stream on the issuing
 console. The executor executes the command: it validates the level and
 registers a nonbuffering framing output view over the issuing Tty's output
 stream with minimum level equal to the requested level (Section 2.17). The
-issuing terminal task writes the `time_ms,level,module,message` column-name
-row, then for each matching log call formats the complete row directly into
-that view, which adds the line checksum and CRLF through the console output
-stream and flushes; there is no staging buffer, queue or retry. The row is
-accepted into the console TX ring only when the ring has room for the complete
-framed row, even while a UART segment is in flight; when the remaining
-capacity cannot hold it the whole row is dropped without emitting a partial
-row. Nothing is replayed: entries logged before registration or while no
-console is subscribed are lost. Levels are ordered `error` > `warning` >
-`info` > `debug`. `time_ms` is the entry's uptime in milliseconds; `module` is
-the logging namespace's own `LOG_MODULE_NAME` token: `executor`,
+issuing terminal task first writes the framed `OK` command header line, then
+the framed `time_ms,level,module,message` column-name row, and then for each
+matching log call formats the complete row directly into that view, which
+adds the line checksum and CRLF through the console output stream and
+flushes; there is no staging buffer, queue or retry. The response remains
+open while the command is active. The row is accepted into the console
+TX ring only when the ring has room for the complete framed row, even while
+a UART segment is in flight; when the remaining capacity cannot hold it the
+whole row is dropped without emitting a partial row. Ctrl-C terminates the
+stream and sends the terminating blank line, ending the command. Nothing is
+replayed: entries logged before registration or while no console is
+subscribed are lost. Levels are ordered `error` > `warning` > `info` >
+`debug`. `time_ms` is the entry's uptime in milliseconds; `module` is the
+logging namespace's own `LOG_MODULE_NAME` token: `executor`,
 `fan_control`, `sensors`, `temperature_control`, `console` or `recorder`. An
 invalid or missing level is `E_ARGUMENT`. The `log` module writes each
 complete CSV row to every matching `base::OutputStream` device; the executor's
 output view over the issuing Tty supplies the framing, checksum and
-termination and the terminal task owns the stream lifecycle. Output is
-exclusive to the log stream on that Tty while the command is active. The
-command takes no write lock.
-Every reset clears the registration table and restarts the sequence, and
-nothing is persisted; Section 2.17 defines the module. [P]
+termination and the terminal task owns the stream lifecycle. `log` is a
+`Read` command for admission, and while a terminal's log stream is active that
+terminal accepts only Ctrl-C; the other terminal may run an independent log
+stream, and any command exclusive with the active log waits in the
+coordinator FIFO until the log ends. Factory takeover closes the other
+terminal's active log with its terminating blank line. Output is exclusive
+to the log stream on that Tty while the command is active; whole log lines
+are line-atomic and may interleave with other whole lines, not split. Every
+reset clears the registration table and restarts the sequence, and nothing
+is persisted; Section 2.17 defines the module. [P]
 
 `version` returns a `key,value` body with `fw_version`, `build_date`,
 `build_id` and `protocol` rows. The executor formats and frames the static
 build and protocol rows and writes the response through its Tty output
 stream. [P]
 
-`get`, `status`, `errors`, `log`, `version` and `help` take no write lock. [C]
+`get`, `status`, `errors`, `log`, `version` and `help` are `Read` commands:
+they are mutually non-exclusive and compatible with `Set` commands. [C]
 
 `help` returns a plain-text body. With no argument it lists every command and
 its syntax on one line each. `help COMMAND` prints the syntax, arguments and
@@ -2509,24 +2645,30 @@ adds checksums and framing. [P]
 
 `echo on` and `echo off` change only the issuing console and are never
 persisted; a reset returns both consoles to echo on. The issuing terminal task
-executes the command by calling `Tty::set_echo_enabled` on its own Tty and
-returns success. It does not take the write lock and is available during a
-test or factory mode. [P]
+executes the command locally by calling `Tty::set_echo_enabled` on its own Tty
+and returns success. It is a `Local` loopback operation and takes part in no
+cross-terminal command exclusion: it remains available on a terminal that has
+no command active while the other terminal runs a test or log, but not while
+factory execution holds the terminals or while that same terminal has an
+active or queued command. [P]
 
-`reboot` is executed by the issuing terminal task. It sends the `OK` header
-through its Tty output stream and waits until the output stream is idle
-(`tx_idle()` true), then calls `schedule::reboot()`, the normal reboot entry.
-The scheduler posts its exit service; every task — the two terminal tasks
-included — returns from its entry and retires only after the interface objects
-it created are gone, so
-`fan_control` cuts the five channels when the `fan` task retires; `main`
-runs the global destructors, and `platform::reboot()` drives every output
-latch high so the EN pins turn the P-FETs off before anything floats,
-clears `CTL0`, `CTL1` and `PUD` of every GPIO port so all pins return to
-their power-on state, and requests `AIRCR.SYSRESETREQ`. Staged values are
-discarded. The abnormal reboot (Section 1.4.1) is register-only and never
-flushes the console. The command is available during a self-test or factory
-test and cancels them. [C]
+`reboot` is an exclusive `Reboot` command admitted through the same
+command-class arbitration as every other command; it never cancels an active
+test, factory test or undervoltage path and never bypasses admission. Once
+admitted, the issuing terminal task sends the complete `OK` response frame
+including the terminating blank line through its Tty output stream and waits
+until `tx_idle()` reports the wire idle, then calls `schedule::reboot()`, the
+normal reboot entry. The scheduler posts its exit service; every task — the
+two terminal tasks included — returns from its entry and retires only after
+the interface objects it created are gone, so `fan_control` cuts the five
+channels when the `fan` task retires; `main` runs the global destructors, and
+`platform::reboot()` drives every output latch high so the EN pins turn the
+P-FETs off before anything floats, clears `CTL0`, `CTL1` and `PUD` of every
+GPIO port so all pins return to their power-on state, and requests
+`AIRCR.SYSRESETREQ`. Staged values are discarded. The abnormal reboot
+(Section 1.4.1) is register-only and never flushes the console. `reboot` is
+unavailable while factory execution, including recovery self-test, holds the
+terminals; a request from either terminal is rejected with `E_BUSY`. [C]
 
 The command set has no manual fan override. `test fan` and `test factory` are
 the only commands that command fan tests, and every fan output change still
@@ -2926,7 +3068,7 @@ entry owns both and gives each its watcher.
   factory entry, undervoltage abort and shutdown use this path. [C]
 - The cycle drives no output. `temperature_control` schedules cycles only
   while enabled; disabling interrupts and abandons the in-flight cycle as
-  above, and no cycle starts while disabled or in factory mode. [P]
+  above, and no cycle starts while disabled or during factory execution. [P]
 - The factory sensor step runs one dedicated direct read on both buses through
   `sensors` in the `coordinator` task (Section 2.15). It constructs fresh
   `TemperatureReader` objects in `Mode::Direct` with the coordinator's bus
@@ -3292,18 +3434,22 @@ The temperature control layer drives the fan layer through the three global
 command setters, and the executor supplies terminal-command parameter
 updates and the asynchronous tester. There is no per-channel interface object, no direct command setter
 and no telemetry getter; status and telemetry reach the console through the
-executor snapshot. `fan_control` keeps its own copy of the shared `Parameters`
-fields it uses and loads those fields in `init()` with `recorder::load()`,
-falling back to its build defaults when the returned pointer is empty; the
-executor never seeds parameters or pushes boot defaults. `set_parameters()` is
-the terminal-command update path only and applies changes on the next fan task
-step. A learned update takes the current recorder snapshot with
-`recorder::load()` (or its own complete copy when empty), changes
-`min_pwm[i]` and `min_pwm_learned[i]`, writes the complete record with
-`recorder::set()`, and applies the same change to its copy; the issuing
-terminal command refreshes the temperature layer's copy of the shared floor
-through the terminal-command path. `fan_control` never calls `recorder::save`;
-only the executor's terminal command persists (Section 2.13.8).
+executor snapshot. `fan_control` owns a runtime copy of `Parameters`: the
+seven persisted user fields are loaded in `init()` with `recorder::load()`,
+falling back to build defaults when the returned pointer is empty, and the
+runtime-only `min_pwm[i]` and `min_pwm_learned[i]` tail is initialized in RAM
+to zero and false. The executor never seeds parameters or pushes boot
+defaults. The tail is never serialized, validated by the recorder or persisted
+across reboot; factory exit clears and resets it. `set_parameters()` replaces
+the runtime copy on a successful `update` (preserving the runtime learned
+tail carried in the supplied runtime copy) and on factory exit with build
+defaults and zero/unlearned floors; it is never used at boot. A console
+`test fan` completed row updates the fan layer's own runtime floor in place,
+and the coordinator then snapshots `get_parameters()` to refresh the
+temperature layer's runtime copy through `temperature_control::set_parameters`
+without touching the recorder. `fan_control` never calls `recorder::save`;
+only the executor's terminal command persists (Section 2.13.8), and
+`test fan` never persists either.
 
 ```cpp
 /**
@@ -3384,12 +3530,32 @@ enum class TestDetail : U8
 };
 
 /**
+ * @brief Outcome of one channel in a factory fan test.
+ *
+ * @note Factory fan testing has no normal fan-fault mapping and never updates
+ * learned floors or the recorder.
+ */
+enum class FactoryFanOutcome : U8
+{
+    Pass,          ///< Full-speed RPM and 50% drop and stop all passed.
+    NoFg,          ///< No valid tach feedback appeared within 10 s.
+    OutOfRange,    ///< Stable full-speed RPM outside 100-20000 RPM.
+    UnderSpeed,    ///< Stable full RPM below 70 percent of nominal_rpm.
+    Unstable,      ///< Speed did not stabilize during the full- or half-speed step.
+    NoDrop,        ///< 50 percent duty produced no measurable RPM drop.
+    StillRunning,  ///< FG remained active past the 1 s EN-off stop timeout.
+    Canceled,      ///< Test canceled while this channel was in progress.
+};
+
+/**
  * @brief Events posted by the tester.
  */
 enum class Event : U16
 {
-    FanTested, ///< One fan's result row is ready.
-    TestDone,  ///< All rows are posted and the test has restored the outputs.
+    FanTested,        ///< One normal test result row is ready.
+    TestDone,         ///< A normal test has finished and posted all rows.
+    FactoryFanTested, ///< One factory fan result row is ready.
+    FactoryTestDone,  ///< A factory fan test has finished and left all fans off.
 };
 
 /**
@@ -3417,6 +3583,32 @@ using FanTestedCallback =
  * or committed; `busy()` is false once it is posted.
  */
 using TestDoneCallback = base::EventCallback<>;
+
+/**
+ * @brief Called when one factory fan test step commits a result.
+ *
+ * @note Runs in the consuming task's dispatch context with the watcher lock
+ * released; must not block (Section 1.3.1). A canceled in-progress channel
+ * reports zero for measurements not obtained, and untested channels emit no
+ * row at all.
+ *
+ * @param[in] fan Fan number, 1 to 5.
+ * @param[in] outcome Outcome class of the fan.
+ * @param[in] full_rpm Stable full-speed RPM, or 0 when not measured.
+ * @param[in] half_rpm Stable 50 percent RPM, or 0 when not measured.
+ */
+using FactoryFanTestedCallback =
+    base::EventCallback<U8, FactoryFanOutcome, U16, U16>;
+
+/**
+ * @brief Called when the whole factory fan test sequence has finished.
+ *
+ * @note Runs in the consuming task's dispatch context with the watcher lock
+ * released; must not block (Section 1.3.1). Posted after the last
+ * `FactoryFanTested` or after a cancel with no further rows; all fans are
+ * left off and `busy()` is false once it is posted.
+ */
+using FactoryTestDoneCallback = base::EventCallback<>;
 
 /**
  * @brief Per-channel outcome of a global setter call.
@@ -3496,10 +3688,36 @@ public:
     bool test_all() noexcept;
 
     /**
+     * @brief Starts an asynchronous factory test of all five fans.
+     *
+     * @note Shares `busy()` and `cancel()` with `test_one` and `test_all`.
+     * Runs channels F1 to F5 sequentially. Each channel sets PWM to the
+     * build-default starting floor while EN is off, enables EN, waits up to
+     * 10 s for valid FG (`NoFg`), runs the FG-adaptive bottom-layer scheduler
+     * to 100 percent and measures stable full RPM, steps directly to 50
+     * percent and measures stable half RPM, then disables EN and waits up to
+     * 1 s for FG to stop (`StillRunning`). Pass requires full RPM in
+     * 100-20000 RPM and at least 70 percent of build-default `nominal_rpm`,
+     * a measurable RPM drop at 50 percent, and no FG after stop; stability
+     * and drop thresholds are bench-tuned [P]. A channel failure does not
+     * stop the remaining channels. Cancel emits `Canceled` only for the
+     * in-progress channel and no rows for untested channels. Completion
+     * posts `FactoryFanTested` rows and then `FactoryTestDone`, leaves all
+     * fans off, and performs no normal restore, learning or fault
+     * publication.
+     *
+     * @return False when a test is already active.
+     */
+    bool test_factory() noexcept;
+
+    /**
      * @brief Requests cancellation of the active test.
      *
-     * @note The fan in progress reports a `Canceled` row with `rpm` 0, the
-     * saved commands are restored (Section 2.8.4), and `TestDone` follows.
+     * @note Applies to normal and factory fan tests. The fan in progress
+     * reports `Canceled` with rpm 0 (or the factory outcome row) and untested
+     * channels emit no row; the normal test restores its saved command
+     * (Section 2.8.4) and a factory test leaves all fans off, then the
+     * matching completion event follows.
      *
      * @return False when no test is active or cancellation is already pending.
      */
@@ -3508,27 +3726,43 @@ public:
     /**
      * @brief Reports whether a test sequence is active.
      *
-     * @return True from an accepted `test_one`/`test_all` until `TestDone` is
-     * posted.
+     * @return True from an accepted `test_one`/`test_all`/`test_factory`
+     * until its completion event is posted.
      */
     bool busy() const noexcept;
 };
 
 /**
- * @brief Replaces the parameter values used by the fan layer.
+ * @brief Replaces the runtime parameter copy used by the fan layer.
  *
- * @note Terminal-command update path only: called after a successful `update`,
- * never at boot or by factory mode. A console-triggered learned self-test row
- * updates the module's copy in place before its terminal path refreshes the
- * temperature layer; the fan layer need not be called again for that row. The
- * complete copy is replaced atomically under a short critical section and
- * takes effect on the next fan task step.
+ * @note Called by the coordinator after a successful `update`, preserving the
+ * runtime learned tail carried in `parameters`, and on factory exit with
+ * build-default user fields and zero/unlearned floors. Never called at boot:
+ * `init()` self-loads the seven persisted fields from `recorder::load()` and
+ * initializes the runtime tail to zero/false. The complete copy is replaced
+ * atomically under a short critical section and takes effect on the next fan
+ * task step. A console-triggered learned self-test row updates the fan
+ * layer's own runtime copy in place before the coordinator snapshots it for
+ * the temperature layer; `set_parameters` is not called for that row.
  *
- * @param[in] parameters Validated shared parameter record; the fan layer uses
- * `nominal_rpm`, `max_rpm`, and the per-channel `min_pwm` and
+ * @param[in] parameters Runtime parameter copy; the fan layer uses
+ * `nominal_rpm`, `max_rpm`, and the RAM-only per-channel `min_pwm` and
  * `min_pwm_learned`.
  */
 void set_parameters(const Parameters& parameters) noexcept;
+
+/**
+ * @brief Returns the current runtime parameter copy.
+ *
+ * @note Task context only. The coordinator uses this snapshot after a
+ * completed `test fan` row to refresh `temperature_control::set_parameters`
+ * with the new runtime floor without touching the recorder. The returned
+ * copy includes the seven persisted user fields and the RAM-only
+ * `min_pwm`/`min_pwm_learned` tail.
+ *
+ * @return Consistent runtime parameter copy.
+ */
+Parameters get_parameters() noexcept;
 
 /**
  * @brief Enters the undervoltage hold and turns all fans off.
@@ -3619,22 +3853,36 @@ struct base::EventCallbackRegister<fan_control::Event::FanTested>
 {
     using type = fan_control::FanTestedCallback; ///< Fan result callback.
 };
+
+/**
+ * @brief Maps `fan_control::Event::FactoryFanTested` to its callback type.
+ */
+template <>
+struct base::EventCallbackRegister<fan_control::Event::FactoryFanTested>
+{
+    using type = fan_control::FactoryFanTestedCallback; ///< Factory row callback.
+};
 ```
 
-`TestDone` uses the primary `EventCallbackRegister`, which maps it to the
-nullary `TestDoneCallback`. `FanTested` and `TestDone` are posted from the
-`fan` task; the test steps take seconds, so the `coordinator` task dispatches
-each row before the next one is posted.
+`TestDone` and `FactoryTestDone` use the primary `EventCallbackRegister`, which
+maps them to the nullary `TestDoneCallback` and `FactoryTestDoneCallback`.
+`FanTested` and `TestDone` are posted from the `fan` task for normal tests;
+`FactoryFanTested` and `FactoryTestDone` are posted from the same task for
+factory fan tests. The test steps take seconds, so the `coordinator` task
+dispatches each row before the next one is posted.
 
 Setter and command semantics:
 
-- `set_parameters` stores the validated active fields under a short critical
-  section shared with the fan task's reads, so the fan task sees one
-  consistent set on its next 100 ms cycle or test step. The terminal command
-  path calls it after a successful `update` and after a console-triggered
-  self-test learned update that changes the learned fields; it is never
-  called at boot or factory entry. The fan layer's own learned update changes
-  the same copy in place (Section 2.8.3).
+- `set_parameters` stores the runtime copy under a short critical section
+  shared with the fan task's reads, so the fan task sees one consistent set on
+  its next 100 ms cycle or test step. The coordinator calls it after a
+  successful `update` with the runtime copy whose learned tail is preserved,
+  and on factory exit with build-default seven user fields and zero/unlearned
+  floors; it is never called at boot or on factory entry. The fan layer's own
+  console-test learned update changes the same runtime copy in place and the
+  coordinator reads `get_parameters()` for the temperature copy (Section
+  2.8.3). Automatic power-on and recovery tests never update learned values or
+  the recorder.
 - `FanCommand` is normalized at every boundary: `Off` carries 0, `Full`
   carries 100 and `Percent` carries 0-100. `set_speed` clamps its argument to
   100.
@@ -3872,17 +4120,19 @@ depends on FG being available. [C]
 
 #### 2.8.1 Trigger and scope
 
-- Automatic at power-on, after the startup gate; it tests all five fans and
-  updates only their fan faults. It does not update learned parameters, the
-  recorder cache or the persisted record; only user-initiated console commands
-  update and persist parameters. [C]
+- Automatic at power-on, after the startup gate, and recovery after factory
+  exit; each tests all five fans and updates only their fan faults. It does
+  not update learned parameters, the recorder cache or the persisted record;
+  only a user-initiated console `test fan` updates runtime learned floors, and
+  no self-test persists them. [C]
 - Console command `test fan {1|2|3|4|5|all}` during normal operation. `all`
-  tests all five; a single number tests that channel. The executor takes the
-  write lock and sends the request to the `coordinator` task, which starts the
-  asynchronous `Tester::test_all()` or `Tester::test_one(fan)`; the issuing
-  terminal task keeps the console response open, formats and writes one row
-  per `FanTested` event through its Tty output stream, and saves once at the
-  end when the coordinator reports the threshold met. [C]
+  tests all five; a single number tests that channel. The command is an
+  exclusive `Test` command admitted by the executor; its terminal task sends
+  `TestFanStart` to the `coordinator` task, which starts the asynchronous
+  `Tester::test_all()` or `Tester::test_one(fan)`. The issuing terminal task
+  keeps the console response open, formats and writes one row per `FanTested`
+  event through its Tty output stream, and ends the response on `TestDone`.
+  There is no save step and no persistence threshold. [C]
 - `fan_control` does not decide when a self-test starts: the `coordinator` task
   owns the timing, calls the tester when the system is idle for it, and
   receives `FanTested` and `TestDone`. The tester itself is the asynchronous
@@ -3900,8 +4150,8 @@ depends on FG being available. [C]
 - Undervoltage aborts the test immediately through the recorder's fan hold
   (Section 2.11). Overtemperature or a severe full-speed fault (severe
   non-fan fault whose full-speed bit is set) also aborts a running test. The
-  `coordinator` polls `temperature_control::get_status()` while a test runs
-  and issues the abort. Completed fan rows and their fault updates stay
+  `coordinator` reads `temperature_control::get_status()` on demand while a
+  test runs and issues the abort. Completed fan rows and their fault updates stay
   committed; the fan in progress emits a `Canceled` row, with detail
   `Undervoltage` for undervoltage or `Canceled` for the other aborts, and
   restores its pre-test fault. The fan hold keeps all outputs off during
@@ -3910,8 +4160,9 @@ depends on FG being available. [C]
   blink ends and the LEDs show their automatic patterns while the test runs;
   a console `test fan` after startup leaves READY solid, while a power-on or
   recovery self-test keeps READY blinking until `TestDone`. [C]
-- `test factory` is a separate factory mode (Section 2.15). It does not run
-  this self-test and the two cannot run at the same time. [C]
+- `test factory` is an executor command flow, not a module, and uses
+  `Tester::test_factory()` for its fan step (Section 2.15). It does not run
+  this normal self-test and the two cannot run at the same time. [C]
 - The channel under test is detached from speed-control logic and has its fan
   fault cleared so a replaced fan can be verified. The other four channels
   keep the live temperature and fan-fault arbitration, including global `Full`
@@ -3993,42 +4244,35 @@ min_pwm_new[i] = clamp(first_start_pwm[i] + 5, 0, 100)
 - Learning runs independently for every completed test row of a
   console-triggered `test fan`: a single-channel test updates only that
   channel, and `test fan all` updates each channel as its own test completes.
-  The automatic power-on and recovery self-tests update only fan faults and
-  leave every channel's `min_pwm[i]`, `min_pwm_learned[i]`, the recorder cache
-  and the persisted record unchanged; only user-initiated changes update the
-  parameters and only the console command persists them. A channel updates
-  only when it produced a valid stable start below 100% and a full-speed RPM
-  inside the 100-20000 RPM range; a fan with no FG, a fan starting only at
-  100%, or an out-of-range full speed leaves its own stored values unchanged.
-  Other channels' learned values are never modified by that channel's result.
-  [P]
+  It changes only the RAM-only runtime floor in `fan_control`. The automatic
+  power-on and recovery self-tests, and the factory fan test, update only
+  their own faults and leave every channel's `min_pwm[i]` and
+  `min_pwm_learned[i]` unchanged; the recorder cache and persisted record are
+  never touched by any self-test. A channel updates only when it produced a
+  valid stable start below 100% and a full-speed RPM inside the 100-20000 RPM
+  range; a fan with no FG, a fan starting only at 100%, or an out-of-range
+  full speed leaves its own stored values unchanged. Other channels' learned
+  values are never modified by that channel's result. [P]
 - The search target rises in 5% stages; while FG is absent the scheduler
   applies those stages at the default 1 percentage point per second and the
   recorded start duty is the first applied duty that produced stable FG. The
   learning margin is 5 percentage points and the result is clamped to
   0-100. [C]
-- After a qualifying completed result `fan_control` performs the module-owned
-  read-modify-write on the shared record: it loads the current snapshot with
-  `recorder::load()`, or uses its complete build-default parameter image when
-  the pointer is empty, changes only that channel's `min_pwm[i]` and sets
-  `min_pwm_learned[i]` true, writes the complete record with `recorder::set`,
-  and updates its runtime copy to the same values. The issuing terminal
-  command then refreshes the temperature layer's runtime copy of the shared
-  `min_pwm`/`min_pwm_learned` floor through the terminal-command
-  `temperature_control::set_parameters` path; there is no coordinator reload
-  and no coordinator publication of a second parameter snapshot. Complete
-  record writes are serialized by the executor command flow, so the learned
-  update and a console `update` cannot overwrite each other's fields. At the
-  end of the test sequence (`Done` or `Canceled`), the coordinator reports
-  whether the persistence threshold is met and the issuing terminal task calls
-  `recorder::save` once when any committed completed result changed a
-  channel's learned flag from false to true or its new value differs from the
-  stored value by at least 5 percentage points. A failed save is reported by
-  the command (Section 2.3.5) and does not revert the updated values
-  (Section 2.13.8). [C]
+- After a qualifying completed result `fan_control` updates its own runtime
+  copy's `min_pwm[i]` and `min_pwm_learned[i]` in place, never touching the
+  recorder. The coordinator then snapshots `fan_control::get_parameters()` and
+  refreshes the temperature layer's runtime copy through
+  `temperature_control::set_parameters`, so the shared floor in the
+  temperature layer matches the fan layer. There is no save step, no
+  persistence threshold and no `save_failed` row; `update` is the only command
+  that persists parameters, and a completed `test fan` row cannot overwrite
+  the staged or saved user fields because it changes only the RAM-only tail.
+  [C]
 - On first boot `min_pwm[i]` is 0 and `min_pwm_learned[i]` is false for every
   channel: each channel's runtime floor is the conservative
-  `FAN_DEFAULT_START_PWM` (50% [P]) and each per-fan search starts at 5%. [C]
+  `FAN_DEFAULT_START_PWM` (50% [P]) and each per-fan search starts at 5%. A
+  reboot and factory exit lose/clear learned runtime floors back to this
+  state. [C]
 - On later tests with `min_pwm_learned[i]` true the search for that channel
   starts 10 percentage points below its stored value, at
   `max(5, min_pwm[i] - 10)`, in two 5% stages. This lets a healthy fan reduce
@@ -4040,8 +4284,8 @@ min_pwm_new[i] = clamp(first_start_pwm[i] + 5, 0, 100)
 - These mappings apply to every self-test row. A single-channel test and each
   fan of an all-channel test use the same mapping: the tested channel's
   completed result determines its new fault; only a console-triggered test row
-  adjusts control parameters (Section 2.8.3), while an automatic power-on or
-  recovery test row updates only the fan fault. [C]
+  updates runtime learned floors (Section 2.8.3), while an automatic power-on
+  or recovery test row and a factory fan test update only the fan fault. [C]
 - Pass: leaves the tested channel's fan fault cleared, including fan damage
   after replacement; no new fault. The result row is `pass,ok`.
 - Warning: sets or updates a warning for the tested channel. If no severe
@@ -4082,9 +4326,12 @@ executor.
 
 #### 2.9.1 Module boundary and interface
 
-- `init()` loads the module's fields of the shared `Parameters` record through
+- `init()` loads the module's seven persisted user fields through
   `recorder::load()`; when the pointer is empty it uses its own build defaults
-  without seeding the recorder. It registers the `temperature` task and starts
+  without seeding the recorder. The runtime-only `min_pwm`/`min_pwm_learned`
+  tail starts at zero/false, matching `fan_control`; the coordinator keeps the
+  runtime copies synchronized through `set_parameters()` after updates, test
+  rows and factory exit. It registers the `temperature` task and starts
   disabled with output masked and no sensor cycle running. It creates no
   reader yet. The executor never supplies boot parameters or calls
   `set_parameters()` at boot.
@@ -4125,16 +4372,21 @@ executor.
   a short priority-2 `BASEPRI` critical section; the snapshot fields are the
   last completed normal cycle's group readings (nearest 1/16 degC),
   `cycle_count`, the overheat latch and `enabled`. There is no status event or
-  status-source object; the executor polls `get_status()`.
-- `set_parameters()` is the terminal-command update path only; it stores the
-  validated shared record copy under a short priority-2 `BASEPRI` critical
-  section and takes effect on the next 5 s evaluation. It does not reset PID
-  history or adapted gains; the next evaluation clamps `u` to the new limits
-  and recomputes `running_floor`. A console-triggered learned self-test row
-  refreshes the temperature copy through the same terminal-command path. The
-  module loads its own `target_temp`, `stop_temp`, `overheat_temp`,
-  `min_speed_percent`, `min_pwm[0..4]` and `min_pwm_learned[0..4]`; it never
-  writes the recorder or calls `recorder::save`.
+  status-source object; the coordinator reads `get_status()` on demand when it
+  needs a snapshot, for status output or self-test abort, and never polls it
+  for factory display.
+- `set_parameters()` stores the runtime parameter copy under a short
+  priority-2 `BASEPRI` critical section and takes effect on the next 5 s
+  evaluation. It is called by the coordinator after a successful `update`
+  (seven user fields plus the preserved runtime learned floors), after each
+  completed console `test fan` row (refreshed from
+  `fan_control::get_parameters()`), and on factory exit with build-default
+  seven user fields and zero/unlearned floors. It is never called at boot. It
+  does not reset PID history or adapted gains; the next evaluation clamps `u`
+  to the new limits and recomputes `running_floor`. The module uses
+  `target_temp`, `stop_temp`, `overheat_temp`, `min_speed_percent`,
+  `min_pwm[0..4]` and `min_pwm_learned[0..4]`; it never writes the recorder or
+  calls `recorder::save`.
 - Every enabled 5 s evaluation writes one `debug` decision log under the
   `temperature_control` token with the inputs, state, error, trend,
   `running_floor`, deadband result, aggressiveness, PID terms, `du`,
@@ -4170,7 +4422,8 @@ Parameters get_parameters() noexcept;
  * @brief Copies the latest integer temperature status.
  *
  * @note Task context only; returns the last completed normal cycle snapshot,
- * frozen while disabled, with the current `enabled` and overheat latch.
+ * frozen while disabled, with the current `enabled` and overheat latch. The
+ * coordinator reads it on demand, not by polling.
  *
  * @return Latest status snapshot.
  */
@@ -4179,13 +4432,14 @@ TemperatureStatus get_status() noexcept;
 /**
  * @brief Replaces the temperature parameters used by the loop.
  *
- * @note Terminal-command update path only; called after a successful
- * `update` and after a console-triggered learned self-test row refresh. Takes
- * effect on the next 5 s evaluation without resetting PID history or adapted
- * gains.
+ * @note Called by the coordinator after a successful `update` with preserved
+ * runtime learned floors, after a console-triggered learned self-test row
+ * refresh, and on factory exit with build defaults and zero/unlearned floors.
+ * Never called at boot. Takes effect on the next 5 s evaluation without
+ * resetting PID history or adapted gains.
  *
- * @param[in] parameters Validated shared parameter record; the loop keeps
- * `target_temp`, `stop_temp`, `overheat_temp`, `min_speed_percent`, and the
+ * @param[in] parameters Runtime parameter copy; the loop keeps `target_temp`,
+ * `stop_temp`, `overheat_temp`, `min_speed_percent`, and the RAM-only
  * per-channel `min_pwm` and `min_pwm_learned`.
  */
 void set_parameters(const Parameters& parameters) noexcept;
@@ -4226,8 +4480,9 @@ void init() noexcept;
 ```
 
 There is no `StatusSource`, status event or callback type. Event callbacks are
-not used for status; the executor reads `get_status()` on demand and polls it
-for self-test abort and factory display.
+not used for status; the coordinator reads `get_status()` on demand for
+`SystemStatus`/`FaultState` and self-test abort. There is no factory status
+display polling.
 
 #### 2.9.2 Inputs and outputs
 
@@ -4238,8 +4493,8 @@ Inputs:
   filtered by the 30 s exponential moving average (Section 2.5.3).
 - `target_temp`, `stop_temp`, `overheat_temp`, `min_speed_percent`, and the
   per-fan `min_pwm[i]`, `min_pwm_learned[i]` for F1-F5, from the module's
-  runtime parameter copy loaded in `init()` and updated through the
-  terminal-command `set_parameters()` path.
+  runtime parameter copy loaded in `init()` and updated by the coordinator
+  through `set_parameters()`.
 - The 5 s control timer, completed enabled sensor cycles, and
   `enable()`/`disable()` transitions.
 
@@ -4250,9 +4505,9 @@ Outputs:
   issues no fan command. The per-channel effective results and fault
   arbitration stay in `fan_control` (Section 2.7.1).
 - The integer `TemperatureStatus` snapshot read through `get_status()`; the
-  executor polls it for `SystemStatus`/`FaultState`, self-test abort and
-  factory display, while this module publishes its own `Overtemperature`
-  condition and `temperature_control` decision logs.
+  coordinator reads it on demand for `SystemStatus`/`FaultState` and self-test
+  abort, while this module publishes its own `Overtemperature` condition and
+  `temperature_control` decision logs.
 
 `Full` is the fallback when either group has no completed post-enable reading
 or any group is `Severe`; a sensor-severe `Full` does not set the overheat
@@ -4452,7 +4707,7 @@ the settling time and the final tuning remain open. [O]
     power-on self-test, undervoltage and the recovery gate and recovery
     self-test.
   - Solid after startup completes, including when the system is in a fault
-    state, in factory mode or running a console `test fan`. A console
+    state, during factory execution or running a console `test fan`. A console
     `test fan` after startup does not change READY.
 - FAULT on PF6, active-low:
   - Off when normal.
@@ -4494,11 +4749,11 @@ the settling time and the final tuning remain open. [O]
   disables it on that LED and immediately shows its latest automatic pattern,
   including updates received while the test was active. The two LEDs are
   independent and both test blinks may be enabled at once. A test blink lasts
-  until disabled, reboot, or entry into self-test, factory mode or
-  undervoltage; those entries call `disable_test` for both LEDs. Factory mode
-  ignores undervoltage, so it never enters the undervoltage state and never
-  clears a test blink for that reason; factory entry itself still clears both
-  test blinks. [C]
+  until disabled, reboot, or entry into self-test, factory execution or
+  undervoltage; those entries call `disable_test` for both LEDs. Factory
+  execution ignores undervoltage, so it never enters the undervoltage state and
+  never clears a test blink for that reason; factory confirmation `yes` itself
+  clears both test blinks while a confirmation decline leaves them untouched. [C]
 - `led::set`, `enable_test`, `disable_test` and `test_enabled` run in a short
   priority-2 `BASEPRI` save/restore critical section that updates the
   module-static state and, when the effective pattern changes, writes one
@@ -4508,9 +4763,11 @@ the settling time and the final tuning remain open. [O]
   active-list update and the automatic FAULT target are atomic, and the
   lower-priority `led` task cannot interleave. Only `led` writes the LED
   pins. [P]
-- Console command `test led {ready|fault} {on|off}` is executed by the
-  executor: it takes the write lock, rejects the command with `E_BUSY` during
-  self-test or factory mode and with `E_STATE` during undervoltage, then maps
+- Console command `test led {ready|fault} {on|off}` is an ordinary `Test`
+  exclusive command executed by the executor: it queues behind a conflicting
+  command on the other terminal, rejects a same-terminal active or queued
+  request with `E_BUSY`, and rejects with `E_STATE` during undervoltage or
+  while factory execution including recovery holds the terminals. It maps
   `on` to `enable_test(id)` and `off` to `disable_test(id)` through the `led`
   interface. For `status`, the executor reads `led::test_enabled()` live and
   returns `blink` while the corresponding test is enabled and `auto`
@@ -4526,16 +4783,20 @@ the `recorder` task owns the supervisor state and the recovery gate.
 
 ISR path:
 
-1. PA15 EXTI on both edges, except while factory mode is active.
+1. PA15 EXTI on both edges, except while factory execution, including its
+   recovery self-test, is active.
 2. On a low level: force all five EN pins high, force all five PWM compare
    values to 0, set an atomic undervoltage flag and post the undervoltage
    event. The logical fan commands and fan-task state are not changed.
 3. On a high level: post a release-observation event; the `recorder` task
    measures the continuous high time.
-4. While factory mode is active the PA15 undervoltage action is masked
-   completely: no ISR cut, no flag, no event, no supervisor state, no hold, no
-   gate and no `Undervoltage` entry; factory steps and parameters continue.
-   Normal boot restores the full path.
+4. While factory execution, including recovery, is active the PA15
+   undervoltage path is masked completely: no ISR cut, no flag, no event, no
+   supervisor state, no hold, no gate, no abort, no recovery gate and no
+   `Undervoltage`/`BlockedUndervoltage` result; factory steps and parameters
+   continue. The flag is set at factory takeover and cleared only when factory
+   exit returns both terminals to normal command service; normal boot has the
+   full path active.
 
 The ISR does not wait for the scheduler, the console or the recorder. It is an
 ordinary flash-resident handler. While the flash is idle, the only bounded delay
@@ -4602,9 +4863,10 @@ Release:
    previous temperature loop state.
 
 Normal-voltage flash writes do not stop the fans. Only an undervoltage event
-cuts the fans first. [C] During factory mode the entire undervoltage path is
-ignored as above; normal `save()`/`format()` outside factory still see the
-supervisor's `BlockedUndervoltage`.
+cuts the fans first. [C] During factory execution, including its recovery
+self-test, the entire undervoltage path is ignored as above; normal
+`save()`/`format()` outside factory still see the supervisor's
+`BlockedUndervoltage`.
 
 The 3.3 V rail carries its own hold-up reservoir. C4 (1000 uF) and C5
 (100 uF) sit on the U2 input behind D3, which blocks current back into the
@@ -4839,7 +5101,12 @@ One call runs this sequence:
 
 No `ENDIE` or `ERRIE` bit is set and no FMC interrupt exists: the call
 returns only after the operation has finished, so there is no completion to
-post. `ENDF` is read and cleared only by this sequence. [C]
+post. `ENDF` is read and cleared only by this sequence. `flashrom` never calls
+`watchdog::feed()`: it also runs during boot loading before the watchdog is
+started, and every `erase` or `write` return is the caller's cue to feed. The
+recorder calls `watchdog::feed()` immediately after every writer operation
+returns, including retries, verification failures, skipped candidates, old
+cluster recycling and every error path (Sections 2.13.5 and 2.13.9). [C]
 
 #### 2.12.5 Range guard and failure handling
 
@@ -4879,8 +5146,11 @@ block takes about 0.45 ms typical and 1.03 ms at the maximum, plus the
 handlers, and the 322 ms budget case is an erase (Sections 1.4 and 2.1). The
 tick that would have fired during a freeze is taken once at completion, so
 `SteadyClock` pauses by the frozen interval and every deadline expires late,
-never early (NFR-016). The watchdog is not fed while the core is frozen
-either, and its 2 s timeout covers the largest operation (Section 2.16).
+never early (NFR-016). One 322 ms worst-case operation leaves about 0.5 s
+margin inside the 1.33 s shortest possible FWDGT timeout, while multi-op
+save and format sequences feed between operations (Sections 2.13 and 2.16).
+The paused `SteadyClock` consumes no freshness lease during the freeze, so
+the 1 s freshness window is measured in active time. [C]
 
 Between two operations of one writer the FMC stays unlocked; the lock state
 adds no timing. A reader call during an operation is impossible by
@@ -4908,7 +5178,7 @@ geometry values. [C]
 | Blocks per cluster | 16 | `cluster = 16 * block` |
 | Superblock | Block 0 of each cluster | One block |
 | Data blocks | Blocks 1-15 | Fifteen record slots per cluster |
-| Record | 48 B | Derived from the parameter set and schema |
+| Record | 38 B | Derived from the seven persisted user fields and schema |
 | Block CRC | CRC-32, 4 B | Covers the block except the CRC field |
 | Recorder region | Initial estimate: last 16 pages, 16 KB | 16 clusters, 240 record slots (OI-01) |
 | Sequence | 16-bit | Circular comparison |
@@ -4932,44 +5202,50 @@ the old layout instead of misreading it (Section 2.13.4). [C]
 | Offset | Size | Field |
 | --- | --- | --- |
 | 0 | 4 B | Record magic |
-| 4 | 2 B | Record schema version |
+| 4 | 2 B | Record schema version, currently 2 |
 | 6 | 2 B | `nominal_rpm` |
 | 8 | 2 B | `max_rpm` |
 | 10 | 2 B | `target_temp` (1/16 degC) |
 | 12 | 2 B | `stop_temp` (1/16 degC) |
 | 14 | 2 B | `overheat_temp` (1/16 degC) |
-| 16 | 5 B | `min_pwm[1..5]`, one byte per channel, percent |
-| 21 | 5 B | `min_pwm_learned[1..5]`, one byte per channel, 0 or 1 |
-| 26 | 1 B | `name` length, 0-16 |
-| 27 | 16 B | `name`, zero-padded to 16 B |
-| 43 | 1 B | `min_speed_percent` |
-| 44 | 4 B | Reserved, zero |
+| 16 | 1 B | `name` length, 0-16 |
+| 17 | 16 B | `name`, zero-padded to 16 B |
+| 33 | 1 B | `min_speed_percent` |
+| 34 | 4 B | Reserved, zero |
 
-The record is 48 B. Schema version 1 includes the `name`, `min_speed_percent`
-and per-fan `min_pwm`/`min_pwm_learned` fields from the start, because no
-firmware has shipped without them. The record has no separate CRC;
-the block CRC covers it. The user requirement is that CRC is a property of the
-block, not of the record. [C]
+The record is 38 B and stores only the seven persisted user parameters
+(`name`, `nominal_rpm`, `max_rpm`, `min_speed_percent`, `target_temp`,
+`stop_temp`, `overheat_temp`). Schema version 2 uses this seven-field layout;
+version 1 carried the per-fan `min_pwm`/`min_pwm_learned` runtime bytes and is
+rejected as an unknown schema (a format is required). The runtime-only
+`min_pwm[1..5]` and `min_pwm_learned[1..5]` floors are owned by `fan_control`
+in RAM and are never serialized. The record has no separate CRC; the block CRC
+covers it. The user requirement is that CRC is a property of the block, not of
+the record. [C]
 
-Serialization is field by field from `Parameters` (Section 4): the `name`
-length and text bytes are copied explicitly and the unused text bytes are
-written zero; no structure image is copied by `memcpy`, so padding and `bool`
-representation cannot leak into the record. Unknown schema versions are
-invalid records and are skipped like any abnormal block.
+Serialization is field by field from the seven persisted user fields of
+`Parameters` (Section 4): the `name` length and text bytes are copied
+explicitly and the unused text bytes are written zero; no structure image is
+copied by `memcpy`, so padding and `bool` representation cannot leak into the
+record. The runtime-only `min_pwm`/`min_pwm_learned` tail is ignored on both
+set and load; `load()` returns it as zero/false because it is not persisted.
+Unknown schema versions are invalid records and are skipped like any abnormal
+block.
 
 Field validation happens at `recorder::set()`, not at load: `set` checks the
-complete `Parameters` against the requirements ranges and cross-field rules
-(Section 4.3) before caching, and an invalid set is a caller defect. `load`
-and recovery validate only the superblock layout identifier, record magic,
-schema version and block CRC; once those match, the decoded field values are
+seven persisted `Parameters` user fields against the requirements ranges and
+cross-field rules (Section 4.3) before caching; it does not validate or
+serialize the runtime tail, and an invalid set is a caller defect. `load` and
+recovery validate only the superblock layout identifier, record magic, schema
+version and block CRC; once those match, the decoded seven user fields are
 trusted without range, ordering or padding revalidation. [C]
 
 #### 2.13.3 Block layout
 
 | Offset | Size | Field |
 | --- | --- | --- |
-| 0 | 48 B | Record |
-| 48 | 12 B | Padding, left erased (`0xFF`) |
+| 0 | 38 B | Record |
+| 38 | 22 B | Padding, left erased (`0xFF`) |
 | 60 | 4 B | CRC-32 of bytes 0-59 |
 
 Only the record and the CRC are programmed; the padding remains `0xFF` and is
@@ -5174,6 +5450,14 @@ not revert on failure. A save returns `Saved`, `BlockedUndervoltage` or
    left as they were, including a failed candidate; no rollback is performed.
 10. Release the lock.
 
+Every `flashrom::Writer::erase` and `write` call in this sequence is followed
+immediately by `watchdog::feed()` when the call returns, before any read-back
+verification, retry, candidate skip, old-cluster recycle or error/failure
+branch. The feed runs in the recorder task context while its task identity is
+valid. This keeps each FMC operation individually bounded by the watchdog
+even when a save performs a long chain of bitmap, record, superblock, skip
+and recycle writes and some of them fail (Section 2.16). [C]
+
 All good non-active clusters are kept formatted (magic valid, sequence
 `0xFFFF`, both bitmap copies all `1`, `skip` encoding the following bad
 clusters). Any cluster that still contains old data is erased and reformatted
@@ -5249,6 +5533,11 @@ The first access performs the scan and recovery:
    after newer `set()` calls. The recorder supplies no defaults: every caller
    handles an empty return itself (Sections 1.7, 2.14, 2.7.1 and 2.8.3).
 
+Every `flashrom::Writer` erase or write performed during first-access recovery
+is followed by `watchdog::feed()` immediately on return, including bitmap
+repairs, abnormal-block retirement, retries and failures, subject to the same
+operation-bounded rule as save and format (Section 2.16). [C]
+
 The previous cluster is not retained once the new active cluster has a valid
 record. Rollback is only between blocks inside the active cluster. [C]
 
@@ -5270,11 +5559,12 @@ record. Rollback is only between blocks inside the active cluster. [C]
 
 #### 2.13.8 Parameter API, caches, write triggers and locking
 
-The recorder owns persistence and the current complete `Parameters` record
-caches. All modules' persisted fields live in that one record; each module
-owns its fields and their build defaults and loads them itself during
-`init()`. Its public interface is wrapped in `namespace recorder`
-(Section 4):
+The recorder owns persistence and the current persisted seven-user-parameter
+record caches. The persisted fields are the seven user parameters; the
+runtime-only `min_pwm`/`min_pwm_learned` floors live in `fan_control` RAM and
+never enter the recorder. Each module owns its fields and build defaults and
+loads itself during `init()`. Its public interface is wrapped in
+`namespace recorder` (Section 4):
 
 ```cpp
 namespace recorder {
@@ -5321,31 +5611,32 @@ cache rules there.
   and alive for their readers after a later `set()`.
 - `State` follows the loaded result and any active storage fault.
 
-`set()` replaces the current record in RAM only; it never accesses flash and
-takes no recorder write lock. It first validates the complete `Parameters`
-against the ranges, name rules and cross-field ordering of requirements
-Section 4.3, including the learned per-fan fields; an invalid set is a caller
+`set()` replaces the current persisted record in RAM only; it never accesses
+flash and takes no recorder write lock. It validates the seven persisted user
+fields of `Parameters` against the ranges, name rules and cross-field ordering
+of requirements Section 4.3; it does not validate or serialize the runtime
+`min_pwm`/`min_pwm_learned` tail, which is ignored. An invalid set is a caller
 defect and ends in the abnormal reboot without changing the caches. A valid
 set then runs:
 
-1. Under the short cache critical section, copy the complete `Parameters`
-   into the write cache and capture a local copy.
+1. Under the short cache critical section, copy the seven persisted user
+   fields into the write cache and capture a local copy.
 2. Outside the critical section, allocate a new read record
-   (`Parameters`) and copy the local copy into it.
+   (`Parameters`) with the seven user fields and a zero/false runtime tail,
+   and copy the local copy into it.
 3. Under the short cache critical section, replace the read shared pointer
    with the new record and take the old shared pointer.
 4. Outside the critical section, release the old shared pointer.
 
 No allocation or deallocation runs inside a critical section; an allocation
-failure is an out-of-memory defect. The caches hold the single current
-recorder image: the read snapshot is both the save candidate and the value
-later `load()` calls return, with no separate last-saved copy. The update makes
+failure is an out-of-memory defect. The caches hold the current persisted
+record: the read snapshot is both the save candidate and the value later
+`load()` calls return, with no separate last-saved copy. The update makes
 `State` `Ready` when the state was `Empty` and no storage fault is active, and
 leaves `Error` and `Formatting` untouched. Complete-record writes are
-serialized through the executor command flow; a writer loads the latest
-`load()` snapshot, modifies only the fields it owns, and commits the whole
-record with `set()`, never writing back a stale copy of another module's
-fields. Concurrent readers only take shared-pointer copies.
+serialized by executor command admission: `update` is the only command that
+writes a persisted record, and no self-test writes one; concurrent readers
+only take shared-pointer copies.
 
 `save()` is called only by the executor. It captures the current read shared
 pointer under a short critical section and persists that immutable snapshot as
@@ -5372,7 +5663,7 @@ cache cleared) and immediately invalidates the superblock cache once it
 starts; no default record is written. `Formatted` clears the storage fault and
 reports `Empty`. `Failed` when no usable layout of at least two good clusters
 can be established or a residual valid record remains accessible publishes
-`StorageSevere` and reports `Error`, even in factory mode. Factory mode masks
+`StorageSevere` and reports `Error`, during factory execution too. Factory execution masks
 undervoltage, so the factory format call never returns `BlockedUndervoltage`;
 the result remains defined for a generic non-factory caller: before any format
 write it returns `BlockedUndervoltage` without changing the caches or state,
@@ -5395,97 +5686,102 @@ storage fault.
 Write triggers:
 
 - A console `set`, `reset` or `discard` is executed by the executor and only
-  changes the staged set. For `update`, the issuing terminal task asks the
-  coordinator to validate the staged set and build the complete candidate from
+  changes the staged set. For `update`, `UpdatePrepare` lets the coordinator
+  validate the staged set and build the seven-field persisted candidate from
   the current `recorder::load()` snapshot, or from the build-default record
-  when the pointer is empty, preserving the per-fan learned fields; the
-  coordinator calls `recorder::set(candidate)` (RAM only), and the terminal
-  task then calls `recorder::save()` once. On `Saved` the coordinator applies
-  the validated record through the terminal-command setters
+  when the pointer is empty, without reading or changing runtime learned
+  floors; the coordinator calls `recorder::set(candidate)` (RAM only), and
+  the terminal task then calls `recorder::save()` once. On `Saved`,
+  `UpdateCommit` lets the coordinator apply the seven user fields plus the
+  preserved runtime learned tail to both layers through
   `fan_control::set_parameters` and `temperature_control::set_parameters` and
-  the staged set is cleared. On `Failed` or `BlockedUndervoltage` both layers
-  keep their previous runtime copies, the staged set is retained, the console
+  clear the staged set. On `Failed` or `BlockedUndervoltage` both layers keep
+  their previous runtime copies, the staged set is retained, the console
   command reports failure, and the failed candidate remains in the recorder
   cache without automatic revert. One `update` writes at most one record. [C]
-- A completed console `test fan` row (single channel or one fan of all)
-  updates only that channel's `min_pwm[i]` and `min_pwm_learned[i]` through
-  the module-owned read-modify-write of Section 2.8.3: `fan_control` loads the
-  latest snapshot (or its complete build-default record when empty), changes
-  those fields, calls `recorder::set`, and updates its runtime copy in place.
-  The issuing terminal command refreshes the temperature layer's runtime copy
-  of the shared floor with `temperature_control::set_parameters`; there is no
-  coordinator reload or second snapshot. A canceled or aborted
-  in-progress fan leaves its values unchanged, while completed rows in a
-  canceled test stay committed. The automatic power-on and recovery self-tests
-  do not run this update and leave the recorder cache unchanged. At test end
-  (`Done` or `Canceled`), the coordinator reports whether the persistence
-  threshold is met and the issuing terminal task calls `recorder::save()` once
-  only when any committed result changes a channel's flag from false to true
-  or its `min_pwm[i]` by at least 5 percentage points from the stored record;
-  no record is written when no committed result crosses the threshold. A
-  failed save is reported by the console command and publishes
-  `StorageWarning`; the updated values stay in the recorder and runtime copies
-  (no automatic revert), so a later save can retry them. [C]
+- A completed console `test fan` row updates only that channel's runtime
+  `min_pwm[i]` and `min_pwm_learned[i]` in `fan_control`; the coordinator
+  snapshots `fan_control::get_parameters()` and refreshes the temperature
+  runtime copy through `temperature_control::set_parameters`. No self-test
+  row, no automatic power-on or recovery test, and no factory fan test
+  modifies the recorder cache or writes a record. There is no save step,
+  persistence threshold or `save_failed` row for `test fan`; completed rows
+  stay in RAM and are lost on reboot or factory exit. [C]
 - Boot does not seed defaults into the recorder and does not call either
-  layer's `set_parameters()`: each module self-loads its fields in `init()`
-  and falls back to its own build defaults when `load()` is empty
-  (Sections 2.7.1 and 2.9.1). The coordinator's parameter manager reads the
-  same shared record for console status and staging; on an empty pointer its
-  query and update candidates use build defaults for all fields.
+  layer's `set_parameters()`: each module self-loads the seven persisted
+  fields in `init()` and falls back to its own build defaults when `load()` is
+  empty (Sections 2.7.1 and 2.9.1). The runtime `min_pwm`/`min_pwm_learned`
+  tail starts at zero/false in RAM. The coordinator's parameter manager reads
+  the same persisted record for console status and staging; on an empty
+  pointer its query and update candidates use build defaults for all seven
+  user fields.
 - A single recorder write lock serializes `save()`, `format()` and the
-  first-access recovery. No module other than the executor calls `save()` or
+  first-access recovery inside the recorder module; there is no executor
+  global write lock. No module other than the executor calls `save()` or
   `format()`. `set()` accesses no flash and takes no recorder write lock;
-  complete-record mutations are serialized by the executor write lock and
-  load-modify-set discipline.
+  persisted-record mutations are serialized by executor command admission
+  (`Update` is the only persisted-record writer) while `Read` commands may
+  overlap. [C]
 - Status reads do not take the recorder lock; the executor reads
   `recorder::get_state()` live for the status body and there is no record
   count.
-- Undervoltage does not wait for a lock. It cuts the fans first, then lets
-  the current FMC operation finish and stops new writes at the superblock/
-  record consistency boundary of Section 2.13.5 step 8; `save()` and `format()`
-  return `BlockedUndervoltage` when blocked before their consistency boundary,
-  while save consistency writes and format's sequence-invalidation phase
-  complete before stopping new writes. Factory mode masks undervoltage
-  completely (Section 2.11), so its format step never takes the
-  `BlockedUndervoltage` path.
+- Undervoltage does not wait for a recorder lock. It cuts the fans first,
+  then lets the current FMC operation finish and stops new writes at the
+  superblock/record consistency boundary of Section 2.13.5 step 8; `save()`
+  and `format()` return `BlockedUndervoltage` when blocked before their
+  consistency boundary, while save consistency writes and format's
+  sequence-invalidation phase complete before stopping new writes. Factory
+  execution, including recovery, ignores undervoltage completely (Section
+  2.11), so its format step never takes the `BlockedUndervoltage` path.
 
 #### 2.13.9 Factory format
 
 A confirmed `test factory` formats the recorder before the hardware tests.
-`format()` is executed only by the executor's terminal task (Section 2.19):
-the coordinator requests the factory format step and the issuing terminal task
-calls `recorder::format()` and forwards the `FormatResult`. [P]
+`format()` is executed only by the executor's control terminal task
+(Section 2.19): after `yes` at the confirm prompt the coordinator posts
+`FactoryFormat` to the control terminal, which calls `recorder::format()`
+once and returns `FactoryFormatResult`. A `Failed` result publishes
+`StorageSevere`, records that failed factory step and leaves the hardware
+tests running. [P]
 
-1. Acquire the recorder write lock. Factory mode masks undervoltage completely
-   (Section 2.11), so the factory format step sees no active undervoltage,
-   performs no `BlockedUndervoltage` check and runs to `Formatted` or
-   `Failed`; a PA15 low level during factory mode is ignored. The
-   `BlockedUndervoltage` result remains defined for a generic non-factory
-   caller blocked before any sequence invalidation write begins.
+1. Acquire the recorder write lock. Factory execution, including recovery,
+   ignores undervoltage completely (Section 2.11), so the factory format step
+   sees no active undervoltage, performs no `BlockedUndervoltage` check and
+   runs to `Formatted` or `Failed`; a PA15 low level during factory execution
+   is ignored. The `BlockedUndervoltage` result remains defined for a generic
+   non-factory caller blocked before any sequence invalidation write begins.
 2. Set `State::Formatting`, clear the record caches and invalidate the
    superblock cache immediately. Invalidate every old superblock sequence
    first: for each cluster whose block 0 carries the recorder magic and a
    sequence other than `0x0000`, clear the sequence to `0x0000` by writing the
    aligned word at offsets 4-7 under `BPEN` with bitmap copy A preserved (the
    magic at offsets 0-3 is outside that word), then verify the sequence reads
-   zero; retry once on a failed write or verification. This phase is a
+   zero; retry once on a failed write or verification. Call `watchdog::feed()`
+   immediately after every invalidation write return, including retries and
+   failed writes or verifications. This phase is a
    superblock consistency write: once begun, it finishes for every cluster
    even if undervoltage becomes active, and no erase or new superblock starts
    after undervoltage is seen. A cluster whose invalidation still fails is
    marked bad and its erase is still attempted. Recovery ignores every cluster
    whose sequence is `0x0000`, so an old record in a bad cluster whose
    sequence was invalidated stays inaccessible even if its erase fails. [C]
-3. Factory mode never enters this branch; it masks undervoltage and ignores
+3. Factory execution never enters this branch; it masks undervoltage and ignores
    PA15 low levels. For a generic non-factory caller, if undervoltage is
    active after the invalidation phase or becomes active during a later erase
    or program, let the current FMC operation finish and start no new write.
    Run the read-only residual verification of step 7: if a cluster still
    exposes a valid record, fail as in step 7; otherwise raise no new storage
    fault, report `Empty` and return `BlockedUndervoltage`.
-4. Erase every page of the remaining clusters in the recorder region. A
-   cluster whose invalidation failed, whose erase or erase verification
-   fails, or whose data blocks do not all read `0xFF` is a bad cluster and is
-   skipped, not retried into a usable one.
+4. Erase every page of the remaining clusters in the recorder region, one
+   page at a time, calling `watchdog::feed()` immediately after every erase
+   return before verification or moving to the next page; the same feed
+   follows every invalidation write and every other `flashrom::Writer` call,
+   including retries and failures. A cluster whose invalidation failed, whose
+   erase or erase verification fails, or whose data blocks do not all read
+   `0xFF` is a bad cluster and is skipped, not retried into a usable one.
+   Sixteen worst-case 300 ms erases would take about 4.8 s unfed and exceed
+   the watchdog timeout, so these progress feeds are mandatory and the paused
+   `SteadyClock` consumes no freshness lease during each erase. [C]
 5. Write a formatted superblock to block 0 of each erased good cluster:
    magic, sequence `0xFFFF`, both bitmap copies all `1`, initial `skip`
    `0xFFFF` (count 0), the current `layout` identifier and reserved bytes
@@ -5502,8 +5798,8 @@ calls `recorder::format()` and forwards the `FormatResult`. [P]
    skip counts are recomputed. If no usable good-cluster chain remains,
    publish `StorageSevere`, set `State::Error`, leave the caches empty, keep
    the superblock cache invalidated and return `Failed`. This publication is
-   the one recorder storage report that is not suppressed in factory mode
-   (Section 2.18). [C]
+   the one recorder storage report that is not suppressed during factory
+   execution (Section 2.18). [C]
 7. Verify that every good cluster has the formatted superblock with the
    current `layout`, sequence `0xFFFF`, bitmap copies all `1`, its computed
    `skip`, and erased data blocks, and scan every other cluster: no
@@ -5511,61 +5807,68 @@ calls `recorder::format()` and forwards the `FormatResult`. [P]
    a CRC-valid parameter record. A residual valid record, or an incomplete
    formatted layout after all writes succeeded, publishes `StorageSevere`,
    sets `State::Error`, leaves the caches empty, keeps the superblock cache
-   invalidated and returns `Failed`; this severe publication applies in
-   factory mode too. On success clear the storage fault, set `State::Empty`,
+   invalidated and returns `Failed`; this severe publication applies during
+   factory execution too. On success clear the storage fault, set `State::Empty`,
    leave the record caches empty, keep the superblock cache invalidated and
    return `Formatted`.
 
 A `Failed` format fails the factory step and publishes `StorageSevere`; the
-hardware tests continue. Factory mode ignores undervoltage completely, so the
-format never returns `BlockedUndervoltage` and never aborts on undervoltage; a
-`Formatted` region has no readable parameter record because every old
-superblock sequence was invalidated before any erase. The next normal boot's
-`load()` returns empty, or publishes `StorageWarning` when no usable formatted
-layout remains, and each module uses its build defaults. A `Failed` format
-because invalidation and erase both failed may leave a residual readable
-record; the next boot loads it by the normal recovery rules. The
-sequence-invalidation write is a single word program; a power loss during that
-word can tear the sequence to a nonzero value that still compares as valid, so
-the factory format assumes stable bench supply until it returns. [C]
+hardware tests continue. Factory execution ignores undervoltage completely,
+including its recovery self-test, so the format never returns
+`BlockedUndervoltage` and never aborts on undervoltage; a `Formatted` region
+has no readable parameter record because every old superblock sequence was
+invalidated before any erase. Factory exit restores build-default runtime
+parameters and triggers recovery self-test; the next normal boot's `load()`
+returns empty after a passing format, or publishes `StorageWarning` when no
+usable formatted layout remains, and each module uses its build defaults. A
+`Failed` format because invalidation and erase both failed may leave a
+residual readable record; the next boot loads it by the normal recovery rules.
+The sequence-invalidation write is a single word program; a power loss during
+that word can tear the sequence to a nonzero value that still compares as
+valid, so the factory format assumes stable bench supply until it returns. [C]
 
 The factory test does not write a parameter record on pass or fail. On a
-passing format the recorder is left empty; the next normal boot uses build
-defaults until the user runs `update`. [P]
+passing format the recorder is left empty; factory exit restores build-default
+runtime parameters without calling `recorder::set`, and the next normal boot
+uses build defaults until the user runs `update`. [P]
 
 ### 2.14 Parameter manager
 
 - Runs in the `coordinator` task; its operations are requested by the
-  executor's terminal tasks for console commands. Holds only the staged set
-  and a read view for `get`/status. All persisted fields live in the one
-  complete shared `Parameters` record in the recorder caches; each module
-  owns its fields and build defaults and loads them itself in `init()`
-  (Sections 2.7.1, 2.9.1 and 2.13.8). The parameter manager does not own a
-  runtime parameter image and does not push parameters at boot. It reads
-  `recorder::load()` and falls back to the build-default record when the
-  pointer is empty; storage faults raised by the recorder follow
-  Section 2.13.6.
+  executor's terminal tasks through the shared `Request`/`Message` slots.
+  All persisted fields live in the recorder's seven-user-parameter record;
+  the runtime-only per-fan `min_pwm[i]` and `min_pwm_learned[i]` floors are
+  authoritative in `fan_control` RAM and are never persistent. The
+  coordinator keeps a published runtime `Parameters` copy for `get`, `status`
+  and candidate construction, initialized from `fan_control::get_parameters()`
+  and refreshed after each committed console `test fan` row; it does not
+  seed parameters at boot. Each module's `init()` loads the seven persisted
+  fields itself and falls back to build defaults when `recorder::load()` is
+  empty (Sections 2.7.1 and 2.9.1). Storage faults raised by the recorder
+  follow Section 2.13.6.
 - `set` stages one user value; `reset {all|NAME}` stages build defaults;
   `discard all` drops the whole staged set and `discard NAME` drops one
-  staged value. None of these changes running control. Every stage, reset or
-  discard refreshes the read view so `get` can read without the write lock.
-  [P]
+  staged value. None of these changes running control and none writes flash.
+  `Set` commands are mutually exclusive at command admission; each stage,
+  reset or discard updates the coordinator's published snapshot so `Read`
+  commands see a coherent view. A named `discard` with no staged value
+  returns a full `OK` response with the `message` row `no staged value`. [P]
 - Boot does not call `recorder::set`, `recorder::save`, or either layer's
   `set_parameters()`: each module's `init()` calls `recorder::load()` itself
-  and uses its own build defaults for an empty pointer (Sections 2.7.1 and
-  2.9.1). The recorder's first `load()` scans and recovers; a clean empty
-  region raises no storage fault.
+  and uses build defaults for an empty pointer (Sections 2.7.1 and 2.9.1).
+  The runtime tail starts at zero/false. The recorder's first `load()` scans
+  and recovers; a clean empty region raises no storage fault.
 - A stage operation checks the value it is given:
   - A `set` or `reset` target is one of the seven user parameters (`name`,
     `nominal_rpm`, `max_rpm`, `min_speed_percent`, `target_temp`, `stop_temp`,
     `overheat_temp`); `fan1_min_pwm` to `fan5_min_pwm` and
-    `fan1_min_pwm_learned` to `fan5_min_pwm_learned` are learned and read-only
-    and are rejected.
+    `fan1_min_pwm_learned` to `fan5_min_pwm_learned` are runtime RAM values,
+    read-only to the console and rejected by `set`/`reset`/`discard`.
   - The value parses and is inside the absolute range for that parameter
     (`nominal_rpm` and `max_rpm` 500-20000; `min_speed_percent` 0-100;
     temperatures -20 to 100 degC, or 125 degC for `overheat_temp`; `name`
     1-16 visible ASCII characters as in requirements Section 3.3). The tighter
-    ordering and `max_rpm <= nominal_rpm` rules are applied at persist, not
+    ordering and `max_rpm <= nominal_rpm` rules are applied at `update`, not
     here.
   - Cross-parameter constraints are not checked here, because a later stage
     operation may complete the change (for example, raising `target_temp`
@@ -5578,52 +5881,53 @@ defaults until the user runs `update`. [P]
     `overheat_temp` (the hysteresis bands). [C]
   - If the staged set is invalid, `update` is rejected; the active set is
     unchanged and the staged set is kept for correction.
-- A stage operation never changes the running control. For `update`, the
-  issuing terminal task asks the coordinator to validate the staged set and
-  build the complete candidate from the current `recorder::load()` snapshot
-  or the build-default record when empty, preserving the per-fan learned
-  fields; the coordinator passes it to `recorder::set` (RAM only) and the
-  terminal task calls `recorder::save` once. On `Saved`, the coordinator
-  calls `fan_control::set_parameters` and
-  `temperature_control::set_parameters` with the saved record through the
-  terminal-command path, and the staged set is cleared. On `Failed` or
-  `BlockedUndervoltage`, both layers keep their previous runtime copies, the
-  staged set is retained for a retry, and the console command reports
-  failure; the recorder cache keeps the failed candidate with no automatic
-  revert, and `Failed` publishes `StorageWarning` (Section 2.13.8). [C]
-- `discard all` drops every staged value and refreshes the read view;
+  - If no staged value differs from the active runtime seven user fields,
+    `update` clears the staged set and returns `OK` with no body, no
+    `recorder::set` and no flash write.
+- A successful `update` goes through `UpdatePrepare`/`UpdateCommit` (Section
+  2.19): the coordinator builds the seven-field persisted candidate from the
+  current recorder snapshot or build defaults, preserving no runtime tail in
+  the record, calls `recorder::set` (RAM only); the terminal task calls
+  `recorder::save` once. On `Saved`, the coordinator applies the seven user
+  fields with the existing runtime learned tail to
+  `fan_control::set_parameters` and `temperature_control::set_parameters`,
+  clears the staged set and refreshes its published runtime copy. On
+  `Failed` or `BlockedUndervoltage`, both layers keep their previous runtime
+  copies (including learned floors), the staged set is retained for retry,
+  the console reports failure, and the recorder cache keeps the failed
+  candidate with no automatic revert; `Failed` publishes `StorageWarning`
+  (Section 2.13.8). [C]
+- `discard all` drops every staged value and refreshes the published view;
   `discard NAME` drops only that parameter's staged value and leaves the rest
-  of the staged set in place. A name with no staged value returns an `OK`
-  `message` row. Running control never changes.
-- Persists `name`, `nominal_rpm`, `max_rpm`, `min_speed_percent`,
-  `target_temp`, `stop_temp`, `overheat_temp` and the per-fan learned
-  `min_pwm[i]` and `min_pwm_learned[i]` in the one complete record. The staged
-  set contains only the seven user parameters; per-fan learned values are
-  always taken from the current record when a record is written, so a persist
-  cannot overwrite them with a stale copy. Only console-triggered completed
-  test rows update learned values; automatic power-on and recovery self-tests
-  leave them and the recorder and persisted records unchanged. The
-  module-owned read-modify-write of Section 2.8.3 lets `fan_control` load the
-  latest snapshot or build-default record, update only that channel's learned
-  fields, call `recorder::set`, and update its runtime copy in place; the
-  issuing terminal command refreshes `temperature_control`'s runtime copy
-  through `temperature_control::set_parameters`. A `save` failure does not
-  revert the updated values; the console reports the failure and
-  `StorageWarning` remains active. A learned-value change is persisted only
-  when any channel's `min_pwm_learned[i]` changes from false to true or its
-  `min_pwm[i]` differs from the stored value by at least 5 percentage points.
-  The tach pulse rate is fixed by the fan standard and is not stored. [C]
-- When the factory test is confirmed, clear the staged set and set the
-  parameter manager's factory query view to build defaults with
-  `min_speed_percent = 0`, `min_pwm[i] = 0` and `min_pwm_learned[i] = false`
-  for every channel. It does not call either layer's `set_parameters()` and
-  does not call `recorder::set`; normal control is suspended, temperature
-  output is disabled, and the factory fan step uses the build-default
-  `nominal_rpm` directly (Section 2.15). The factory format step is executed
-  by the executor through `recorder::format()` and clears the record caches;
-  no parameter record is written by the test, so the next normal boot lets
-  each module load its build defaults. All parameter writes are rejected by
-  the executor during the factory test and until the next reboot. [P]
+  of the staged set in place. Running control never changes.
+- Persists only the seven user parameters `name`, `nominal_rpm`, `max_rpm`,
+  `min_speed_percent`, `target_temp`, `stop_temp`, `overheat_temp`. The
+  runtime `min_pwm[i]` and `min_pwm_learned[i]` floors are RAM-only in
+  `fan_control`: they initialize to 0/false at boot, update only in place on
+  completed console `test fan` rows, refresh the temperature runtime copy
+  through `temperature_control::set_parameters`, and are lost on reboot or
+  cleared on factory exit. They are never staged, saved, restored or
+  mentioned in a persisted record. The tach pulse rate is fixed by the fan
+  standard and is not stored. [C]
+- On `test factory` confirmation the coordinator clears the staged set and
+  makes its factory query view show build defaults for the seven user fields
+  and `min_pwm[i] = 0`, `min_pwm_learned[i] = false` for every channel,
+  without calling either layer's `set_parameters()` and without calling
+  `recorder::set`; normal control is suspended by the factory flow, and the
+  factory fan step uses build-default `nominal_rpm` directly (Section 2.15).
+  The factory format step is executed by the control terminal through
+  `recorder::format()` and clears the recorder caches; no parameter record is
+  written by the factory test. Normal parameter writes and `reboot` are
+  unavailable until factory exit and the recovery self-test complete. [P]
+- On factory exit after the summary pass/fail result or an abort during
+  execution, the coordinator restores the seven user parameters to build
+  defaults, resets the runtime learned floors to 0/false, calls
+  `fan_control::set_parameters` and `temperature_control::set_parameters`
+  with that runtime copy, re-enables temperature control and triggers the
+  recovery self-test; the terminals remain held until the recovery
+  `TestDone`. The failed factory entries stay in `error_status` until their
+  normal clearing condition (Section 2.18). Factory exit performs no
+  `recorder::set` or `recorder::save`. [C]
 - A factory-default build must define safe values for its fan model. The
   temperature defaults are fixed at 10/27/35 degC, `min_speed_percent` defaults
   to 0, and the `nominal_rpm` default (the nameplate value for the build) is
@@ -5632,100 +5936,102 @@ defaults until the user runs `update`. [P]
 ### 2.15 Factory test
 
 `test factory` is an interactive factory hardware test and factory control
-belongs to the executor. It is available only
-from `Run` or `FaultFull`, not during startup, self-test or undervoltage. The
-executor's issuing terminal task starts it without changing anything and
-returns immediately; the executor's coordinator task runs the sequence, and
-the test asks for confirmation through `status` and a printed question. The host
-polls `factory_step` and `factory_prompt` and answers the printed question
-with `yes`, `no` or `abort`; these tokens are prompt answers, not commands.
-The factory test is the only interactive question-and-answer sequence. It
-formats the recorder but does not write a parameter record and does not
-require a loopback fixture. The console that started the test is the control
-console (the main test terminal), recorded by the executor, and is assumed
-good; the executor's coordinator task posts each question to that console's
-terminal task, which formats it and writes it through its Tty output stream.
-The UART step's fixed string is posted the same way to the other terminal
-task. The coordinator task never writes UART; prompt answers are parsed by the
-executor's terminal task and validated and forwarded to its coordinator task.
-These lines are the only unsolicited output. [C]
+belongs to the executor's coordinator/terminal command flow, not to a separate
+module. It is available only from `Run` or `FaultFull`, not during startup,
+self-test or undervoltage recovery; the factory flow itself has no
+undervoltage check. Takeover begins atomically when the coordinator receives
+the command, before any confirmation. The issuing terminal becomes the control
+terminal and gets the complete `test factory` `OK` frame followed by the
+interactive `confirm` prompt; the other terminal becomes passive. The command
+does not return normally until `FactoryFinished` after the recovery self-test,
+and normal command handling, `reboot` and parameter writes are unavailable
+from both terminals until then. The host never polls `status`: prompts are
+plain-text lines posted with `FactoryPrompt`, and the UART-step fixed string is
+posted to the passive terminal with `FactoryUartTest`. The factory test is the
+only interactive question-and-answer sequence. It formats the recorder but
+does not write a parameter record and does not require a loopback fixture. The
+control terminal is assumed good; the factory Q&A itself exercises it. [C]
 
-1. Confirmation: clear `factory_result` to `none`, set `factory_step = confirm`
-   and `factory_prompt = confirm`, and print
-   `FACTORY: reply yes to run, no to cancel` on the
-   control console. Normal control and normal commands continue while the
-   confirmation is pending. `yes` discards the staged set, sets
-   the parameter manager's query view to build defaults (step 2) and enters
-   factory mode; `no` clears the
-   prompt, sets `factory_result = canceled` and returns to the previous state
-   with `factory_step = idle`, without changing anything. `abort`
-   here is the same as `no`. [C]
-2. Enter factory mode: call `temperature_control::disable()`, which
-   nonblockingly masks temperature output, clears the overheat latch,
-   interrupts and abandons any in-flight sensor cycle, and schedules no new
-   cycle; wait until the temperature task has finished abandoning and the
-   sensor buses are quiescent; stop any self-test through its normal abort;
-   clear both LED test blinks with `led::disable_test`; turn all fans off
-   through `fan_control::set_stop()`; clear the normal fault state and all
-   `error_status` entries (`clear_all()`). While factory mode is active,
-   normal producers publish nothing by their own logic (Section 2.18): the
-   disabled temperature module and stopped sensor cycles produce no entries,
-   the fan factory path suspends normal fault arbitration and publication,
-   undervoltage is ignored completely, and only a failed format's
-   `StorageSevere` from the recorder and the executor's `FactoryTest` entries
-   are published. Clear the staged set and set the parameter manager's query
-   view to build defaults with `min_speed_percent = 0`, `min_pwm[i] = 0` and
-   `min_pwm_learned[i] = false` for all five channels, without calling either
-   layer's `set_parameters()` and without writing the recorder. Temperature
-   command output stays disabled, and normal command arbitration and
-   fan-fault handling are suspended with no undervoltage exception. The
-   executor records the console that issued the start command as the control
-   console; each prompt is answered on the console defined in Section 2.3.6,
-   and any other console's answer is rejected with `FAILED,E_BUSY`. [P]
-3. Format: set `factory_step = format` and `factory_prompt = none`; request
-   the executor to run `recorder::format()` (Section 2.13.9) and forward the
-   `FormatResult`. A `Failed` result (no usable good-cluster layout or a
-   residual valid record; `StorageSevere` is published even in factory mode)
-   is recorded as a failed step and the hardware tests continue. A `Formatted`
-   result leaves the recorder empty. Factory mode ignores undervoltage
-   completely, so `BlockedUndervoltage` is never returned and the format
-   never aborts on undervoltage. [P]
-4. LED test, READY and FAULT separately: set `factory_step = led` and
-   `factory_prompt = none`. For READY, call `led::enable_test(led::Id::Ready)`
-   and let it blink at 1 Hz, 50% for 3 s [P]; then set
-   `factory_prompt = ready_led` and print
-   `FACTORY: READY LED blink test done; reply yes or no` on the control
-   console. Wait for `yes` or `no`, record a failure on `no`, and call
+1. Takeover and confirmation: set the factory execution flag and mask the
+   entire PA15 undervoltage path (including the later recovery self-test);
+   cancel the passive terminal's queued unexecuted command silently with no
+   response; cancel its active `test fan` through `Tester::cancel()` so the
+   in-progress row and terminating blank line complete; close its active `log`
+   with the terminating blank line; let a running `update` finish its current
+   flash operation and complete naturally; let active short commands complete
+   naturally; terminate open streams with their blank lines. When the passive
+   terminal reports `passive_ready`, mark it passive-only and send the
+   control terminal the `confirm` prompt
+   `FACTORY: reply yes to run, no to cancel`. While confirmation is awaiting
+   an answer no hardware has changed. `no`, `abort` or Ctrl-C before the
+   change ends the test: clear the prompt, restore the previous normal running
+   state and command service on both terminals, do not load build defaults,
+   do not clear learned floors, do not trigger a recovery self-test, do not
+   change hardware or the recorder, and publish no factory fault. After
+   takeover the passive terminal accepts only `abort`/Ctrl-C; the control
+   terminal accepts prompt answers and `abort`/Ctrl-C. [C]
+2. Enter factory execution on `yes`: discard the staged set; set the query
+   view to build defaults (`min_speed_percent = 0`, zero/unlearned floors)
+   without calling either layer's `set_parameters()` or `recorder::set`;
+   call `temperature_control::disable()`, which nonblockingly masks
+   temperature output, clears the overheat latch, interrupts and abandons any
+   in-flight sensor cycle, and schedules no new cycle; wait until the
+   temperature task has finished abandoning and the sensor buses are
+   quiescent; abort any self-test and clear both LED test blinks with
+   `led::disable_test`; stop all fans through `fan_control::set_stop()`; and
+   clear all `error_status` entries (`clear_all()`). While factory execution
+   is active, normal producers publish nothing by their own logic (Section
+   2.18): the disabled temperature module and stopped sensor cycles produce
+   no entries, the fan factory path suspends normal fault arbitration and
+   publication, undervoltage is ignored completely, and only a failed
+   format's `StorageSevere` from the recorder and the executor's `FactoryTest`
+   entries are published. READY's automatic pattern is `On` and FAULT's is
+   `Off` during the steps. [P]
+3. Format: the coordinator posts `FactoryFormat` to the control terminal task;
+   that task calls `recorder::format()` once (Section 2.13.9) and returns
+   `FactoryFormatResult`. A `Failed` result publishes `StorageSevere` even in
+   factory execution, records that failed step, and the hardware tests
+   continue. A `Formatted` result leaves the recorder empty. Factory execution
+   ignores undervoltage completely, so `BlockedUndervoltage` is never returned
+   and the format never aborts on undervoltage. [P]
+4. LED test, READY and FAULT separately: for READY, call
+   `led::enable_test(led::Id::Ready)` and let it blink at 1 Hz, 50% for 3 s
+   [P]; then send the `ready_led` prompt
+   `FACTORY: READY LED blink test done; reply yes or no` to the control
+   terminal. Wait for `yes` or `no`, record a failure on `no`, and call
    `led::disable_test(led::Id::Ready)` after the answer. Then repeat the same
-   sequence for FAULT with `factory_prompt = fault_led` and
-   `led::disable_test(led::Id::Fault)`. READY's automatic pattern is `On` and
-   FAULT's is `Off` during factory mode, so each test blink returns to that
-   pattern after its answer. The exact blink duration is a tuning
+   sequence for FAULT with the `fault_led` prompt and
+   `led::disable_test(led::Id::Fault)`. Each test blink returns to READY `On`
+   or FAULT `Off` after its answer. The exact blink duration is a tuning
    parameter. [C scope, P timing]
-5. UART test, other console only, without a loopback: set
-   `factory_step = uart` and `factory_prompt = none`. The control console is
-   the main test terminal and is assumed good; the factory Q&A itself exercises
-   it. On the other console, print a fixed string (`FACTORY UART TEST` sent
-   three times, each ending CRLF; the exact text and count are tuning
-   parameters). Then set `factory_prompt = uart0` or `uart1` for the tested
-   port and print on the control console
+5. UART test, passive console only, without a loopback: post
+   `FactoryUartTest` to the passive terminal task. It writes the fixed string
+   `FACTORY UART TEST` three times, each ending CRLF (exact text and count are
+   tuning parameters), through its Tty output stream and waits until its TX
+   ring and wire are idle before completing the message. The coordinator then
+   sends the `uart0` or `uart1` prompt for the tested port to the control
+   terminal:
    `FACTORY: did USART1 print the fixed test string? reply yes or no`
-   (with the actual port name). Wait for the answer on the control console.
-   `no` fails that port. A terminal or display on the other port is needed to
-   observe the string; the answer is entered on the control console. [P]
-6. Fan test, all five channels: set `factory_step = fan` and
-   `factory_prompt = none`; all fans off. For each channel, drive PWM upward
-   through the bottom-layer anti-inrush scheduler to 100% before EN is held
-   low; wait up to 10 s for FG and measure stable RPM. Then set PWM to 50%,
-   wait and measure again. Then EN off and verify FG stops within 1 s. Pass
-   requires full-speed RPM inside 100-20000 RPM inclusive and at least 70% of
-   the build-default `nominal_rpm`, FG at 100%, a measurable RPM drop at 50%
-   and no FG when EN is off. The drop threshold and timings need bench data.
-   The per-channel drive path through the scheduler is still open (OI-45);
-   `fan_control` remains the only writer of the fan GPIOs and its factory path
-   suspends normal fault arbitration and publication. [P]
-7. Sensor test, both buses: set `factory_step = sensor` and
-   `factory_prompt = none`. Temperature control is disabled, its in-flight
+   (with the actual port name). Wait for the answer on the control terminal;
+   `no` fails that port. A terminal or display on the passive port is needed
+   to observe the string; the answer is entered on the control terminal. [P]
+6. Fan test, all five channels: call `Tester::test_factory()` (Section 2.7.1);
+   all fans are off. Channels run sequentially F1 to F5 through
+   `fan_control`, the only writer of the fan GPIOs, with normal fault
+   arbitration and publication suspended. For each channel: with EN off set
+   PWM to the build-default starting floor [P]; enable EN; wait up to 10 s
+   for valid FG (`NoFg`); drive to 100% through the bottom-layer FG-adaptive
+   scheduler and measure stable full RPM; step directly to 50% and measure
+   stable half RPM; disable EN and wait up to 1 s for FG to stop
+   (`StillRunning`). Pass requires full RPM in 100-20000 RPM inclusive and at
+   least 70% of build-default `nominal_rpm`, a measurable RPM drop at 50%, and
+   no FG after stop. A channel failure does not stop the remaining channels.
+   Each completed channel posts one `FactoryFanTested` row; cancel emits
+   `Canceled` only for the in-progress channel, no rows for untested
+   channels, and `FactoryTestDone` leaves all fans off. The factory fan test
+   updates no learned floor, fan fault or recorder state. Stability, drop
+   thresholds and timings need bench data. [P]
+7. Sensor test, both buses: temperature control is disabled, its in-flight
    cycle has been abandoned, and both sensor buses are quiescent. The
    coordinator holds copies of both `one_wire::Bus` objects obtained at task
    entry; for this step it creates fresh direct `sensors::TemperatureReader`
@@ -5741,18 +6047,26 @@ These lines are the only unsolicited output. [C]
    `Warning` with `consensus_warning` true (consensus degradation) or a
    `Severe` fails that bus. The direct readers are released after the step.
    [C]
-8. Summary: set `factory_step = summary` and `factory_result` to `pass` or
-   `fail`. On failure, publish one severe `factory_test` entry in
+8. Summary and exit: on failure publish one severe `FactoryTest` entry in
    `error_status` for each failed step recorded during the run, with the
    failed item as the device (Section 2.18), so `errors` lists those rows; no
-   `factory_test` row is active while the steps run, and their publication
-   updates the automatic FAULT indication to solid. Failure sets the severe
-   `factory_test` fault state. On pass no `factory_test` entry is published,
-   READY is `On` and FAULT stays `Off`.
-   Fans stay off and temperature output stays disabled either way.
-   Reads (`version`, `status`, `errors`, `get`, `help`, `echo`) remain
-   available; writes, `test fan` and `test led` are rejected until reboot.
-   `reboot` is the normal exit; a watchdog reset also exits factory mode.
+   `FactoryTest` row is active while the steps run, and their publication
+   makes FAULT solid. On pass no `FactoryTest` entry is published. After the
+   summary pass/fail result, or after an `Abort`/Ctrl-C during execution,
+   enter the common exit path: restore the seven user parameters to build
+   defaults, clear and reset the runtime learned floors to 0/false, call
+   `fan_control::set_parameters` and `temperature_control::set_parameters`
+   with that runtime copy, re-enable temperature control and trigger the
+   recovery self-test. The recovery self-test counts as factory-test
+   execution: both terminals remain held, no normal command or `reboot` is
+   accepted, and `FactoryFinished` is sent to both terminals only after its
+   `TestDone`. The recovery self-test updates only fan faults, not learned
+   floors or the recorder. Failed `FactoryTest` entries stay retained until
+   their normal clearing condition (entry into the next factory test or
+   reset); a cancellation with no failed step publishes one `FactoryTest`
+   entry with device `none`. Factory exit performs no `recorder::set` or
+   `recorder::save`. On summary pass READY is `On` and FAULT stays `Off`
+   after recovery; on failure FAULT remains solid for the retained entries.
    [P]
 
 Prompt tokens:
@@ -5764,74 +6078,186 @@ Prompt tokens:
 | `fault_led` | Did the FAULT LED pass the 1 Hz blink test? | Pass | Fail this LED |
 | `uart0`, `uart1` | Did the fixed test string appear on that port? Asked on the control console | Pass | Fail this port |
 
-`factory_prompt = none` means no question is active; `yes` or
-`no` then returns `FAILED,E_STATE`.
+No prompt is active between an accepted answer and the next `FactoryPrompt`;
+`yes` or `no` without an active control prompt returns `FAILED,E_STATE`.
+`abort` and Ctrl-C are accepted on both terminals at any prompt or step after
+takeover. An accepted answer clears the active prompt and advances the state
+before its `OK` response is written; `abort` returns a framed `OK` and Ctrl-C
+may not produce a response. [C]
 
-- `abort` or Ctrl-C aborts at any prompt or step after
-  confirmation: fans off, temperature output disabled, both LED test blinks
-  cleared with `led::disable_test`, `factory_result = canceled`,
-  `factory_step = aborted`. One severe `factory_test` entry is published for
-  each failed step recorded during the run, with the failed item as the
-  device; a cancellation with no failed step publishes one `factory_test`
-  entry with device `none` (Section 2.18). The severe entries update the
-  automatic FAULT indication to solid. The recorder may be empty or partially
-  formatted at that point; its record caches are empty, no storage fault is
-  raised by the abort itself, and the next normal boot handles the region as
-  in Section 2.13.6. Factory mode remains active until reboot or watchdog
-  reset: normal control is not restored and no producer resumes publishing
-  until the next normal boot. [P]
-- Factory mode completely ignores undervoltage: PA15 EXTI/ISR fan cutting,
-  undervoltage hold, gate, abort, recovery, `Undervoltage` entry and the
-  factory-format `BlockedUndervoltage` path are all masked/suppressed while
-  factory mode is active (Section 2.11). Factory steps and parameters
-  continue through any PA15 low level; there is no undervoltage abort, no
-  recovery gate, no temperature re-enable and no recovery self-test from
-  factory mode. Factory mode is left only by `reboot` or a watchdog reset;
-  the next normal boot restores the full undervoltage path. There is no
-  factory-undervoltage cleanup or resume-normal-control branch. [C]
-- The watchdog stays enabled. The `coordinator` task checks in while it waits
-  for the host's answer, so a long operator pause does not reset the board; a
-  hung task does. [P]
-- The factory test is a bench procedure. Temperature protection and normal fan
-  fault handling are suspended; do not run it in a hot cabinet without
-  external cooling. [P]
+- Factory execution completely ignores undervoltage from takeover through the
+  recovery self-test: PA15 EXTI/ISR fan cutting, undervoltage hold, gate,
+  abort, recovery, `Undervoltage`/`BlockedUndervoltage` entries and the
+  factory-format blocked path are all masked/suppressed (Section 2.11).
+  Factory steps and parameters continue through any PA15 low level; there is
+  no undervoltage abort, no undervoltage recovery gate and no separate
+  undervoltage re-enable. The flag is cleared only when `FactoryFinished`
+  returns both terminals to normal service after the recovery `TestDone`.
+  [C]
+- The watchdog remains armed throughout factory execution and is never
+  disabled. Every factory wait, including waiting for a host answer and every
+  long factory step, is built from timed waits of at most `HEARTBEAT_INTERVAL`
+  (500 ms), with `watchdog::feed()` after every wait return. A long operator
+  pause therefore does not reset the board, the factory format and sensor
+  steps feed between their operations, and a hung task still causes a reset.
+  [C]
+- The factory test is a bench procedure. Temperature protection, normal
+  undervoltage protection and normal fan fault handling are suspended; do not
+  run it in a hot cabinet without external cooling. [P]
 
 ### 2.16 Watchdog
 
-- Use the independent watchdog (`FWDGT`), not the SysTick or a general timer.
-- The timeout is estimated during implementation from the task periods and the
-  322 ms FMC operation; 2 s is a starting estimate. [O]
-- Disabled during startup until the gate and initialization are complete. [C]
-- After startup, the `fault` task collects the critical-task check-ins and
-  feeds the watchdog only when every critical task has checked in within its
-  window. The `coordinator` task checks in on its loop and while it waits for a
-  host answer; a hung task causes a reset. The exact check-in protocol is
-  open. [O]
-- On a watchdog reset, the EN pins return to high-Z and the fans turn off. The
-  startup gate and self-test run again.
-- The 322 ms page erase/program fits inside a 2 s timeout. The flash is not
-  assumed readable while the FMC is busy: no code runs during an operation, so
-  the scheduler, the flash-resident tasks and the PA15 ISR all stop until it
-  completes; the 2 s timeout still covers the 322 ms worst case, and the pending
+`watchdog` is a taskless service module that owns the GD32F330 free watchdog
+timer (`FWDGT`), one freshness slot for every non-idle registered worker task,
+a permanent failure latch and the one-way PreReboot state. It has no task,
+stack, timer, polling loop, allocation or log token: the FWDGT peripheral is
+the timer, `start()` arms it once, and every monitored task calls `feed()` in
+its own context after waits and flash operations. `schedule` provides the
+current task identity and the registered-task table used to create and check
+slots, `clock` provides the paused `SteadyClock`, `platform::init` sets
+`DBG_CTL0.FWDGT_HOLD`, and `platform` decodes the reset cause. [C]
+
+#### 2.16.1 Hardware configuration and timeout
+
+- `FWDGT` is clocked by the internal 40 kHz RC oscillator (`IRC40K`, 20-60 kHz
+  over tolerance) and uses a 12-bit downcounter with registers `CTL` at
+  `+0x00`, `PSC` at `+0x04`, `RLD` at `+0x08` and status flags `PUD`/`RUD` in
+  `STAT`. Writing `0x5555` to `CTL` unlocks `PSC` and `RLD`, `0xCCCC` starts
+  the counter and `0xAAAA` reloads it; after the configuration unlock a
+  reload needs no further unlock. The counter cannot be stopped by software
+  once started; only a reset releases it. [C]
+- `init()` clears the module state and programs prescaler `/32` (`PSC`) and
+  reload `2499` (`RLD`) without writing `0xCCCC`. `start()` writes `0xCCCC`
+  and immediately writes `0xAAAA`, so the first interval uses the configured
+  reload rather than the reset default `0xFFF`. The nominal timeout is
+  `(2499 + 1) * 32 / 40000 Hz = 2.0 s`; over the 20-60 kHz `IRC40K` range
+  the actual timeout is approximately `1.33-4.0 s`. The shortest bound is
+  what sizes the margins below; the hardware's maximum `/256` and reload
+  `4095` give about 26.2 s nominal but is not used. [C]
+- The option bytes leave `FWDGT` in software-start mode rather than hardware
+  auto-start. The design relies on this and the first board bring-up verifies
+  it together with the measured timeout and reset-cause decoding (OI-50). [P]
+- `platform::init()` sets `DBG_CTL0.FWDGT_HOLD` (bit 8), which freezes FWDGT
+  while a debugger has the core halted, so a debug session and the CPU fault
+  halt of Section 1.4.1 are not reset by the watchdog; it has no effect while
+  the core runs. [C]
+
+#### 2.16.2 Lifecycle and monitored slots
+
+The public API is declared in Section 4: `watchdog::init()`, `start()`,
+`feed()`, `prereboot()` and `HEARTBEAT_INTERVAL` = 500 ms. There is no
+`stop()` and no restart: once started, FWDGT runs until the next reset. [C]
+
+- `init()` runs in the boot sequence after the startup gate and all module
+  initialization, when `executor::init()` has registered the task set. It
+  clears slots, latch and state and configures `PSC`/`RLD` without starting
+  the counter.
+- `start()` runs once from `main` with interrupts masked, immediately before
+  `schedule::start_tasks()` in startup step 10, after the gate, module
+  initialization, parameter loading and task registration are complete. It
+  stamps one slot per non-idle registered worker with the current
+  `SteadyClock` time: `recorder`, `one_wire`, `fan`, `led`, `temperature`,
+  `coordinator`, `terminal0` and `terminal1`. `idle` is not monitored and
+  `watchdog` has no slot of its own. The slot set is fixed for the rest of
+  the boot; tasks are not registered after `start_tasks()`. Then it arms
+  FWDGT. Boot work before `start()` (including the startup gate and the
+  initial flash scan) is intentionally outside watchdog coverage. From
+  `start()` onward the watchdog covers the power-on self-test, normal
+  operation, undervoltage recovery, factory execution and every normal wait until
+  reset. [C]
+- `feed()` derives the caller's task identity from `schedule`; it takes no
+  task-id argument. It is valid in any monitored task's context and in a
+  callback dispatched in that task's context, such as a `one_wire` completion
+  callback, because the watcher dispatches with locks released. A call from
+  an ISR, the idle or boot context, or an unregistered task is a caller
+  defect. Before `start()` it performs no hardware write. [C]
+- In the Running state, each `feed()` checks every existing slot timestamp,
+  including the caller's previous timestamp, against the 1 s freshness window
+  before refreshing the caller's slot. If any slot is stale it permanently
+  latches failure and withholds the hardware reload; later feeds cannot clear
+  the latch or reload in Running. Otherwise it updates the caller's slot to
+  the current `SteadyClock` time and writes `0xAAAA` while every slot is
+  fresh. The slot update, latch check and reload run in one short priority-2
+  `BASEPRI` save/restore critical section that leaves the priority-0 PA15
+  undervoltage interrupt and SysTick unmasked, so feeding never delays the
+  undervoltage cutoff. [C]
+- Every monitored task's wait is timed to at most `HEARTBEAT_INTERVAL`
+  (500 ms) while any business deadline stays an absolute `SteadyClock`
+  time point, and the task calls `feed()` after every wait return before
+  dispatching callbacks or retrying. A long periodic interval such as 5 s is
+  therefore a loop of at most 500 ms waits ending at the original deadline.
+  The 1 s freshness window is measured on `SteadyClock`, which pauses during
+  an FMC stall: frozen time consumes no lease, so a flash operation does not
+  make a task appear stale. [C]
+- A single worst-case 322 ms FMC operation plus a maximum 500 ms wait is
+  about 822 ms, leaving about 0.5 s margin inside the 1.33 s shortest FWDGT
+  timeout. Multi-operation flash sequences cannot rely on that single-op
+  margin: `recorder` calls `feed()` immediately after every
+  `flashrom::Writer::erase()` or `write()` return in save, format and
+  recovery, before verification, retry, candidate skip, old-cluster recycle
+  or any error/failure branch (Sections 2.13.5, 2.13.6 and 2.13.9).
+  `flashrom` itself never feeds because it also runs during boot loading
+  before `start()`. Format erases pages one by one with a feed in each gap;
+  sixteen 300 ms erases would take about 4.8 s unfed and would otherwise
+  exceed the timeout. [C]
+- While the FMC is busy no code runs: the scheduler, flash-resident tasks and
+  PA15 ISR all stop until the operation completes, and the pending
   undervoltage edge is serviced at the end of the operation (Section 1.4)
-  unless factory mode is active, where the PA15 action is masked completely
-  (Section 2.15). [P]
-- The freeze delays SysTick interrupts and the uptime pauses for the frozen
-  interval: the first SysTick ISR after the operation adds one tick, so
-  deadlines expire late by up to the freeze length and `SteadyClock` pauses
-  (Section 2.1, requirements NFR-016). The CPU-usage sample counts that one
-  busy tick instead of the frozen span, which is accepted for a statistic.
+  unless factory execution is active, where PA15 is masked completely
+  from takeover through recovery (Section 2.15). The freeze delays SysTick and pauses the uptime; the first
+  SysTick after the operation adds one tick, so deadlines expire late by up
+  to the freeze length and `SteadyClock` pauses (Section 2.1, requirements
+  NFR-016). CPU usage counts that one busy tick instead of the frozen span,
+  accepted for a statistic. [C]
+
+#### 2.16.3 Failure, debug freeze and reset
+
+- If a task stops feeding, any other task's next `feed()` observes the stale
+  slot, latches failure and stops reloading; if no task feeds at all, FWDGT
+  expires by itself. The latch is permanent in Running, so recovery after a
+  witnessed miss cannot cancel the reset; the reset occurs when the hardware
+  timeout expires. [C]
+- A watchdog reset returns the EN pins to high-Z, so the fans turn off, and
+  the MCU restarts through the startup gate and self-test. The reset cause is
+  decoded from `RCU_RSTSCK` and reported in `status.reset_cause` as
+  `power_on`, `software`, `watchdog`, `fault` or `other`; a watchdog timeout
+  reports `watchdog`, `reboot` reports `software`, and a CPU fault reset
+  reports `fault` through the retained marker of Section 1.4.1. The watchdog
+  writes no log entry and has no log token; the reset cause is its only
+  report. [C]
+
+#### 2.16.4 Normal reboot and PreReboot
+
+The `reboot` command is admitted as an exclusive `Reboot` command, writes its
+complete `OK` response including the terminating blank line and waits for
+`tx_idle()` before shutdown starts. During factory execution or recovery it is
+unavailable and rejected with `E_BUSY`. It has no cancel or bypass path.
+`schedule::reboot()` posts the exit service and wakes every sleeper;
+each monitored task handles the shutdown and calls one final normal
+`watchdog::feed()` immediately before returning from its entry while its
+task identity is still valid. Any timed wait used while a provider retires
+also feeds on return. The fan cut and interface destruction follow the
+shutdown paragraph in Section 1.7. [C]
+
+- When the last registered task retires, the idle loop masks interrupts and
+  returns from `schedule::idle_task()`. `main` calls `watchdog::prereboot()`,
+  which one-way enters the PreReboot state and directly writes `0xAAAA`,
+  ignoring all slots and the failure latch. No API returns to Running. `main`
+  then walks `.fini_array` in reverse order and calls `watchdog::feed()`
+  once more immediately before `platform::reboot()`; in PreReboot, `feed()`
+  is a direct hardware reload and also ignores slots and the latch. The
+  reset is requested by `platform::reboot()` (`SYSRESETREQ`) and reports
+  cause `software`. [C]
+- If a task never exits, the idle return never happens and `prereboot()` is
+  never called; Running supervision latches the stale slot and the hardware
+  timeout resets the MCU. If `main` or a destructor hangs after `prereboot()`
+  and the last reload, FWDGT times out and the reset reports `watchdog`.
   [C]
-- During a factory test, the `coordinator` task checks in while it waits for
-  the host's prompt answer, so a long operator pause does not trip the
-  watchdog; a hung task does. [P]
-- `DBG_CTL0.FWDGT_HOLD` freezes FWDGT while a debugger has the core halted, so
-  a debug session and the CPU fault halt in Section 1.4.1 are not reset by the
-  watchdog. It has no effect while the core runs. [P]
-- The reset cause is decoded from `RCU_RSTSCK` and reported in
-  `status.reset_cause` as `power_on`, `software`, `watchdog`, `fault` or
-  `other`. `reboot` reports `software`; a CPU fault reset reports `fault`
-  through the retained marker of Section 1.4.1. [C]
+- A failure latch already set during shutdown is ignored once `prereboot()`
+  runs. That normal reboot can therefore complete with reset cause `software`
+  and no diagnostic record even though a slot had gone stale; this is
+  accepted because the shutdown is already rebooting the MCU and leaving
+  reset cause as the only reliable report. [C]
 
 ### 2.17 Log
 
@@ -5872,6 +6298,8 @@ Prompt tokens:
   The six tokens above are the settled set. There is no boot entry or `boot` token: the reset cause is reported
   only by `status.reset_cause`. There is no `led` tag and `log` has no relation to the
   `led` module; the tag names the source of an event, not a display target.
+  The taskless `watchdog` module logs nothing and has no log token; it also
+  has no `error_status` entry.
   The executor logs its system, parameter, self-test, factory and command
   state changes under its own token; `fan_control` and `recorder` log their
   own state changes, and the console module logs its I/O-level events under
@@ -5962,10 +6390,11 @@ Prompt tokens:
   source namespace's `LOG_MODULE_NAME` token above; `message` is RFC4180
   quoted when it contains a comma, a double quote or leading or trailing
   whitespace, with embedded double quotes doubled. The row never contains CR
-  or LF. The executor adds the column-name row, checksum, CRLF and stream
-  framing in the issuing terminal task's nonbuffering view over `tty.output()`
-  and owns the stream lifecycle and termination framing; there is no row
-  buffer or staging.
+  or LF. For a `log` command the executor first writes the framed `OK` header,
+  then the framed `time_ms,level,module,message` column-name row, then admits
+  each live log row through the nonbuffering view; the executor owns the
+  stream framing and termination framing, and there is no row buffer or
+  staging.
 - What is logged: application modules record significant transitions plus the
   two periodic decision logs. Covered events are system state transitions,
   fault set and clear, undervoltage entry and release, self-test results,
@@ -6003,7 +6432,7 @@ Prompt tokens:
   entries. It is the only source for `errors`; it keeps no history, timestamps
   or sequence, writes no log entry and is never persisted. Every reset clears
   the list. Section 2.17 defines the separate log.
-- Command: `errors` takes no argument and no write lock. Its body is a
+- Command: `errors` takes no argument and is a `Read` command. Its body is a
   `type,level,device,message` column-name row followed by one row per active
   condition in list order (oldest insertion first; an updated condition keeps
   its position); with no active condition it has only the column-name row.
@@ -6082,27 +6511,36 @@ Prompt tokens:
   `StorageSevere`; a successful save or format clears the active storage
   condition; undervoltage blocking is not a storage fault (Section 2.13.8).
   OI-04 is resolved by these rules.
-- Factory suppression: entering factory mode clears all entries before any
-  factory step runs. There is no central error-status gate; producers stay
-  quiet naturally while factory mode is active. `temperature_control` is
-  disabled with its sensor cycles stopped and abandoned, so the temperature
-  task publishes no `Overtemperature` entry; sensor cycles do not run, so no
+- Factory suppression: take over the factory execution flag and clear all
+  entries before the confirmation is shown and before any factory step runs.
+  There is no central error-status gate; producers stay quiet naturally while
+  factory execution is active (including confirmation and the recovery
+  self-test). `temperature_control` is disabled after `yes` with its sensor
+  cycles stopped and abandoned, so the temperature task publishes no
+  `Overtemperature` entry; sensor cycles do not run, so no
   `SensorWarning`/`SensorSevere` is published; the `fan_control` factory path
   suspends normal fan fault arbitration and publication, so no fan fault is
   published; undervoltage is ignored completely, so the executor publishes no
   `Undervoltage` entry and a factory format never returns
-  `BlockedUndervoltage`; recorder storage reporting is suppressed except that
+  `BlockedUndervoltage`. Recorder storage reporting is suppressed except that
   a failed factory `recorder::format()` publishes `StorageSevere`. The
   executor publishes severe `FactoryTest` entries only at the factory
-  summary or abort: one per failed step with that step's failed device, or one
-  with device `None` when canceled with no failed step; a passing factory
-  test publishes none. No normal producer resumes and no `FactoryTest` entry
-  is cleared by undervoltage or by a factory exit cleanup, because factory
-  mode is left only by reboot or watchdog reset; the next normal boot starts
-  with an empty list. A producer updates `error_status` at the same transition
-  that changes its fault or status state and clears the entry when the
-  condition ends; when the transition is also logged, the producer calls `log`
-  separately in the same task context.
+  summary or abort: one per failed step with that step's failed device, or
+  one with device `None` when canceled with no failed step; a passing factory
+  test publishes none. A `confirm` answer of `no`/`abort`/Ctrl-C before the
+  change publishes no factory entry and returns to normal service without
+  recovery or defaults. After summary pass/fail or abort the common exit path
+  restores build-default parameters and resets learned floors, re-enables
+  temperature and runs the recovery self-test with the terminals held until
+  its `TestDone`; the recovery self-test preserves the retained
+  `FactoryTest` entries and updates only fan faults, and `FactoryFinished`
+  returns both terminals to normal service after it. Failed `FactoryTest`
+  entries are retained until their normal clearing condition (entry into the
+  next factory test or reset); no factory exit cleanup clears them. A normal
+  reset still starts with an empty list. A producer updates `error_status` at
+  the same transition that changes its fault or status state and clears the
+  entry when the condition ends; when the transition is also logged, the
+  producer calls `log` separately in the same task context.
 - Relation to `FaultState`: `FaultState` and `SystemStatus` continue to serve
   fault arbitration and `status`; `error_status` does not replace them and
   `errors` does not read them directly. Producers update `error_status` from
@@ -6197,54 +6635,89 @@ Prompt tokens:
 
 - Purpose and split: `executor` owns system/business flows, factory control and
   the console command service; every command execution and every factory
-  step/answer belongs to it. It registers four tasks: `fault` (priority 1,
-  watchdog monitor and feed), `coordinator` (priority 7, system and business
-  flows), and one terminal task per console, `terminal0` (USART0) and
-  `terminal1` (USART1), both at priority 8. The coordinator owns the system
-  state machine, global fault arbitration, self-test and factory sequencing,
-  the parameter manager, `SystemStatus`/`FaultState` publication, its own
-  `Undervoltage`/`FactoryTest` `error_status` entries, and watchdog check-ins,
-  and reads the integer temperature status on demand through
-  `temperature_control::get_status()`, polling it for self-test abort and
-  factory display. Each terminal task owns its
-  `console::Tty` and watcher, assembles lines from the Tty input stream,
-  accepts Ctrl-C and backspace, enforces the 96-character limit, validates the
-  optional `#<CRC32>`, performs lexical parsing and semantic validation,
-  executes every command and factory prompt answer, gathers integer/string
-  query data, formats all responses, prompts and log rows with base formatting,
-  and adds CSV quoting, per-line CRC, CRLF and framing through the Tty output
-  stream. The `console` module owns only the two taskless `console::Tty`
-  objects over `uart::Port`: it buffers, echoes and moves bytes and never
-  parses, formats, checksums or interprets a line. The executor never accesses
-  UART registers directly. [C]
+  step/answer belongs to it. It registers three tasks: `coordinator`
+  (priority 7, system and business flows), and one terminal task per console,
+  `terminal0` (USART0) and `terminal1` (USART1), both at priority 8. The
+  taskless `watchdog` module supervises every non-idle worker task and owns
+  FWDGT (Section 2.16). The coordinator owns the system state machine, global
+  fault arbitration, self-test and factory sequencing, the parameter manager,
+  command admission and the per-terminal slots, `SystemStatus`/`FaultState`
+  publication and its own `Undervoltage`/`FactoryTest` `error_status` entries.
+  It reads the integer temperature status on demand through
+  `temperature_control::get_status()` for self-test abort, status output and
+  fault decisions; it does not poll temperature status and has no factory
+  display polling. Each terminal task owns its `console::Tty` and watcher,
+  assembles lines from the Tty input stream with the 96-byte limit, validates
+  the optional `#<CRC32>`, performs lexical parsing and semantic validation,
+  handles local echo, submits requests, gathers integer/string query data,
+  formats all responses, prompts and log rows with base formatting, and adds
+  CSV quoting, per-line CRC, CRLF and framing through the Tty output stream.
+  There is no MCU line editing, backspace or history. The `console` module owns
+  only the two taskless `console::Tty` objects over `uart::Port`: it buffers,
+  echoes by the byte rule and moves bytes and never parses, formats, checksums
+  or interprets a line. The executor never accesses UART registers directly.
+  [C]
 - Console has no task: each `uart::Port` needs one owning `Tty`, one watcher
   and one event dispatcher, and its terminal task supplies that watcher. A Tty
   has no timer, poll loop or autonomous work; RX data and TX completion post
   port events to the owning terminal task, which dispatches them and wakes the
   stream waiters. A third console task would add a stack and wait context with
   nothing of its own to run, so `console` registers no task (Section 1.5). [C]
-- Cross-task coordination and state: the coordinator and the terminal tasks
-  exchange bounded executor-internal requests and progress events through
-  each task's watcher. A terminal task submits parameter staging/reset/discard
-  and update validation, self-test start/cancel, factory start and accepted
-  prompt answers, `test led` state checks, and `reboot` cancellation to the
-  coordinator; the coordinator posts test progress rows, prompt deliveries,
-  the factory format request, completion notices and factory-state changes
-  back. Per-terminal session state — parser, line assembly, Tty and its
-  watcher, echo switch, log view handle and open response stream — is touched
-  only by its owning terminal task. Shared state —
-  the write lock, active command and originating console, bounded FIFO
-  entries, factory control console, startup enable flag, pending request and
-  event routing, and the coordinator's staged parameter set and
-  parameter-manager read view — is reached through short scheduler critical
-  sections on every
-  cross-task transition. A critical section only copies or picks up bounded
-  state: it never blocks, never allocates and never calls a recorder or other
-  module service. Normal waiting happens in the waiting task's watcher on UART
-  events, internal coordinator/terminal requests and progress events, and
-  timer or module events. [C]
+- Cross-task coordination and state: the coordinator and terminals communicate
+  through two nullary work ports, `CoordinatorPort::Event::Work` and
+  `TerminalPort::Event::Work`, registered in the watchers of the target task;
+  payloads never travel in callback arguments but stay in fixed shared slots
+  picked up under short scheduler critical sections. Each terminal has a
+  `TerminalShared` record:
+  `SessionMode mode` (`Disabled`, `Normal`, `ControlFactory`,
+  `PassiveFactory`), `CommandKind active`, `CommandKind queued`,
+  `bool passive_ready`, `Request request` with `bool request_pending`,
+  `Message message` with `bool message_pending`, and `U16 next_sequence`.
+  Coordinator shared state holds the bounded waiting FIFO of capacity 2,
+  one `{terminal, class, kind}` entry per terminal, the control terminal, the
+  factory phase, the startup-enable flag, and the parameter manager's staged
+  set, published runtime copy and query view. Per-terminal parser, line
+  assembly, Tty and watcher, echo switch, log view handle and open response
+  stream are touched only by the owning terminal task. A terminal submits a
+  request by filling its `Request` slot under the critical section, marking
+  `request_pending` and posting `CoordinatorPort::Event::Work`; the coordinator
+  copies the request into its bounded command record, clears
+  `request_pending` and posts `Reply` or progress messages back. A reply or
+  progress message is written to the terminal's single `Message` slot and
+  `message_pending` is set; the terminal copies and processes it, and clears
+  `message_pending` only after the message has been fully processed and any
+  output committed or dropped, then posts `CoordinatorPort::Event::Work` so a
+  waiting message can follow. A full slot is never overwritten and provides
+  backpressure; the fixed slot plus pending flag avoids any loss from wait-bit
+  or callback coalescing. Critical sections only copy or pick up bounded state:
+  they never block, never allocate and never call a recorder or other module
+  service. Normal waiting happens in the waiting task's watcher on UART
+  events, the nullary work ports, progress messages and timer or module
+  events. [C]
+- Requests and messages:
+  - `Request` variants: `ParameterSet{id, value}` for an integer or name
+    value (visible ASCII, 1-16 bytes, empty meaning default where allowed),
+    `ParameterReset{target}`, `ParameterDiscard{target}` (the reply reports
+    `had_staged`), `UpdatePrepare{}`, `UpdateCommit{recorder::SaveResult}`,
+    `TestFanStart{fan}` (0 means all or 1-5), `TestFanCancel{}`,
+    `TestLed{led id, on}`, `FactoryStart{}`, `FactoryAnswer{Yes|No}`,
+    `FactoryAbort{}`, `FactoryFormatResult{recorder::FormatResult}` and
+    `RebootRequest{}`. `UpdatePrepare` validates the cross-field rules and
+    staged differences: no staged difference clears the staged set and replies
+    `NoChange` with no body; otherwise it builds the seven-user-field candidate
+    and calls `recorder::set` in RAM only, replying `Prepared` or an error.
+  - `Message` variants: `Reply{seq, code, flags}` for a completed request,
+    `QueueGranted{}` when a previously queued request becomes admitted,
+    `TestRow{fan, result, detail, rpm, start_pwm}`, `TestDone{}` (terminating
+    blank line and release, no save), `FactoryTakeover{}`,
+    `FactoryPrompt{prompt id}`, `FactoryUartTest{}`, `FactoryFormat{}` (the
+    control terminal calls `recorder::format()` once and returns
+    `FactoryFormatResult`, with a failed result publishing `StorageSevere`,
+    recording the failed step and producing only a silent acknowledgement),
+    and `FactoryFinished{}` sent to both terminals after the recovery
+    `TestDone`. [C]
 - Lifetime: `executor::init()` runs during step 8 of startup, clears the
-  shared state and registers `fault`, `coordinator`, `terminal0` and
+  shared state and registers `coordinator`, `terminal0` and
   `terminal1`; the command service stays disabled until step 12 makes the
   consoles available (Section 1.7). While disabled, each terminal task drains
   and discards received input and produces no response. Each terminal task
@@ -6267,138 +6740,172 @@ Prompt tokens:
   place that converts integer snapshots to `F32`; its coordinator and its
   parser, command, lock and request/event sources are integer-only, and no
   formatted value crosses tasks. [C]
-- Write lock: the executor owns one global write lock as logical state, not
-  an RTOS mutex. It records the active write command, its originating console
-  and its phase, and a bounded FIFO of waiting parsed requests (at most one
-  pending request per console; a further request from a console that already
-  has one outstanding is rejected with `E_BUSY`). A write command is
-  admitted immediately when the lock is free, otherwise queued in FIFO order
-  and executed when the active command finishes; the winning terminal task
-  is woken by an executor event. During an active `test fan` or active
-  factory mode another writer is rejected immediately with `E_BUSY` instead
-  of queuing. The lock is held from admission until the command completes,
-  fails or is canceled. Read commands (`get`, `status`, `errors`, `log`,
-  `version`, `help`) and the local `echo` setting take no lock and execute in
-  their own terminal task while the other holds the lock or waits on an
-  asynchronous test; their responses go out on their own console. [C]
+- Command classes, sessions and admission: there is no global write lock.
+  Every command carries a `CommandClass`: `Read`, `Set`, `Update`, `Test` or
+  `Reboot`; `echo` is local. `Read` commands are mutually non-exclusive and
+  compatible with `Set`; `Set` commands are mutually exclusive; `Update`,
+  `Test` and `Reboot` are exclusive with every other command. A terminal has
+  at most one active command; a further request on the same terminal while it
+  is active or queued is rejected immediately with `E_BUSY` and is not
+  queued, and only Ctrl-C is accepted while that terminal has a queued or
+  active command. A request from the other terminal that conflicts with an
+  active or earlier-waiting command enters the shared FIFO (capacity 2, one
+  entry per terminal) and is admitted only when compatible with every active
+  command and every earlier waiting command; a waiting exclusive command
+  blocks later arrivals. When admitted from the FIFO, the coordinator posts
+  `QueueGranted{}` before the command's normal messages. A queued command is
+  withdrawn by Ctrl-C without execution. `Read` commands and the local `echo`
+  setting do not need a coordinator request when admitted: `Read` bodies are
+  gathered, formatted and written by the issuing terminal task, and their
+  response streams are per-terminal so both terminals may hold independent
+  reads or logs while a `Set` runs on either terminal. [C]
 - Bypass rules: fault handling, overtemperature, undervoltage and Ctrl-C
-  bypass the lock. Fault and undervoltage events go directly through the
-  modules that own them; the executor does not delay them. The coordinator
-  aborts an active test or factory sequence on its own authority and the
-  terminal tasks observe the resulting events to terminate the open response
-  stream and release their bookkeeping. Ctrl-C is a control character parsed
-  by the executor in the receiving terminal task; it asks the coordinator to
-  cancel the active self-test or abort the active factory test without taking
-  the write lock. A low-voltage event must never wait for a queued or active
-  command. [C]
+  bypass command admission. Fault and undervoltage events go directly through
+  the modules that own them; the executor persists no command wait in front of
+  them. Ctrl-C is a control character detected in the receiving terminal task,
+  not a parsed line command: it withdraws that terminal's queued command or
+  requests cancellation of its active command (`TestFanCancel`, `FactoryAbort`
+  or closing its own log), without entering the FIFO. The coordinator cancels
+  an active self-test or aborts factory execution on its own authority for
+  overtemperature or non-fan severe faults as defined in Section 3.5. A
+  low-voltage event never waits for a queued or active command. [C]
+- Factory takeover and sessions: receiving `FactoryStart` atomically takes
+  over factory execution from `Run` or `FaultFull`: the issuing terminal
+  enters `SessionMode::ControlFactory`, the other becomes passive and receives
+  `FactoryTakeover{}`; the passive terminal's queued unexecuted command is
+  canceled silently with no response, its active `test fan` is canceled
+  through `Tester::cancel()` so the in-progress row and terminating blank line
+  finish, its active `log` is closed with its terminating blank line, a
+  running `update` finishes its current flash operation and completes
+  normally, and active short commands complete normally. Open streams end with
+  their blank lines. When the passive terminal has completed this cleanup it
+  reports `passive_ready`; the coordinator then posts `FactoryPrompt{confirm}`
+  and the control terminal writes the complete `test factory` `OK` frame
+  followed by the prompt line. While the factory execution flag is active
+  (including confirmation, execution and recovery), the factory flow itself
+  has no undervoltage check, masks the PA15 path completely as Section 2.15
+  specifies, and normal requests from either terminal other than the accepted
+  prompt answers and `abort`/Ctrl-C are rejected with `E_BUSY`; `reboot` is
+  likewise rejected. A control terminal's bare answer is parsed before normal
+  command parsing, validated as control-only `yes`/`no` or either-terminal
+  `abort`, sent as `FactoryAnswer`/`FactoryAbort`, and the accepted answer
+  clears the prompt and advances state before the framed `OK` reply is
+  written; Ctrl-C may produce no response. [C]
 - Command flows:
-  - `set`, `reset`, `discard`: the terminal task holds the write lock
-    briefly, submits the stage request to the coordinator's parameter manager
-    and releases after formatting the result; only the staged set changes. [C]
-  - `get`: no lock; the terminal task reads the coordinator's
-    parameter-manager read view and the live statistics
+  - `set`, `reset`, `discard`: the terminal task submits `ParameterSet`,
+    `ParameterReset` or `ParameterDiscard` to the coordinator's parameter
+    manager and formats the result; only the staged set changes and no flash
+    or layer setter is called. `discard` with no staged value returns the full
+    `OK` response with a `message` row `no staged value` and the terminating
+    blank line. [C]
+  - `get`: admitted as a `Read`; the terminal task reads the coordinator's
+    published parameter-manager query view and the live statistics
     (`schedule::cpu_usage_permille()` and `base::ram_stats()`), formats the
     integer/string fields in the requested order and writes the framed rows
     through its Tty output stream. [C]
-  - `update`: the terminal task holds the lock and asks the coordinator to
-    validate the staged set and build the complete candidate from the current
-    `recorder::load()` snapshot or the build-default record when null,
-    preserving learned fields, through `recorder::set` (RAM only); the
-    terminal task then calls `recorder::save` once. On `Saved` the coordinator
-    applies the candidate through the terminal-command setters
-    `fan_control::set_parameters` and `temperature_control::set_parameters`
-    and clears the staged set. On `Failed` the terminal task returns
-    `FAILED,E_STORAGE`; on `BlockedUndervoltage` it returns `FAILED,E_STATE`.
-    Both failures keep the previous runtime copies and both layers, retain
-    the staged set for a retry, and leave the candidate in the recorder cache
+  - `update`: admitted as an exclusive `Update` command. The terminal sends
+    `UpdatePrepare`; the coordinator validates the staged set against the
+    cross-field rules and compares it with the current persisted record. No
+    staged difference clears the staged set and replies `NoChange`: the
+    terminal writes `OK` with no body and no flash access occurs. Otherwise the
+    coordinator builds the complete candidate from the current
+    `recorder::load()` snapshot or build-default seven user fields when null,
+    calls `recorder::set` in RAM only, and replies `Prepared` or an error. The
+    terminal then calls `recorder::save` once and sends
+    `UpdateCommit{SaveResult}`. On `Saved` the coordinator updates the
+    parameter manager and applies the runtime copy to both layers through
+    `fan_control::set_parameters` and `temperature_control::set_parameters`,
+    preserving runtime learned floors because the recorder record holds only
+    the seven persisted user fields, and clears the staged set. On `Failed`
+    the terminal returns `FAILED,E_STORAGE`; on `BlockedUndervoltage` it
+    returns `FAILED,E_STATE`. Both failures retain the previous runtime
+    copies, both layers, the staged set and the candidate recorder cache
     without automatic revert; `Failed` publishes `StorageWarning`
-    (Section 2.13.8). No differing staged set means no save and the staged
-    set is cleared. [C]
-  - `test fan`: the issuing terminal task holds the lock and the response
-    open, asks the coordinator to start the asynchronous `Tester`, formats
-    and sends each committed row when the coordinator posts `FanTested` and
-    ends on `TestDone`. Each completed console test row updates only that
-    channel's learned `min_pwm[i]`/`min_pwm_learned[i]` through the
-    module-owned read-modify-write of Section 2.8.3, and the issuing terminal
-    command refreshes the temperature runtime copy and shared floor via
-    `temperature_control::set_parameters`; no coordinator reload or second snapshot exists, and automatic power-on or recovery tests never
-    learn or persist. If the coordinator reports the persistence threshold
-    met, the terminal task calls `recorder::save` once before sending the
-    terminating blank line and releasing the lock. If that save returns
-    anything other than `Saved`, it appends the synthetic failure row
-    `0,severe,save_failed,0,0` before the blank line (Section 2.3.5);
-    `Failed` also publishes `StorageWarning`, and no automatic revert is
-    performed. Other writers are rejected with `E_BUSY`; read commands on
-    either console remain available. A canceled or aborted test keeps
-    committed rows and releases the lock when `TestDone` arrives. [C]
-  - `test factory`: the issuing terminal task holds the lock for the start
-    request, asks the coordinator to start, records the issuing console as the
-    control console in shared state and sends `OK` immediately; the lock is
-    then free and ordinary commands continue while confirmation is pending,
-    except that another `test factory` or `test fan` is rejected with
-    `E_BUSY`. The terminal tasks track the factory state from coordinator
-    events: during `Confirm` normal commands still run; once factory mode is
-    active (after `yes`) all writes other than prompt answers and `reboot` are
-    rejected with `E_BUSY`. The executor's coordinator task emits prompt events
-    to the target terminal task — each question to the control console's
-    terminal task and the fixed UART test string to the other console's
-    terminal task — and each target task formats and writes through its own
-    Tty output stream. When the factory sequence reaches its format step, the
-    coordinator task posts the format request to the issuing terminal task,
-    which calls `recorder::format()` once and forwards the `FormatResult` to
-    the coordinator task; a `Failed` result publishes `StorageSevere` even in
-    factory mode (Section 2.13.9). Factory mode ignores undervoltage
-    completely, so PA15 edges neither abort nor alter factory steps and a
-    factory format never returns `BlockedUndervoltage`. Bare
-    tokens are recognized and parsed by the terminal parser before normal
-    command parsing, validated for prompt/state and control-console ownership
-    (`yes`/`no` only on the control console, `abort` on both), forwarded to
-    the coordinator and answered with the framed header result. `yes`/`no`
-    without an active prompt and `abort` outside factory mode return
-    `E_STATE`; answers from the other console return `E_BUSY`. The terminal
-    tasks clear the control-console record when the coordinator reports
-    factory end, abort or shutdown. [C]
-  - `test led`: the terminal task holds the lock, asks the coordinator to
-    validate the current state, rejects with `E_BUSY` during self-test or
-    factory mode and with `E_STATE` during undervoltage, then calls
-    `led::enable_test(Id)` for `on` or `led::disable_test(Id)` for `off` and
-    formats and writes the result. [P]
-  - `errors`: no lock; the terminal task calls `error_status::snapshot()`,
-    formats the rows, writes the framed response and destroys the move-only
-    list in the same task. [C]
-  - `log`: no lock; the terminal task validates the requested level, creates
-    a nonbuffering framing view over its Tty output stream, enables its line
-    checksum tracking, calls `log::register_device(view, minimum_level)` and
-    keeps the returned handle in its session. The view writes each matching
-    row directly, keeps the complete framed row in the Tty pending line,
-    appends the checksum and CRLF in `flush()` and commits the row only when
-    the TX ring can hold the entire framed row; otherwise it discards the
-    whole row without emitting a partial row, and an in-flight UART segment
-    does not by itself drop it. Output on that Tty is exclusive to the view
-    while the command is active, with no queue or retry. The terminal task
-    writes the column-name row before registering, and cancels the stream by
-    destroying the handle when ending the command. Invalid or missing level
-    is `E_ARGUMENT`. [P]
-  - `status`: no lock; the terminal task gathers the coordinator's published
-    `SystemStatus`/`FaultState` snapshot, the live temperature status, the
-    CPU/RAM statistics, the live `led::test_enabled(Id)` flags and the live
+    (Section 2.13.8). [C]
+  - `test fan`: admitted as an exclusive `Test` command. The coordinator starts
+    the asynchronous `Tester` and posts one `TestRow` per completed row; the
+    issuing terminal formats the `OK` header and each committed row, ending on
+    `TestDone` with the terminating blank line and command release. Each
+    completed console row updates only that channel's runtime learned
+    `min_pwm[i]`/`min_pwm_learned[i]`, and the coordinator then refreshes the
+    temperature runtime copy and shared floor via
+    `fan_control::get_parameters()` and
+    `temperature_control::set_parameters()`; automatic power-on, recovery and
+    factory tests never learn or touch the recorder. There is no persistence
+    threshold, no recorder `save` and no synthetic `save_failed` row.
+    Ctrl-C sends `TestFanCancel`; rows completed before cancellation stay
+    committed, the in-progress channel gets its `Canceled` row, untested
+    channels get no rows, and `TestDone` releases the command. Other terminal
+    commands wait in the FIFO while this exclusive test runs. [C]
+  - `test factory`: admitted as an exclusive `Test` command and immediately
+    takes over both terminals as described above and in Section 2.15. The
+    coordinator drives the factory phase and sends prompts to the control
+    terminal and the fixed UART test string to the passive terminal; each
+    target terminal formats and writes through its own Tty output stream. For
+    the format step the coordinator posts `FactoryFormat{}` to the control
+    terminal task, which calls `recorder::format()` once and returns
+    `FactoryFormatResult`; a failed result publishes `StorageSevere` and
+    records the failed step while hardware tests continue. The fan step calls
+    `Tester::test_factory()`, posting `FactoryFanTested` rows and ending with
+    `FactoryTestDone`; the sensor step runs the direct cycle on the
+    coordinator's held `one_wire::Bus` copies. Summary pass/fail or execution
+    abort enters the common exit: restore seven build defaults, clear runtime
+    learned floors to 0/false, apply the runtime copy to both layers,
+    re-enable temperature control and trigger the recovery self-test. Both
+    terminals remain held until its `TestDone`, after which the coordinator
+    sends `FactoryFinished{}` to both and returns them to `Normal`; failed
+    `FactoryTest` entries remain retained until the next factory entry or
+    reset. The coordinator never polls temperature status for factory
+    display, and `status` has no factory fields (Section 2.3.7). Factory
+    execution through recovery ignores undervoltage completely, so PA15 edges
+    never abort, alter steps, publish `Undervoltage` or block format. [C]
+  - `test led`: admitted as an ordinary exclusive `Test` command through the
+    normal FIFO admission, with no special cancellation and no write lock.
+    The coordinator validates the state (rejecting with `E_STATE` during
+    factory execution/recovery or undervoltage), calls
+    `led::enable_test(Id)` for `on` or `led::disable_test(Id)` for `off`,
+    and replies with the result. [P]
+  - `errors`: admitted as a `Read`; the terminal task calls
+    `error_status::snapshot()`, formats the rows, writes the framed response
+    and destroys the move-only list in the same task. [C]
+  - `log`: admitted as a `Read`; the terminal task creates a nonbuffering
+    framing view over its Tty output stream, enables its line checksum
+    tracking, writes the framed `OK` header and the framed
+    `time_ms,level,module,message` column-name row, then calls
+    `log::register_device(view, minimum_level)` and keeps the returned handle
+    in its session. The view formats each live row directly into its pending
+    line, appends the checksum and CRLF in `flush()` and commits the row only
+    when the TX ring can hold the entire framed row; otherwise it drops the
+    whole row, never a partial row, with no queue, staging, retry or blocking,
+    and an in-flight UART segment does not by itself drop it. Ctrl-C
+    terminates the log response with its terminating blank line and releases
+    the command. Both terminals may hold independent log streams; an
+    exclusive command from the other terminal waits until the log ends, while
+    compatible `Read`/`Set` commands may proceed. Factory takeover closes a
+    passive terminal's log with its terminating blank line. Invalid or
+    missing level is `E_ARGUMENT`. [P]
+  - `status`: admitted as a normal-state `Read`; the terminal task gathers the
+    coordinator's published `SystemStatus`/`FaultState` snapshot, the live
+    temperature status from `temperature_control::get_status()`, the CPU/RAM
+    statistics, the live `led::test_enabled(Id)` flags and the live
     `recorder::get_state()` value, formats the complete `key,value` body in
-    the whitelisted output formatter and writes it. There is no record count
-    row. [C]
-  - `version`, `help`: no lock; the executor owns the command metadata,
-    formats the static version rows or help text lines in the issuing
-    terminal task, adds checksums and framing and sends them. [P]
-  - `echo`: no lock; the issuing terminal task calls `Tty::set_echo_enabled` on
-    its own Tty and returns success; the setting applies to its own input echo
-    only. [P]
-  - `reboot`: bypasses the lock. The issuing terminal task asks the
-    coordinator to cancel any active self-test/factory sequence, writes the
-    `OK` header through its Tty output stream, flushes it and waits for
-    `tx_idle()`, then calls `schedule::reboot()`. Normal shutdown
-    retires the coordinator, both terminal tasks and every other task,
-    `fan_control` cuts the channels and `main` runs the destructors; any
-    still-open test stream ends at reset. Staged values are never saved and
-    the normal shutdown takes precedence over the lock. [C]
+    the whitelisted output formatter and writes it. There is no factory
+    field, record count row or status polling loop. [C]
+  - `version`, `help`: admitted as a `Read`; the executor owns the command
+    metadata and formats the static version rows or help text lines in the
+    issuing terminal task, adding checksums and framing before sending. [P]
+  - `echo`: local to the issuing terminal and not queued across terminals; the
+    terminal task calls `Tty::set_echo_enabled` on its own Tty and returns
+    success, and the setting applies to its own raw-byte input echo only. [P]
+  - `reboot`: admitted as an exclusive `Reboot` command. The coordinator
+    rejects it with `E_BUSY` during factory execution or recovery. Otherwise
+    the issuing terminal writes the complete `OK` response including the
+    terminating blank line, flushes it and waits for `tx_idle()`, then sends
+    `RebootRequest`; the coordinator triggers `schedule::reboot()`. There is
+    no cancel or bypass path. Normal shutdown retires the coordinator, both
+    terminal tasks and every other task, `fan_control` cuts the channels and
+    `main` runs the destructors; any still-open stream ends at reset. Staged
+    values are never saved. [C]
 - Logging: the executor logs its system, parameter, self-test, factory and
   command-induced state changes under its `executor` token from the task that
   owns the transition. `fan_control`, `sensors`, `temperature_control` and
@@ -6412,11 +6919,10 @@ Prompt tokens:
   they never call `error_status::set` or `led::set` outside the command paths
   above. [P]
 - Interface note: the `console::Tty`/stream interface is settled in
-  Section 2.3.1 and Section 4; the coordinator-to-terminal request variants
-  and progress event or wakeup shape, the business activation API, and the
-  static FIFO and shared state layouts are settled in the executor module
-  review; the responsibilities, four-task model, console taskless rule, lock
-  rules and command flows above are normative. [O]
+  Section 2.3.1 and Section 4; the shared slot layout, FIFO capacity 2,
+  nullary work ports, `Request` and `Message` variants, session modes and
+  command admission rules above are normative. OI-47 is resolved by this
+  layout. [C]
 
 ---
 
@@ -6429,12 +6935,12 @@ Prompt tokens:
 | `Reset` | Power-on, watchdog reset or software reset (including the CPU fault reset of Section 1.4.1) | Startup assembly completes | EN high-Z, PWM high-Z; fans off |
 | `SafeInit` | `main` starts | Clock, SysTick, scheduler core, GPIO, LEDs and EXTI initialized | Set EN high and PWM low latches; configure outputs; READY off before `led::init()`, then `Blink` |
 | `PowerGate` | `SafeInit` done | Gate period passes | Keep fans off; READY `Blink` (boot gate toggles it through `led::set`); wait; no remaining peripheral init; 600 ms proposed for cold start |
-| `Init` | Gate passes | Remaining peripherals and parameters loaded | Timers, UART, 1-wire, flash init, recorder init and task registration, `executor::init()`; each parameter-owning module self-loads its fields from `recorder::load()` with its own build defaults on an empty pointer, with no executor seeding or `recorder::set`; console command service still disabled; READY `Blink` |
-| `SelfTest` | Tasks started after `Init` | Test passes/warns/fails or aborts | Power-on or recovery sequential fan test started by the `coordinator` task; consoles unavailable until done; READY `Blink` until `TestDone`, then `On`; a console `test fan` keeps READY `On` |
-| `Run` | Self-test done | Undervoltage or reset | Normal control; console available and executor enabled; watchdog enabled; READY `On` |
+| `Init` | Gate passes | Remaining peripherals and parameters loaded | Timers, UART, 1-wire, flash init, recorder init and task registration, `executor::init()`, `watchdog::init()` configuring FWDGT `/32` reload `2499` without starting it; each parameter-owning module self-loads its fields from `recorder::load()` with its own build defaults on an empty pointer, with no executor seeding or `recorder::set`; console command service still disabled; READY `Blink` |
+| `SelfTest` | Tasks started after `Init` | Test passes/warns/fails or aborts | `watchdog::start()` stamps every non-idle worker slot and arms FWDGT with interrupts masked immediately before `schedule::start_tasks()`; power-on or recovery sequential fan test started by the `coordinator` task; consoles unavailable until done; READY `Blink` until `TestDone`, then `On`; a console `test fan` keeps READY `On` |
+| `Run` | Self-test done | Undervoltage or reset | Normal control; console available and executor enabled; watchdog armed and fed by every non-idle worker after waits and flash operations; READY `On` |
 | `Undervoltage` | PA15 low, debounced by the recorder | Release gate passes | Fans forced off by the ISR then held off; temperature output masked with sensor cycle cancelled/abandoned; no new flash writes; LED test blinks cleared; READY `Blink`; FAULT shows other faults |
 | `FaultFull` | Severe fault whose full-speed bit is set | Fault recovery | Non-`NoFg` fans `Full`, while a severe `NoFg` channel stays `Off`; READY `On`; FAULT solid; console available; a severe storage fault with the bit clear stays in `Run` with normal fan command and FAULT solid |
-| `FactoryTest` | `test factory` confirmed from `Run` or `FaultFull` | `reboot` or watchdog reset only | Fans off; temperature output disabled with sensor cycles stopped; undervoltage ignored completely; READY `On`; FAULT `Off` unless summary publishes a failure or format publishes `StorageSevere`; interactive factory sequence driven by `status` polls and the `yes`/`no`/`abort` prompt answers; format executed by the executor; watchdog fed |
+| `FactoryTest` | `test factory` accepted from `Run` or `FaultFull`; atomic takeover on receipt includes confirmation, steps and the exit recovery self-test | Confirm `no`/`abort`/Ctrl-C before change restores the previous state; after summary or execution abort, recovery `TestDone` then `FactoryFinished` returns to normal control | Fans stop before steps or on exit; temperature disabled after `yes` with sensor cycles stopped/abandoned and re-enabled on exit; READY `On`; FAULT `Off` unless a failed step's retained `FactoryTest` entry or `StorageSevere`; interactive prompts over the terminals with no status polling; format and fan factory test executed by the executor; undervoltage ignored completely through recovery; recovery self-test holds both terminals until `TestDone`; watchdog remains armed and fed by bounded timed waits |
 
 `FaultFull` is a convenience view of `Run` with a severe fault whose fixed
 full-speed bit (`error_status::full_speed_enabled`) is set. The system can
@@ -6444,12 +6950,13 @@ still serve consoles and run self-test in this state. `StorageSevere` and
 State notes:
 
 - The `coordinator` task owns the system state machine and runtime fault
-  arbitration; the `fault` task only monitors watchdog check-ins and feeds
-  FWDGT. The `recorder` supervisor reports its gate transitions
+  arbitration; the taskless `watchdog` module supervises every non-idle
+  worker slot's freshness and reloads FWDGT (Section 2.16). The `recorder`
+  supervisor reports its gate transitions
   (`PowerGate`/`Undervoltage`) to the `coordinator`; the PA15 ISR still cuts
   the fans directly, before any state update.
-- Undervoltage can be entered from any normal state; factory mode ignores it
-  completely and never enters this state (Section 2.15). The ISR cuts the fans
+- Undervoltage can be entered from any normal state; factory execution ignores it
+  completely from takeover through recovery and never enters this state (Section 2.15). The ISR cuts the fans
   before the state machine updates; a sub-1 ms low glitch is rejected and the
   prior outputs are restored without entering the state.
 - After undervoltage release, the system returns to `PowerGate`; the 600 ms
@@ -6460,17 +6967,23 @@ State notes:
   automatic `SelfTest`. The temperature task had stopped and abandoned its
   previous sensor cycle; the previous speed, sensor cycle, interrupted test
   and loop history are not restored. [C]
-- `FactoryTest` disables temperature output with `temperature_control::disable()`
-  (sensor cycles stopped and the in-flight cycle abandoned) and suspends
-  normal command arbitration and fan-fault handling; undervoltage is ignored
-  completely. No normal producer resumes while factory mode is active. The
-  executor owns the command lock bookkeeping and prompt-answer validation for
-  console-triggered tests and factory steps (Section 2.19); the coordinator
-  remains the only owner of the system state, test and factory state
-  machines. A failed, passed or canceled factory test after confirmation stays
-  in `FactoryTest` with the fans off until `reboot` or watchdog reset;
-  `no` at the confirmation prompt leaves the prior `Run`/`FaultFull` state
-  unchanged. [P]
+- `FactoryTest` takes over on command receipt and disables temperature output
+  with `temperature_control::disable()` after `yes` (sensor cycles stopped and
+  the in-flight cycle abandoned); it suspends normal command service and
+  fan-fault handling, ignores undervoltage completely through the recovery
+  self-test, and uses the executor's control/passive terminal sessions and
+  prompt validation for factory steps (Section 2.19). The coordinator remains
+  the only owner of the system state, test and factory state machines. Confirm
+  `no`/`abort`/Ctrl-C before any hardware change restores the previous
+  `Run`/`FaultFull` state and terminals without defaults, learned reset,
+  recovery, hardware change or fault. After summary pass/fail or execution
+  abort, the common exit path restores build defaults, clears runtime learned
+  floors to 0/false, applies the runtime copy to both layers, re-enables
+  temperature control and triggers the recovery self-test; both terminals stay
+  held until its `TestDone`, `FactoryFinished` is sent only after that, and
+  failed `FactoryTest` entries remain retained until the next factory entry
+  or reset. The recovery self-test updates only fan faults, not learned floors
+  or the recorder. [P]
 - A watchdog reset always starts at `Reset`.
 
 ### 3.2 Fan channel state
@@ -6557,32 +7070,30 @@ discarding all results.
 | `Settle` | Wait for 1 s change <2% `nominal_rpm`, hold 2 s | Measure |
 | `Measure` | Validate 100-20000 RPM range, start-only-at-100 and thresholds against `nominal_rpm`; emit `FanTested` and commit that fan's result | Next fan |
 | `Restore` | Restore the fan's latest saved command through the bottom layer and reattach speed control; a channel whose result is severe `NoFg` ends `Off` and stays stopped instead | Next fan or done |
-| `Done` | Summarize completed rows; apply committed fan faults and, for a console-triggered test, per-fan `min_pwm[i]`/`min_pwm_learned[i]` updates through the module-owned read-modify-write; post `TestDone` | Idle |
+| `Done` | Summarize completed rows; apply committed fan faults and, for a console-triggered test, per-fan runtime `min_pwm[i]`/`min_pwm_learned[i]` updates only; post `TestDone` (terminal writes the terminating blank line and releases the command; no recorder save) | Idle |
 | `Canceled` | Ctrl-C, overtemperature, severe full-speed non-fan fault or undervoltage; completed rows stay committed; emit the in-progress `Canceled` row; restore latest saved commands and pre-test faults (a severe `NoFg` channel stays `Off`); leave in-progress learned values unchanged; post `TestDone` | Idle |
 
 Single-channel and all-channel tests use the same per-fan states and fault
-rule; a console-triggered test also uses the per-fan control-parameter
-update, while a power-on or recovery test does not update learned values or
-persist anything. An incomplete channel's `min_pwm` and `min_pwm_learned`
-are unchanged; completed console-triggered rows keep their updates. A
+rule; a console-triggered test also updates runtime learned floors, while a
+power-on, recovery or factory test does not update learned values or touch the
+recorder. An incomplete channel's `min_pwm` and `min_pwm_learned` are
+unchanged; completed console-triggered rows keep their runtime updates. A
 completed test with severe `NoFg` ends that channel `Off`; a failed test does
 not restore a re-drivable command to a `NoFg` channel. [P]
 
-A console-triggered test is requested through the executor in the issuing
-terminal task, which holds the write lock, formats and writes the
-`FanTested`/`TestDone` rows through its Tty output stream; the power-on and
-recovery tests are started by the coordinator directly and produce no console
-rows. In both cases the coordinator task starts and sequences the `Tester`.
-Each completed console test row updates learned values through `fan_control`'s
-module-owned recorder read-modify-write and runtime copy update, and the
-issuing terminal command refreshes the temperature runtime copy/shared floor
-with `temperature_control::set_parameters` (Section 2.8.3); there is no
-coordinator reload or second snapshot. At `TestDone` the issuing
-terminal task performs the one parameter-record save when the coordinator
-reports the persistence threshold met; a non-`Saved` result appends the
-synthetic failure row of Section 2.3.5 and does not revert learned values
-(Section 2.13.8). Automatic tests never update learned values, the recorder
-cache or the persisted record. [C]
+A console-triggered test is requested through the executor as an exclusive
+`Test` command; the coordinator starts and sequences the `Tester`, posts
+`TestRow` messages, and the issuing terminal task formats and writes the rows
+and `TestDone` blank line through its Tty output stream. Power-on, recovery
+and factory tests are started by the coordinator directly and produce no
+console rows. Each completed console test row updates runtime learned values
+in `fan_control`, and the coordinator refreshes the temperature runtime
+copy/shared floor via `fan_control::get_parameters()` and
+`temperature_control::set_parameters()` (Section 2.8.3). There is no
+persistence threshold, `recorder::save` or synthetic `save_failed` row;
+completed runtime learned values are lost on reboot or factory exit.
+Automatic and factory tests never update learned values, the recorder cache
+or the persisted record. [C]
 
 ### 3.5 Command arbitration
 
@@ -6615,17 +7126,22 @@ command is selected in this order:
    detection data materializes `Percent` requests as `Full` with status
    `DefaultFull` until the next setter call.
 
-`test factory` is a separate mode, not part of this arbitration. It cannot
-start while a self-test is running. While active, its fan step uses the
-bottom-layer anti-inrush scheduler, temperature output is disabled
+`test factory` is a separate mode, not part of this arbitration. It takes over
+immediately on command receipt and cannot start while a self-test is running.
+After `yes` its fan step uses the bottom-layer anti-inrush scheduler through
+`Tester::test_factory()`, temperature output is disabled
 (`temperature_control::disable()`, with sensor cycles stopped and abandoned),
-normal fan-fault handling is suspended, and undervoltage is ignored
-completely. It yields to Ctrl-C or `abort` only by canceling the sequence
-into `Aborted` while factory mode remains active until reboot or watchdog
-reset; `reboot` or a watchdog reset leaves factory mode. Factory mode ignores
-undervoltage throughout, so no undervoltage abort or recovery exists. The
-severe `FactoryTest` entry has the full-speed bit clear, so its fault state
-never commands fans to `Full`. [P]
+normal fan-fault handling is suspended, and undervoltage is ignored completely
+through the exit recovery self-test. Ctrl-C or `abort` during execution enters
+the common exit path: restore build-default seven parameters, clear runtime
+learned floors, re-enable temperature control and trigger the recovery
+self-test, holding both terminals until its `TestDone` and then returning them
+with `FactoryFinished`. A `confirm` `no`/`abort` returns directly to the
+previous normal state without recovery. Factory execution never yields the
+terminals for `reboot`; it is unavailable until `FactoryFinished`. The severe
+`FactoryTest` entry has the full-speed bit clear, so its fault state never
+commands fans to `Full`; retained entries stay until the next factory entry or
+reset. [P]
 
 If two conditions produce the same fan command, the higher-priority condition
 still determines the LED and recovery behavior. The detached test control on
@@ -6637,34 +7153,37 @@ non-fan severe faults whose full-speed bit is set still win and abort the test.
 
 | State | Actions | Exit |
 | --- | --- | --- |
-| `Idle` | No factory test | `test factory` |
-| `Confirm` | Set `factory_prompt = confirm`; print the question; wait for `yes` or `no` | `no` cancels to `Idle`, `yes` enters `Format`, `abort` cancels to `Idle` |
-| `Format` | Request `recorder::format()` through the executor; record the returned result; no prompt; `Failed` (no usable good-cluster layout or residual valid record) publishes `StorageSevere` and records a failed step; factory mode ignores undervoltage so `BlockedUndervoltage` never occurs | Led or abort |
-| `Led` | Enables the 1 Hz blink test on READY, prompts and waits for `yes` or `no`, then does the same for FAULT; each LED is disabled back to its automatic pattern after its answer | Uart or abort |
-| `Uart` | Print the fixed string on the other console; ask for confirmation on the control console | Fan test or abort |
-| `Fan` | Per-channel EN/PWM/FG sequence | Sensor test or abort |
-| `Sensor` | Coordinator runs one direct cycle with fresh `Mode::Direct` `TemperatureReader` objects on both buses (bypassing filter/status counts) and judges the integer `SensorGroupReading` for both groups: three valid devices per bus; extra-device-only `Warning` (`consensus_warning=false`) passes, consensus `Warning` or `Severe` fails | Summary or abort |
-| `Summary` | Set `factory_result`; pass publishes no `FactoryTest`, failure publishes one severe entry per failed step; fans off; temperature output disabled; reads remain, writes/`test fan`/`test led` rejected | `reboot` or watchdog reset |
-| `Aborted` | `abort` or Ctrl-C (or `reboot`); fans off; temperature disabled; LED test blinks cleared; `factory_result = canceled`; `FactoryTest` entries published; factory mode remains active | `reboot` or watchdog reset; undervoltage never aborts or exits |
+| `Idle` | No factory test | `test factory` takes over on receipt |
+| `Takeover` / `Confirm` | Set factory execution flag and mask UV; issuing terminal control, other passive; cancel passive queued command silently, cancel active `test fan` with its row/blank line, close active `log` blank line, wait running `update`/short commands naturally; wait `passive_ready`; send control complete `OK` frame and `confirm` prompt; no hardware changed | `no`, `abort` or Ctrl-C before change returns directly to `Idle` restoring previous normal state/terminals with no defaults, learned reset, recovery, hardware change or fault; `yes` clears staged, disables temperature, aborts self-test, clears LED tests/blinks, stops fans, clears errors, switches query view to build defaults without setters/recorder, and enters `Format` |
+| `Format` | Post `FactoryFormat{}` to control terminal; it calls `recorder::format()` once and returns `FactoryFormatResult`; `Failed` publishes `StorageSevere` and records failed step, silent ack; `Formatted` leaves recorder empty; UV ignored | `Led` or execution abort to `Exit` |
+| `Led` | 1 Hz/50% test on READY then prompt, disable test after answer; same for FAULT; `no` records failed step | `Uart` or execution abort to `Exit` |
+| `Uart` | Passive terminal prints fixed string three times CRLF and waits TX ring/wire idle; control terminal prompted `uart0`/`uart1` and answered | `Fan` or execution abort to `Exit` |
+| `Fan` | `Tester::test_factory()` runs F1-F5 sequentially: build-default floor, EN on, valid FG up to 10 s, FG-adaptive to 100%, measure, direct 50%, measure, EN off, FG stop check 1 s; rows `FactoryFanTested`, single failure doesn't stop rest, `FactoryTestDone` leaves fans off | `Sensor` or execution abort to `Exit` |
+| `Sensor` | Coordinator runs one direct cycle with fresh `Mode::Direct` `TemperatureReader` objects on both held buses (bypassing filter/status counts/log) and judges integer `SensorGroupReading`: three valid devices per bus; extra-device-only `Warning` (`consensus_warning=false`) passes, consensus `Warning` or `Severe` fails | `Summary` or execution abort to `Exit` |
+| `Summary` | Set summary pass/fail; failed steps each publish retained severe `FactoryTest` device entry (no entry on pass; none active during steps); fans off; temperature disabled; no parameter record write | `Exit` |
+| `Exit` | Restore seven build-default user parameters, clear runtime learned floors to 0/false, apply runtime copy to both layers, re-enable temperature, trigger recovery self-test; recovery counts as factory execution and updates only fan faults; both terminals held, no normal commands/reboot; retained `FactoryTest` entries preserved | Recovery `TestDone` then `FactoryFinished{}` to both terminals returns to `Idle` normal control; failed entries retained until next factory entry or reset |
 
 The format step leaves the recorder empty with its record caches cleared and
 its superblock cache invalidated, and no factory step writes a parameter
 record. A failed format publishes `StorageSevere` and the hardware tests
-continue. Factory steps completely ignore undervoltage: PA15 produces no ISR
-cut, hold, gate, abort, `Undervoltage` entry or format `BlockedUndervoltage`,
-and no undervoltage cleanup or return-to-normal branch exists. Sensor cycles
-are stopped and abandoned at factory entry; the sensor step uses a direct
-one-shot cycle that does not depend on temperature status or `cycle_count` and
-updates no failure counter, error, log, snapshot or count. [P]
+continue. Execution abort/Ctrl-C after `yes` enters `Exit` and publishes one
+severe `FactoryTest` entry per failed step, or one with device `none` when no
+step failed; `confirm` `no` publishes none. Factory execution from takeover
+through the recovery self-test completely ignores undervoltage: PA15 produces
+no ISR cut, hold, gate, abort, `Undervoltage` entry or format
+`BlockedUndervoltage`, and no undervoltage cleanup or return-to-normal branch
+exists. Sensor cycles are stopped and abandoned after `yes`; the sensor step
+uses a direct one-shot cycle that does not depend on temperature status or
+`cycle_count` and updates no failure counter, error, log, snapshot or count.
+[P]
 
 Factory control belongs to the executor: its coordinator task owns the factory
-state and prompt state. The executor's terminal tasks record the control
-console at `test factory`, execute the format call when the coordinator
-requests the format step, carry prompt lines and the fixed UART test string
-between the coordinator and the target terminal tasks, parse the bare tokens
-and validate prompt ownership/state, forward accepted answers to the
-coordinator and format every printed line and response; the console I/O
-module only buffers, echoes and transmits bytes through each Tty. [C]
+phase and prompts; terminal tasks parse bare `yes`/`no`/`abort` and Ctrl-C,
+validate control/passive ownership and active prompt state, forward accepted
+answers, execute the format call on the control terminal when requested, and
+format every prompt, line and response. There is no status polling interface
+for factory state. The console I/O module only buffers, echoes and transmits
+bytes through each Tty. [C]
 
 ---
 
@@ -7777,6 +8296,60 @@ public:
 
 } // namespace clock
 
+namespace watchdog
+{
+
+inline constexpr base::chrono::Milliseconds HEARTBEAT_INTERVAL =
+    base::chrono::Milliseconds(500); ///< Maximum task wait interval and heartbeat period; 500 ms.
+
+/**
+ * @brief Clears the watchdog state and configures FWDGT without starting it.
+ *
+ * @note Boot context once after the startup gate and module initialization,
+ * before start(). Programs prescaler `/32` and reload `2499` and leaves the
+ * counter stopped until start(). Requires option bytes that leave FWDGT in
+ * software-start mode rather than hardware auto-start.
+ */
+void init() noexcept;
+
+/**
+ * @brief Stamps every non-idle worker slot and starts FWDGT with an initial reload.
+ *
+ * @note Boot context once, with interrupts masked, after init(), the startup
+ * gate, module initialization and task registration, and immediately before
+ * schedule::start_tasks(). Writes `0xCCCC` and immediately `0xAAAA`, so the
+ * first interval uses the configured reload.
+ */
+void start() noexcept;
+
+/**
+ * @brief Updates the calling worker's freshness slot and reloads FWDGT when every slot is fresh.
+ *
+ * @note Task context of a monitored task or a callback dispatched in that
+ * task; an ISR, idle or boot context, or an unregistered task is a caller
+ * defect. Before start() it writes no hardware. In Running mode it first
+ * checks every existing slot timestamp, including the caller's previous one,
+ * against the 1 s freshness window measured on the paused SteadyClock, then
+ * permanently latches failure and withholds the reload if any slot is stale;
+ * otherwise it stamps the caller and writes `0xAAAA`. Call after every timed
+ * wait return and immediately after every `flashrom::Writer` erase or write
+ * return, including retries and failures. In PreReboot mode it writes
+ * `0xAAAA` directly, ignoring slots and the failure latch.
+ */
+void feed() noexcept;
+
+/**
+ * @brief One-way enters PreReboot and reloads FWDGT directly.
+ *
+ * @note Called only by main after `schedule::idle_task()` returns with all
+ * tasks retired and interrupts masked. Ignores every slot and the failure
+ * latch and writes `0xAAAA`. No API returns to Running; later feed() calls in
+ * PreReboot are direct hardware reloads until reset.
+ */
+void prereboot() noexcept;
+
+} // namespace watchdog
+
 namespace led
 {
 
@@ -8005,11 +8578,12 @@ enum class TestState : U8
 };
 
 /**
- * @brief Step of the factory test.
+ * @brief Internal phase of the factory sequence.
  */
 enum class FactoryStep : U8
 {
     Idle,
+    Takeover,
     Confirm,
     Format,
     Led,
@@ -8017,7 +8591,7 @@ enum class FactoryStep : U8
     Fan,
     Sensor,
     Summary,
-    Aborted,
+    Exit,
 };
 
 /**
@@ -8482,14 +9056,21 @@ struct DeviceName
 };
 
 /**
- * @brief The persisted tunable parameters.
+ * @brief The tunable parameter record: seven persisted user fields plus the
+ * runtime fan floors.
  *
- * @note One complete shared record in the recorder caches; all persisted
- * fields live here. Each parameter-owning module owns its fields and build
- * defaults and self-loads them from `recorder::load()` in `init()`, using
- * build defaults when the pointer is empty; the recorder supplies no
- * defaults. Serialized field by field to the recorder record
- * (Section 2.13.2); callers never copy a raw structure image to flash.
+ * @note The recorder persists and validates only the seven user fields `name`,
+ * `nominal_rpm`, `max_rpm`, `min_speed_percent`, `target_temp`, `stop_temp`
+ * and `overheat_temp`. The runtime `min_pwm` and `min_pwm_learned` tail lives
+ * in `fan_control` RAM, starts at zero/false at boot, is updated only by
+ * completed console-triggered self-test rows, is cleared on reboot or factory
+ * exit, and is never serialized or validated by the recorder. Each
+ * parameter-owning module owns its fields and build defaults and self-loads
+ * the seven persisted fields from `recorder::load()` in `init()`, using build
+ * defaults when the pointer is empty; the recorder supplies no defaults and
+ * `load()` returns a zero/false runtime tail. Serialized field by field to
+ * the recorder record (Section 2.13.2); callers never copy a raw structure
+ * image to flash.
  */
 struct Parameters
 {
@@ -8501,8 +9082,8 @@ struct Parameters
     S16  target_temp;              ///< 1/16 degC.
     S16  stop_temp;                ///< 1/16 degC.
     S16  overheat_temp;            ///< 1/16 degC.
-    U8   min_pwm[5];               ///< Per-channel learned floor, 0-100 percent.
-    bool min_pwm_learned[5];       ///< Whether that channel's floor is learned.
+    U8   min_pwm[5];               ///< Runtime per-channel learned floor, 0-100 percent.
+    bool min_pwm_learned[5];       ///< Whether that channel's runtime floor is learned.
 };
 
 namespace recorder
@@ -8556,38 +9137,43 @@ void init() noexcept;
  *
  * @note The first access scans and recovers the region, may perform repair
  * writes under the recorder write lock, and returns an empty pointer when no
- * valid record exists; it never returns defaults, a clean empty layout raises
- * no storage fault, and a damaged layout publishes `StorageWarning`. It
- * validates only the superblock layout identifier, record magic, schema
- * version and block CRC; decoded fields are trusted without range, ordering
- * or padding checks. Later calls copy the read `base::SharedPtr` under a
- * short critical section without flash access or allocation. Every returned
- * pointer keeps its snapshot alive for the caller even after a later `set()`;
- * callers that need defaults supply their own module behavior.
+ * valid record exists; it never returns defaults or substitutes defaults, a
+ * clean empty layout raises no storage fault, and a damaged layout publishes
+ * `StorageWarning`. It validates only the superblock layout identifier,
+ * record magic, schema version 2 and block CRC; decoded seven user fields are
+ * trusted without range, ordering or padding checks. The returned record has
+ * a zero/false runtime `min_pwm`/`min_pwm_learned` tail. Later calls copy the
+ * read `base::SharedPtr` under a short critical section without flash access
+ * or allocation. Every returned pointer keeps its snapshot alive for the
+ * caller even after a later `set()`; callers that need defaults supply their
+ * own module behavior.
  *
- * @return Shared immutable record, or an empty pointer when none is valid.
+ * @return Shared immutable record with zero/false runtime tail, or an empty
+ * pointer when none is valid.
  */
 base::SharedPtr<const Parameters> load() noexcept;
 
 /**
- * @brief Replaces the current record in RAM only.
+ * @brief Replaces the current seven-field record in RAM only.
  *
- * @note Never accesses flash and takes no recorder write lock. Validates the
- * complete `Parameters` against the requirements ranges, name rules and
- * cross-field ordering including the learned per-fan fields; an invalid set
- * is a caller defect ending in the abnormal reboot without changing the
- * caches. Copies the complete set into the write cache under a short critical
- * section, allocates and fills a new read record outside the critical section,
- * swaps the read pointer under another short section and releases the old
- * record outside it; no allocation or deallocation runs in a critical section.
- * The caches are the single current recorder image: the read snapshot is both
- * the save candidate and the value later `load()` returns, with no separate
- * last-saved copy. Callers serialize it with `save()` and `format()` through
- * the executor command flow. Makes the state `Ready` from `Empty` when no
- * storage fault is active; leaves `Error` and `Formatting` unchanged.
- * Allocation exhaustion is the `base` allocator defect.
+ * @note Never accesses flash and takes no recorder write lock; persisted
+ * record mutations are serialized by executor command admission (`Update` is
+ * the only persisted-record writer). Validates only the seven persisted user
+ * fields of `Parameters` against the requirements ranges, name rules and
+ * cross-field ordering; the runtime `min_pwm`/`min_pwm_learned` tail is
+ * ignored, neither validated nor used. An invalid set is a caller defect
+ * ending in the abnormal reboot without changing the caches. Copies the seven
+ * fields into the write cache and stores zero/false in the tail under a short
+ * critical section, allocates and fills a new read record outside the
+ * critical section, swaps the read pointer under another short section and
+ * releases the old record outside it; no allocation or deallocation runs in a
+ * critical section. The caches are the single current recorder image: the
+ * read snapshot is both the save candidate and the value later `load()`
+ * returns, with no separate last-saved copy. Makes the state `Ready` from
+ * `Empty` when no storage fault is active; leaves `Error` and `Formatting`
+ * unchanged. Allocation exhaustion is the `base` allocator defect.
  *
- * @param[in] parameters Complete parameter set to cache.
+ * @param[in] parameters Parameter set whose seven persisted fields are cached.
  */
 void set(const Parameters& parameters) noexcept;
 
@@ -8615,16 +9201,18 @@ SaveResult save() noexcept;
 /**
  * @brief Formats the recorder region for the factory test.
  *
- * @note Issuing terminal task context only; the coordinator requests the step
- * and the terminal task forwards the result. Clears both record caches and invalidates the
- * superblock cache immediately once started. Invalidates old superblock
+ * @note Factory format runs in the control terminal task context: the
+ * coordinator posts `FactoryFormat{}`, the control terminal calls `format()`
+ * once and returns `FactoryFormatResult`; `Update`/direct terminal callers
+ * are otherwise rejected during factory execution. Clears both record caches
+ * and invalidates the superblock cache immediately once started. Invalidates old superblock
  * sequences to `0x0000` first, then erases and verifies the layout, writes
  * the current `layout` identifier, computes the cluster skip fields and
  * writes them by bit-clearing word updates. Leaves the recorder empty with no
  * parameter record and no defaults. `Formatted` clears the storage fault and
  * reports `State::Empty`; `Failed` when no usable layout can be established
- * or a residual valid record remains publishes `StorageSevere` even in
- * factory mode and reports `State::Error`. Factory mode ignores undervoltage
+ * or a residual valid record remains publishes `StorageSevere` during
+ * factory execution and reports `State::Error`. Factory execution ignores undervoltage
  * completely, so the factory format call never returns `BlockedUndervoltage`;
  * for a generic non-factory caller, `BlockedUndervoltage` returns unchanged
  * before any format write, or after starting finishes the invalidation phase
@@ -8673,11 +9261,7 @@ struct SystemStatus
     TestKind                      test_kind;
     TestState                     test_state;
     U8                            test_current_fan; ///< 0 = none, else 1-5.
-    FactoryStep                   factory_step;
-    FactoryPrompt                 factory_prompt;
-    FactoryResult                 factory_result;
     bool                          test_active;
-    bool                          factory_mode;
     bool                          staged;
     clock::SteadyClock::TimePoint uptime;
 };
@@ -8728,12 +9312,32 @@ enum class TestDetail : U8
 };
 
 /**
+ * @brief Outcome of one channel in a factory fan test.
+ *
+ * @note Factory fan testing has no normal fan-fault mapping and never updates
+ * learned floors or the recorder.
+ */
+enum class FactoryFanOutcome : U8
+{
+    Pass,          ///< Full-speed RPM and 50% drop and stop all passed.
+    NoFg,          ///< No valid tach feedback appeared within 10 s.
+    OutOfRange,    ///< Stable full-speed RPM outside 100-20000 RPM.
+    UnderSpeed,    ///< Stable full RPM below 70 percent of nominal_rpm.
+    Unstable,      ///< Speed did not stabilize during the full- or half-speed step.
+    NoDrop,        ///< 50 percent duty produced no measurable RPM drop.
+    StillRunning,  ///< FG remained active past the 1 s EN-off stop timeout.
+    Canceled,      ///< Test canceled while this channel was in progress.
+};
+
+/**
  * @brief Events posted by the tester.
  */
 enum class Event : U16
 {
-    FanTested, ///< One fan's result row is ready.
-    TestDone,  ///< All rows are posted and the test has restored the outputs.
+    FanTested,        ///< One normal test result row is ready.
+    TestDone,         ///< A normal test has finished and posted all rows.
+    FactoryFanTested, ///< One factory fan result row is ready.
+    FactoryTestDone,  ///< A factory fan test has finished and left all fans off.
 };
 
 /**
@@ -8761,6 +9365,32 @@ using FanTestedCallback =
  * or committed; `busy()` is false once it is posted.
  */
 using TestDoneCallback = base::EventCallback<>;
+
+/**
+ * @brief Called when one factory fan test step commits a result.
+ *
+ * @note Runs in the consuming task's dispatch context with the watcher lock
+ * released; must not block (Section 1.3.1). A canceled in-progress channel
+ * reports zero for measurements not obtained, and untested channels emit no
+ * row at all.
+ *
+ * @param[in] fan Fan number, 1 to 5.
+ * @param[in] outcome Outcome class of the fan.
+ * @param[in] full_rpm Stable full-speed RPM, or 0 when not measured.
+ * @param[in] half_rpm Stable 50 percent RPM, or 0 when not measured.
+ */
+using FactoryFanTestedCallback =
+    base::EventCallback<U8, FactoryFanOutcome, U16, U16>;
+
+/**
+ * @brief Called when the whole factory fan test sequence has finished.
+ *
+ * @note Runs in the consuming task's dispatch context with the watcher lock
+ * released; must not block (Section 1.3.1). Posted after the last
+ * `FactoryFanTested` or after a cancel with no further rows; all fans are
+ * left off and `busy()` is false once it is posted.
+ */
+using FactoryTestDoneCallback = base::EventCallback<>;
 
 /**
  * @brief Per-channel outcome of a global setter call.
@@ -8840,10 +9470,36 @@ public:
     bool test_all() noexcept;
 
     /**
+     * @brief Starts an asynchronous factory test of all five fans.
+     *
+     * @note Shares `busy()` and `cancel()` with `test_one` and `test_all`.
+     * Runs channels F1 to F5 sequentially. Each channel sets PWM to the
+     * build-default starting floor while EN is off, enables EN, waits up to
+     * 10 s for valid FG (`NoFg`), runs the FG-adaptive bottom-layer scheduler
+     * to 100 percent and measures stable full RPM, steps directly to 50
+     * percent and measures stable half RPM, then disables EN and waits up to
+     * 1 s for FG to stop (`StillRunning`). Pass requires full RPM in
+     * 100-20000 RPM and at least 70 percent of build-default `nominal_rpm`,
+     * a measurable RPM drop at 50 percent, and no FG after stop; stability
+     * and drop thresholds are bench-tuned [P]. A channel failure does not
+     * stop the remaining channels. Cancel emits `Canceled` only for the
+     * in-progress channel and no rows for untested channels. Completion
+     * posts `FactoryFanTested` rows and then `FactoryTestDone`, leaves all
+     * fans off, and performs no normal restore, learning or fault
+     * publication.
+     *
+     * @return False when a test is already active.
+     */
+    bool test_factory() noexcept;
+
+    /**
      * @brief Requests cancellation of the active test.
      *
-     * @note The fan in progress reports a `Canceled` row with `rpm` 0, the
-     * saved commands are restored (Section 2.8.4), and `TestDone` follows.
+     * @note Applies to normal and factory fan tests. The fan in progress
+     * reports `Canceled` with rpm 0 (or the factory outcome row) and untested
+     * channels emit no row; the normal test restores its saved command
+     * (Section 2.8.4) and a factory test leaves all fans off, then the
+     * matching completion event follows.
      *
      * @return False when no test is active or cancellation is already pending.
      */
@@ -8852,27 +9508,43 @@ public:
     /**
      * @brief Reports whether a test sequence is active.
      *
-     * @return True from an accepted `test_one`/`test_all` until `TestDone` is
-     * posted.
+     * @return True from an accepted `test_one`/`test_all`/`test_factory`
+     * until its completion event is posted.
      */
     bool busy() const noexcept;
 };
 
 /**
- * @brief Replaces the parameter values used by the fan layer.
+ * @brief Replaces the runtime parameter copy used by the fan layer.
  *
- * @note Terminal-command update path only: called after a successful `update`,
- * never at boot or by factory mode. A console-triggered learned self-test row
- * updates the module's copy in place before its terminal path refreshes the
- * temperature layer; the fan layer need not be called again for that row. The
- * complete copy is replaced atomically under a short critical section and
- * takes effect on the next fan task step.
+ * @note Called by the coordinator after a successful `update`, preserving the
+ * runtime learned tail carried in `parameters`, and on factory exit with
+ * build-default user fields and zero/unlearned floors. Never called at boot:
+ * `init()` self-loads the seven persisted fields from `recorder::load()` and
+ * initializes the runtime tail to zero/false. The complete copy is replaced
+ * atomically under a short critical section and takes effect on the next fan
+ * task step. A console-triggered learned self-test row updates the fan
+ * layer's own runtime copy in place before the coordinator snapshots it for
+ * the temperature layer; `set_parameters` is not called for that row.
  *
- * @param[in] parameters Validated shared parameter record; the fan layer uses
- * `nominal_rpm`, `max_rpm`, and the per-channel `min_pwm` and
+ * @param[in] parameters Runtime parameter copy; the fan layer uses
+ * `nominal_rpm`, `max_rpm`, and the RAM-only per-channel `min_pwm` and
  * `min_pwm_learned`.
  */
 void set_parameters(const Parameters& parameters) noexcept;
+
+/**
+ * @brief Returns the current runtime parameter copy.
+ *
+ * @note Task context only. The coordinator uses this snapshot after a
+ * completed `test fan` row to refresh `temperature_control::set_parameters`
+ * with the new runtime floor without touching the recorder. The returned
+ * copy includes the seven persisted user fields and the RAM-only
+ * `min_pwm`/`min_pwm_learned` tail.
+ *
+ * @return Consistent runtime parameter copy.
+ */
+Parameters get_parameters() noexcept;
 
 /**
  * @brief Enters the undervoltage hold and turns all fans off.
@@ -8962,6 +9634,15 @@ template <>
 struct base::EventCallbackRegister<fan_control::Event::FanTested>
 {
     using type = fan_control::FanTestedCallback; ///< Fan result callback.
+};
+
+/**
+ * @brief Maps `fan_control::Event::FactoryFanTested` to its callback type.
+ */
+template <>
+struct base::EventCallbackRegister<fan_control::Event::FactoryFanTested>
+{
+    using type = fan_control::FactoryFanTestedCallback; ///< Factory row callback.
 };
 ```
 
@@ -9202,15 +9883,16 @@ Interfaces:
 - `fan_control::set_stop()`, `set_speed(percent)` and `set_full()` are the
   only normal command inputs; each updates all five stored commands and
   returns the per-channel effective commands and setting statuses.
-  `fan_control::set_parameters(parameters)` is the terminal-command update
-  path only, called after a successful `update`, never at boot or by factory
-  mode; the module self-loads its fields in `init()`. A console-triggered
-  learned self-test row updates its runtime copy in place through the
-  module-owned recorder read-modify-write, and the issuing terminal command
-  refreshes the temperature copy with `temperature_control::set_parameters`;
-  automatic tests never learn or persist. The fan task handles every channel
-  loop, the bottom-layer anti-inrush staircase and the output state machine
-  (Section 2.7).
+  `fan_control::set_parameters(parameters)` is called by the coordinator after
+  a successful `update` with the preserved runtime learned tail and on factory
+  exit with build-default seven user fields and zero/unlearned floors, never
+  at boot or on factory entry; the module self-loads its fields in `init()`.
+  A console-triggered learned self-test row updates its runtime copy in place,
+  and the coordinator snapshots `fan_control::get_parameters()` to refresh the
+  temperature copy with `temperature_control::set_parameters()`; automatic
+  and factory tests never learn, save or touch the recorder. The fan task
+  handles every channel loop, the bottom-layer anti-inrush staircase and the
+  output state machine (Section 2.7).
 - `base::SharedPtr<fan_control::Tester> fan_control::get_tester()` returns a
   copy of the module-private interface pointer created in `init`. The
   `coordinator` task obtains it when its task begins and keeps the copy for
@@ -9238,29 +9920,33 @@ Interfaces:
   without touching flash; the first `load`, `save` or `format` access loads
   and recovers the superblock and record caches. `load` returns a
   `base::SharedPtr<const Parameters>` snapshot, or null when there is no
-  usable current record; it never supplies defaults. `set` copies the
-  complete parameter set into the write cache and a fresh immutable read
-  cache without touching flash. `save` persists the current immutable
-  snapshot as one record, allocates and writes a fresh block, verifies the
-  read-back, clears a storage fault on success and publishes
-  `StorageWarning` on failure; it never mutates, reverts or deduplicates the
-  caches. `format` invalidates old superblock sequences, erases the region,
-  writes the superblocks with the current layout identifier, computes the
-  per-cluster skip chain and fails severely when no usable layout can be
-  established or a residual record remains accessible; it clears the record
-  caches and invalidates the superblock cache immediately once started. The superblock cache also invalidates immediately when a new
-  block or cluster is activated. `executor` and `fan_control` call `load` and
-  `set`; `save` and `format` are called only by the issuing terminal task
-  within the executor. Every parameter-owning module self-loads its fields
-  from `load()` in `init()` with its own build defaults when the pointer is
-  empty; no executor or coordinator boot seeding or `recorder::set` runs. The
-  coordinator's parameter manager reads `load()` for console status and
-  staging and uses build defaults on null. On a successful `update` the
-  coordinator applies the candidate through both terminal-command setters
+  usable current record; it never supplies defaults. `set` caches only the
+  seven persisted user fields, stores a zero/false runtime tail and allocates a
+  fresh immutable read cache without touching flash. `save` persists the
+  current immutable seven-field snapshot as one record, allocates and writes a
+  fresh block, verifies the read-back, clears a storage fault on success and
+  publishes `StorageWarning` on failure; it never mutates, reverts or
+  deduplicates the caches. `format` invalidates old superblock sequences,
+  erases the region, writes the superblocks with the current layout identifier,
+  computes the per-cluster skip chain and fails severely when no usable layout
+  can be established or a residual record remains accessible; it clears the
+  record caches and invalidates the superblock cache immediately once started.
+  The superblock cache also invalidates immediately when a new
+  block or cluster is activated. The executor and parameter-owning modules
+  call `load`; `set` is used by the coordinator's update preparation;
+  `save` and `format` are called from terminal task context within the
+  executor, with factory `format` on the control terminal. Every
+  parameter-owning module self-loads its fields from `load()` in `init()` with
+  its own build defaults when the pointer is empty; no executor or coordinator
+  boot seeding or `recorder::set` runs. The coordinator's parameter manager
+  reads `load()` for console status and staging and uses build defaults on
+  null. On a successful `update` the coordinator applies the runtime copy with
+  preserved learned floors through both setters
   `fan_control::set_parameters` and `temperature_control::set_parameters`;
-  factory entry calls neither setter and no `recorder::set`. `get_state()`
-  reports the live state without flash access or allocation; there is no
-  record count and no `is_busy`.
+  factory entry calls neither setter and no `recorder::set`, while factory
+  exit restores seven build defaults with zero/unlearned floors and calls both
+  setters. `get_state()` reports the live state without flash access or
+  allocation; there is no record count and no `is_busy`.
 - `uart::init()` configures both USARTs and DMA channels without enabling
   either port; `uart::usart0()` and `uart::usart1()` return weak-handle
   `SharedPtr<uart::Port>` copies. `Port(which, rx_ring)` enables the port and
@@ -9280,16 +9966,20 @@ Interfaces:
   `TemperatureStatus` snapshot copied under a short priority-2 `BASEPRI`
   critical section; the snapshot carries both `SensorGroupReading` values
   with `consensus_warning`, `cycle_count`, the overheat latch and `enabled`.
-  The executor polls `get_status()` on demand to aggregate `SystemStatus` and
-  `FaultState`, drive self-test abort checks and factory display; it never
-  publishes sensor or overtemperature entries on another module's behalf
-  (Section 2.9). `temperature_control` publishes and clears its own
-  `Overtemperature` entry at the latch transition and logs its overheat-latch
-  transitions and one `debug` row per enabled 5 s evaluation under its own
-  token; `sensors` owns its group entries and logs. `set_parameters()` is the
-  terminal-command update path only and takes effect on the next 5 s
-  evaluation without resetting PID history or adapted gains. `enable()` starts
-  a fresh `Off` loop and fresh sensor cycle and clears the overheat latch;
+  The executor reads `get_status()` on demand when producing `status` output
+  and examining fault/self-test decisions; it does not poll it and has no
+  factory display polling. It never publishes sensor or overtemperature
+  entries on another module's behalf (Section 2.9). `temperature_control`
+  publishes and clears its own `Overtemperature` entry at the latch transition
+  and logs its overheat-latch transitions and one `debug` row per enabled 5 s
+  evaluation under its own token; `sensors` owns its group entries and logs.
+  `set_parameters()` is called by the coordinator after a successful `update`
+  with preserved runtime learned floors, after each completed console
+  `test fan` row refresh, and on factory exit with build defaults; it takes
+  effect on the next 5 s evaluation without resetting PID history or adapted
+  gains. `enable()` starts a fresh `Off` loop and fresh sensor cycle at
+  startup, after undervoltage recovery and at factory exit, and clears the
+  overheat latch;
   until the first completed post-enable usable readings from both groups each
   evaluation selects `Full` without overheat latch or sensor fault.
   `disable()` is nonblocking, atomically masks output, clears the overheat
@@ -9360,8 +10050,11 @@ Interfaces:
 - `schedule::init()` registers the tick entry and makes the boot context the
   idle task. Every module that owns a worker task registers it in its `init`
   through the scheduler's registration call (Section 1.5); a registration
-  only records entry, priority and stack size. `schedule::start_tasks()`,
-  called by `main` with interrupts masked as the last boot step, paints the
+  only records entry, priority and stack size. `schedule` also exposes the
+  current task identity and registered-task set to `watchdog` so it can map
+  one freshness slot to each non-idle worker and ignore `idle`.
+  `schedule::start_tasks()`, called by `main` after `watchdog::start()` and
+  with interrupts still masked as the last boot step, paints the
   stacks, marks the registered tasks ready and pends the first switch; the
   caller unmasks, and the pending PendSV performs the hand-over before the
   boot context reaches `schedule::idle_task()`, the idle loop: WFI only.
@@ -9369,12 +10062,30 @@ Interfaces:
   reboot (Sections 1.7 and 2.3.3). It sets the shutdown state, posts the
   scheduler-owned exit service `IWatched`, wakes every sleeper with an
   immediate expiry and returns to its caller, which exits like every other
-  task at its next wait or loop check. As each task returns from its entry
-  the scheduler retires it; a provider retires only after its interface
-  objects have been destroyed and its `Released` event has woken it
-  (Section 1.5). When the last registered task has been retired, the idle
-  loop masks interrupts and returns from `schedule::idle_task()`, and
-  `main` runs the destructors and the terminal `platform::reboot()`.
+  task at its next wait or loop check. As each task returns from its entry,
+  it calls one final normal `watchdog::feed()` while its task identity is
+  still valid and the scheduler retires it; a provider retires only after
+  its interface objects have been destroyed and its `Released` event has
+  woken it (Section 1.5). When the last registered task has been retired, the
+  idle loop masks interrupts and returns from `schedule::idle_task()`, and
+  `main` calls `watchdog::prereboot()`, runs the destructors, calls
+  `watchdog::feed()` once immediately before the terminal
+  `platform::reboot()`.
+- `watchdog::init()`, `start()`, `feed()`, `prereboot()` and
+  `HEARTBEAT_INTERVAL` are the whole interface (Section 2.16). The module is
+  taskless and owns FWDGT without a task or stack. `init()` configures `/32`
+  and reload `2499` without starting; `start()` runs with interrupts masked
+  immediately before `schedule::start_tasks()`, stamps all eight non-idle
+  worker slots and writes `0xCCCC` then `0xAAAA`; `feed()` takes no task
+  argument, checks all existing slots against the 1 s paused-`SteadyClock`
+  freshness window under a short priority-2 `BASEPRI` section, refreshes the
+  caller and writes `0xAAAA` only while all slots are fresh, and
+  permanently withholds reloads after any stale slot is seen; `prereboot()`
+  is the one-way shutdown entry that ignores slots and latch and directly
+  reloads FWDGT, and `feed()` in that state does the same until reset.
+  `HEARTBEAT_INTERVAL` is the 500 ms maximum timed-wait period every
+  monitored task uses before feeding. `watchdog` has no log token and no
+  error-status entry; reset cause reports a timeout as `watchdog`.
 - `schedule::cpu_usage_permille()` returns the last completed 1 s statistic
   (Section 1.3.3), in per-mille of busy ticks. `base::ram_stats()` recomputes
   a `RamStats` from the linker symbols, the heap wrapper and the stack ranges
@@ -9400,7 +10111,8 @@ Interfaces:
   power-on configuration and resets through `AIRCR.SYSRESETREQ` (interrupts
   are already masked by the idle loop). It needs no pin map and touches no
   driver, allocator or scheduler state. Only `main` calls it, after the
-  scheduler shutdown has retired every task and the destructors have run
+  scheduler shutdown has retired every task, `watchdog::prereboot()` and the
+  destructors have run and the final `watchdog::feed()` has reloaded FWDGT
   (Sections 1.7 and 2.3.3). Boot reports it as `software`.
 - `[[noreturn]] platform::reboot_abnormal(U32 cfsr, U32 hfsr,
   U32 stacked_pc)` is the abnormal reboot: register-only, usable from
@@ -9413,15 +10125,20 @@ Interfaces:
   (Section 1.4.1).
 - `platform::reset_info()` returns the startup `ResetInfo` once; the
   coordinator publishes its cause in `status`. A `ResetCause::Fault` carries
-  the retained `CFSR`, `HFSR` and stacked PC (Section 1.4.1).
+  the retained `CFSR`, `HFSR` and stacked PC (Section 1.4.1); an FWDGT
+  timeout reports `ResetCause::Watchdog`, decoded from `RCU_RSTSCK`
+  (Section 2.16).
 - `extern "C" [[noreturn]] void platform::start()` is the power-on entry. No
   module calls it: the reset vector points at it by name, and its body is the
   startup assembly `source/platform/start.S`. It hands `main` the idle stack,
   with MSP left as the interrupt stack, and never returns; `main`, in the root
-  `source/main.cpp`, runs the orchestration of Section 1.7, becomes the idle
-  task at `schedule::init()` and ends in `schedule::idle_task()`. Only a
-  normal shutdown returns `main` from the idle loop; it then runs the global
-  destructors and the terminal `platform::reboot()`.
+  `source/main.cpp`, runs the orchestration of Section 1.7, calls
+  `watchdog::start()` immediately before `schedule::start_tasks()`, becomes
+  the idle task at `schedule::init()` and ends in
+  `schedule::idle_task()`. Only a normal shutdown returns `main` from the
+  idle loop; it then calls `watchdog::prereboot()`, runs the global
+  destructors, performs the final `watchdog::feed()` and the terminal
+  `platform::reboot()`.
 - `log::init()` reserves the fixed message `base::LinearBuffer` once at
   startup; `log::write(LogLevel, base::StringView, base::StringView)`,
   `log::writef(...)`, `log::register_device(base::OutputStream&,
@@ -9449,7 +10166,7 @@ Interfaces:
   enabled and releases it on `disable_test`; the executor reads
   `led::test_enabled()` live for `led_ready_test` and `led_fault_test` in the
   issuing terminal task and its formatter renders the tokens; they are not
-  fields of the `SystemStatus` snapshot. `test led` and factory mode drive each LED
+  fields of the `SystemStatus` snapshot. `test led` and factory LED tests drive each LED
   test through the same `enable_test`/`disable_test` calls.
 - `error_status::set` and `error_status::clear` take
   `error_status::ErrorType` and `error_status::ErrorDevice`;
@@ -9490,36 +10207,41 @@ Interfaces:
   per-LED test blinks and LED tests. The list is volatile and outside the
   `SystemStatus` snapshot; it holds no history and exposes no public
   `ErrorEntry`, `ErrorLevel` or renderer.
-- `executor::init()` clears the shared state and registers four tasks:
-  `fault` at priority 1 (watchdog monitor and feed), `coordinator` at
-  priority 7 (system and business flows), and `terminal0`/`terminal1` at
-  priority 8; the executor owns the task stacks and no heap beyond transient
-  command snapshots (Section 2.19). The coordinator owns the system, test,
-  factory and parameter-manager state machines, status and `error_status`
-  publication, watchdog check-ins, the `Tester` copy and the two
-  `one_wire::Bus` copies for the factory sensor step; it polls
-  `temperature_control::get_status()` on demand with no status source or
-  callback, and never writes UART registers or formats console output. Each terminal task
-  constructs and owns its `console::Tty` over `uart::Port`; `console` owns no
-  task and only supplies the taskless Tty/stream objects. The terminal tasks
-  own line assembly, echo control, parsing, checksum validation, semantic
-  execution, response, prompt and log-row formatting, framing and CRC, and the
-  command-flow bookkeeping; they use the Tty input/output streams,
-  `recorder::save`/`format`, `temperature_control::set_parameters` for
-  learned-row refresh, `fan_control::set_parameters` on the saved-update
-  path, `error_status::snapshot`, `log::register_device`,
-  `led::enable_test`/`disable_test`, `schedule::reboot`, `version`/`help` and
-  the scheduler/base statistics getters. The coordinator and terminal tasks
-  communicate through bounded executor-internal requests and progress events:
-  a request or event wakes the target task through its watcher, and shared
-  state transitions use short scheduler critical sections that never block,
-  allocate or call a service. `test fan` appends the synthetic
-  `0,severe,save_failed,0,0` final row when its one end-of-test save fails or
-  is blocked; `status` reads `recorder_state` live from
-  `recorder::get_state()` and carries no record count. The Tty/stream API and
-  port segment ownership are settled in Sections 2.3.1 and 4; the
-  coordinator-to-terminal request variants, progress event shape and static
-  queue layout remain to be settled in the executor module review (OI-47).
+- `executor::init()` clears the shared state and registers three tasks:
+  `coordinator` at priority 7 (system and business flows), and
+  `terminal0`/`terminal1` at priority 8; the executor owns the task stacks
+  and no heap beyond transient command snapshots (Section 2.19). The
+  taskless `watchdog` owns FWDGT, one freshness slot per non-idle worker
+  task and the failure latch, with no task or stack (Section 2.16). The
+  coordinator owns the system, test, factory and parameter-manager state
+  machines, command admission and shared slots/FIFO, status and
+  `error_status` publication, the `Tester` copy and the two `one_wire::Bus`
+  copies for the factory sensor step; it reads
+  `temperature_control::get_status()` on demand with no status source,
+  callback or polling, and never writes UART registers or formats console
+  output. Each terminal task constructs and owns its `console::Tty` over
+  `uart::Port`; `console` owns no task and only supplies the taskless
+  Tty/stream objects. The terminal tasks own line assembly with the 96-byte
+  limit, echo control, parsing, checksum validation, local `Read` output,
+  response/prompt/log-row formatting, framing and CRC, and the command
+  bookkeeping; they use the Tty input/output streams, `recorder::save`/
+  `format` (factory format once for the control terminal),
+  `error_status::snapshot`, `log::register_device`, `schedule::reboot`,
+  `version`/`help`
+  and the scheduler/base statistics getters. The coordinator applies
+  `fan_control::set_parameters`, `temperature_control::set_parameters`,
+  `fan_control::get_parameters`, `led::enable_test`/`disable_test` and
+  recorder prepare/commit through its typed requests. The coordinator and
+  terminal tasks communicate through the nullary work ports
+  `CoordinatorPort::Event::Work` and `TerminalPort::Event::Work` with
+  payloads in the fixed per-terminal `Request`/`Message` slots; shared state
+  transitions use short scheduler critical sections that never block,
+  allocate or call a service. `test fan` writes only runtime learned floors
+  and has no save, `save_failed` row or persistence threshold; `status` reads
+  `recorder_state` live from `recorder::get_state()` with no record count and
+  no factory fields. The Tty/stream API, shared slot layout, FIFO capacity 2,
+  request/message variants and session modes are settled in Sections 2.3.1
+  and 2.19; OI-47 is resolved.
 
 ---
 
@@ -9528,8 +10250,8 @@ Interfaces:
 | Resource / timing | Value | Status |
 | --- | --- | --- |
 | Core clock | 84 MHz | C |
-| Arithmetic | Integer and Q16 fixed point outside the `temperature` task and the executor's output-formatting sources; the whitelisted sources of the `temperature` task (sensor reading and filter, temperature algorithm) and the whitelisted executor output-formatting sources (run in `terminal0`/`terminal1`) use single-precision hardware floating point under a hard-float ABI with lazy stacking; the executor parser/command/lock/relay sources, the `console` module, the `executor` module and all other code are integer-only; no `F64` anywhere | C |
-| Executor state | `fault` priority 1, `coordinator` priority 7 and two terminal tasks `terminal0`/`terminal1` priority 8, each with its own stack counted in the stack budget; no heap allocation beyond the transient `ErrorList` and command snapshots counted elsewhere; per-terminal parser, line assembly, echo switch, log framing view and handle, and open-response bookkeeping; the Tty owns the port, rings and wire buffers; shared module-static lock/FIFO, active-command, factory control-console, startup-enable, request/event and coordinator business state guarded by short scheduler critical sections; `executor` is the system log token | P |
+| Arithmetic | Integer and Q16 fixed point outside the `temperature` task and the executor's output-formatting sources; the whitelisted sources of the `temperature` task (sensor reading and filter, temperature algorithm) and the whitelisted executor output-formatting sources (run in `terminal0`/`terminal1`) use single-precision hardware floating point under a hard-float ABI with lazy stacking; the executor parser/command/request-slot sources, the coordinator and terminal business sources, the taskless `watchdog` and `console` modules and all other code are integer-only; no `F64` anywhere | C |
+| Executor state | `coordinator` priority 7 and two terminal tasks `terminal0`/`terminal1` priority 8, each with its own stack counted in the stack budget; no heap allocation beyond the transient `ErrorList` and command snapshots counted elsewhere; per-terminal parser, line assembly, echo switch, log framing view and handle, open-response bookkeeping and `TerminalShared` slots (session mode, active/queued kind, request/message variants and pending flags, passive-ready, sequence); the Tty owns the port, rings and wire buffers; shared module-static admission state with FIFO capacity 2, active command classes, factory control terminal/phase, startup-enable flag and coordinator business state guarded by short scheduler critical sections; `executor` is the system log token | P |
 | PWM period | 40 us (25 kHz) | C |
 | FG edge time base | TIMER14 free-running at 1 MHz, 1 us per count | C |
 | F4 count resolution | 30 RPM at the 1 s window, one pulse of quantization | C |
@@ -9563,10 +10285,10 @@ Interfaces:
 | Factory UART output | fixed string on the other console; bench-dependent manual confirmation | P |
 | Factory per-fan EN/PWM/FG | up to 10 s at 100%, 5 s at 50%, 1 s stop check | P |
 | Factory recorder format | 16 pages, about 5 s | P |
-| Factory total | bench-dependent; about 2 min plus the UART confirmation and host polling | P |
+| Factory total | bench-dependent; about 2 min plus the UART step and operator prompts | P |
 | CPU fault reaction | `BKPT` halt with a debugger attached; immediate `SYSRESETREQ` reset otherwise; no task involvement | C |
-| Watchdog | estimated during implementation | O |
-| Recorder region | initial estimate: last 16 KB (16 clusters, 64 B blocks, 48 B records); introduced by CMake `configure_file` and derived at compile time, recalculated later from actual flash usage | P |
+| Watchdog | Taskless `watchdog` with 8 non-idle worker slots (one per monitored task, no own stack or task); `/32` prescaler and reload `2499`, nominal 2.0 s, actual about 1.33-4.0 s over 20-60 kHz `IRC40K`; 1 s freshness window on paused `SteadyClock`; 500 ms maximum task wait and `HEARTBEAT_INTERVAL`; 322 ms single FMC operation plus 500 ms wait is about 822 ms, roughly 0.5 s margin inside the shortest timeout; recorder feeds after every `flashrom::Writer` operation including retries and failures; one-way PreReboot direct reload ignores slots and latch; debugger halt freezes FWDGT through `DBG_CTL0.FWDGT_HOLD` | C |
+| Recorder region | initial estimate: last 16 KB (16 clusters, 64 B blocks, 38 B schema-2 records with 22 B padding and CRC at 60-63); introduced by CMake `configure_file` and derived at compile time, recalculated later from actual flash usage | P |
 | Log state | device registration table, 32-bit sequence counter and fixed workspace holding one 512 B message `base::LinearBuffer` allocated once by `log::init()`, 512 B of heap plus under 100 B of static state; rows format directly into registered nonblocking output streams with no row buffer, ring, cache, per-call allocation or per-call stack row buffer; a console log framing view admits a row only when the TX ring holds the complete framed row regardless of an in-flight UART segment and otherwise drops the whole row with no partial output or retry; one `debug` decision row per enabled 5 s temperature evaluation and one per fan channel per 100 ms loop decision; volatile; follows the RAM budget | P |
 | Error status list | One heap node (type, device, previous, next; 12 B node payload plus the `base` allocator block) per active condition and a 12 B static `base::LinkedList` header (head, tail, count): no static entry array; ownership bounds active entries to 10 normal and 11 factory-failure entries; a non-empty `errors` snapshot allocates one move-only `error_status::ErrorList` row array sized to the active count (32 B per row, 352 B for 11 rows), held only while the response is formatted; list allocation and release run outside critical sections; volatile; node, header and heap budgets follow the RAM budget | P |
 | UART port and Tty buffers | Per live console: `uart::Port` 32 B DMA staging window, `console::Tty` 256 B RX `base::RingBuffer` and provisional 1152 B line-buffered TX `base::RingBuffer`, 1,440 B per console, 2,880 B for both, allocated with the port/Tty and freed with them; no separate wire line buffer or raw log staging buffer | P |
@@ -9586,19 +10308,19 @@ dynamic allocation is allowed in the control path.
 
 | ID | Issue | Proposed resolution | Needed |
 | --- | --- | --- | --- |
-| OI-01 | Recorder geometry: cluster/block/record sizes and region | Start from the CMake `configure_file` estimate (1 KB clusters, 64 B blocks, 48 B records, last 16 KB); all cluster count, offsets, slots, alignment and range checks are derived at compile time, and the estimate is recalculated from actual flash usage after the first map | Before first build |
+| OI-01 | Recorder geometry: cluster/block/record sizes and region | Start from the CMake `configure_file` estimate (1 KB clusters, 64 B blocks, 38 B schema-2 records with 22 B padding and CRC at offsets 60-63, last 16 KB, 240 slots); all cluster count, offsets, slots, alignment and range checks are derived at compile time, and the estimate is recalculated from actual flash usage after the first map | Before first build |
 | OI-07 | First-build RPM values | 10/27/35 degC accepted; `nominal_rpm` comes from the fan nameplate; `max_rpm` defaults to `nominal_rpm`; both ranges are 500-20000 RPM | Confirm the nameplate RPM for the build |
 | OI-13 | Self-test tolerances and ramp tune | Full-speed RPM must be within 100-20000 inclusive; 90% to <95% early aging, 70% to <90% replace, <70% severe, start only at 100% severe `replace`; 30 s no-stability limit; search start at 5% or `max(5, min_pwm[i] - 10)` using that channel's learned value; back-off and runtime FG-adaptive response parameters need bench data | Bench tuning |
 | OI-14 | Adaptive loop gains and acceptance | 5 s nominal evaluation while enabled for protection and the velocity-form PID; fixed +/-0.5 degC deadband, ENV aggressiveness before `du_max`, conditional anti-windup and gain adaptation (120 s sign-change window, 300 s steady-error window, gains 0.25x-4x); the steady-state acceptance metric is requirements Section 4.2 | Tune base gains, `du_max`, adaptation response and settling time |
 | OI-15 | ENV aggressiveness formula | `clamp(1 + max(0, T_env - target)/10, 1, 2)` | Bench tuning |
 | OI-16 | Runtime under-speed window | 2% of `max_rpm` peak-to-peak over 10 s, no fixed timeout; warning <95% of target, severe <70% of target (`Full` uses `nominal_rpm`); with `max_rpm` up to 20000 the absolute window reaches 400 RPM, so a low target may need a tighter or target-relative window; consider a long safety cap if a fan never stabilizes | Bench tuning |
-| OI-17 | Watchdog timeout and feed policy | Estimate during implementation; `fault` task with check-ins | Implementation estimate |
+| OI-17 | Watchdog timeout and feed policy | Settled in Section 2.16: taskless `watchdog`, one freshness slot per non-idle worker, 1 s paused-clock window, 500 ms wait cap, feed after every wait and after every `flashrom::Writer` operation, permanent Running latch, one-way PreReboot direct reload ignoring slots and latch, no watchdog log token | Settled; board verification is OI-50 |
 | OI-19 | Stack sizes and heap budget | Measure from map, `ram_stack_peak` and stack usage, including the FP lazy-stacking margin for the `temperature` task and both terminal tasks; CMake substitutes the values into the generated linker script | After first build |
 | OI-21 | Low-voltage response target | 1 ms from PA15 edge to EN high with the flash idle, and at the end of the running FMC operation (322 ms worst case) during a flash erase or program; a low shorter than 1 ms is rejected and `fan_control::reapply_outputs()` restores the pre-edge logical EN/PWM without UV state, hold, abort or LED changes; confirm the F4 100-counts-per-100-ms sample bound and reference reset across a freeze and confirm that TIMER14 keeps counting while the core is frozen, which the FG discard rule of Section 2.6 requires | Verify on board |
 | OI-22 | AFC1524DG current rating | Verify the current rating on the actual fan label/datasheet | Hardware check |
 | OI-30 | Cold power-on gate | 600 ms is proposed at power-on; confirm whether a cold start should use the same gate or a shorter confirmation | Confirm |
-| OI-32 | Factory fan test thresholds and timing | Drive 100% through the bottom-layer scheduler for up to 10 s until FG and stable RPM; full-speed RPM within 100-20000 inclusive and >=70% of `nominal_rpm`; 50% step with measurable RPM drop; EN-off FG stop within 1 s | Bench tuning |
-| OI-34 | Factory prompt and abort behavior | `test factory` is executed by the executor, whose issuing terminal task records the control console, asks the coordinator to start the test and returns; `status` exposes `factory_step` and `factory_prompt`; the coordinator emits prompts, posts each question to the control console's terminal task and the UART test string to the other terminal task, and each target task formats and writes through its Tty output stream; the terminal parser parses bare `yes`/`no`/`abort` tokens, validates ownership/state and forwards accepted answers to the coordinator; `abort` or Ctrl-C aborts; the coordinator checks in with the watchdog while waiting for the host | Confirm |
+| OI-32 | Factory fan test thresholds and timing | `Tester::test_factory()` runs F1-F5 sequentially: build-default starting floor with EN off then EN on, valid FG within 10 s, FG-adaptive scheduler to 100% and stable full RPM, direct 50% and measurable drop, EN off and FG stop within 1 s; full RPM 100-20000 inclusive and >=70% of build-default `nominal_rpm`; bench-tune stability, drop thresholds and timings | Bench tuning |
+| OI-34 | Factory prompt and abort behavior | Settled in Sections 2.15, 2.19 and 3.6: immediate takeover with control/passive terminals, silent cancellation of passive queued command, cancel active test/log with terminating lines, wait passive-ready, control complete `OK` frame then `confirm` prompt; prompt tokens and bare `yes`/`no`/`abort` with control-only answers and Ctrl-C; confirm decline restores prior state with no change/fault; common exit restores defaults, clears learned floors, re-enables temperature and holds terminals through recovery until `FactoryFinished`; UV ignored through recovery; watchdog fed by bounded timed waits | Settled; board verification in OI-42/OI-50 |
 | OI-37 | Console protocol schema stability | Protocol version starts at 1; adding `status` keys or CSV columns is backward compatible; removing or renaming a key or changing a CRC rule requires a version bump | Confirm |
 | OI-38 | 1-wire bit timing under preemption | TIMER16 1 MHz polling with BASEPRI-raising critical sections of at most 100 us that leave the priority-0 EXTI unmasked; verify every slot constant, the stretched edges and the PA15 latency with a logic analyzer | Bench test |
 | OI-39 | Per-fan PWM loop gains and deadband | PI with feedforward; bumpless handoff on starting or leaving `Full`; freeze integrator while an upward staircase step is pending; use applied duty for anti-windup and deadband; hold inside 0.5% of the target or 5 RPM with exit at 1.0% or 10 RPM; whole-percent duty steps; F4 holds with a 30 RPM floor and exits at 60 RPM because its 1 s count window quantizes to 30 RPM; tune gains and oscillation detector | Bench tuning |
@@ -9606,11 +10328,10 @@ dynamic allocation is allowed in the control path.
 | OI-42 | Interrupt table and shared-vector bring-up | Confirm on the first board that the `VTOR` switch reaches the SRAM table, that a dedicated vector and the shared IRQ7 dispatch (PA15 checked first) enter the registered handlers, and that a duplicate registration triggers the fatal trap | Bring-up check |
 | OI-43 | Sensor cycle timing and retry behavior | Measure a complete three-device cycle (search, `Convert T`, the 750 ms wait, six scratchpad transactions) and confirm the ~990 ms duration, then exercise the immediate retry, the per-ROM-ID failure counter, a device removed and reinserted and the filter across a failed cycle; verify cancellation/abandonment through `TemperatureReader::cancel()` and `one_wire::Bus::cancel()` and the factory direct one-shot cycle | Bench test |
 | OI-44 | Anti-inrush adaptive scheduler and floor defaults | Fixed FG-less default of 1 percentage point per second per fan (10 points in 10 s) and `FAN_DEFAULT_START_PWM` 50%; runtime FG-adaptive adaptation applies to every FG-valid upward path including emergency `Full` on all non-`NoFg` channels and single-channel or all-channel self-test, with no fixed per-mode profile; tune the adaptive response law, its stability/aggressiveness parameters, response thresholds and fallback window; verify the FG-less staircase on every upward path and that a severe `NoFg` channel stays `Off` | Bench tuning |
-| OI-45 | Factory fan test channel control | The factory fan step needs per-channel 100%, 50% and EN-off FG-stop commands through the bottom-layer scheduler, while the current `Tester` exposes only `test_one`/`test_all` and global setters; define the coordinator/factory-to-`fan_control` path during the executor and factory review, keeping `fan_control` the only writer of fan GPIOs | Resolve in executor/factory review |
 | OI-46 | Acoustic minimum running speed | `min_speed_percent` defaults to 0 and can only raise the shared lower limit above the learned start floors; where a fan model has audible low-duty noise, choose a nonzero value from a bench duty/noise sweep | Bench tuning |
-| OI-47 | Executor request/reply interface | Section 2.19 fixes the four-task model (`fault`, `coordinator`, `terminal0`, `terminal1`), shared-state critical sections, lock/FIFO rules and command flows; the request variant table, event/wakeup shape, static FIFO layout and per-terminal session state are settled in the executor module review | Resolve in executor module review |
 | OI-48 | Console I/O streams and port handles | Settled in Sections 2.3.1, 2.17 and 4: `console::Tty` owns the port, RX ring, provisional 1152 B line-buffered TX ring, nonblocking `AsyncInputStream`/console `OutputStream`, echo and line CRC state; `uart::Port` uses move-only `TxSegment` handles and `take_sent()` release credentials; the `log` framing view over `tty.output()` keeps a row only when the TX ring holds the complete framed row, independent of an in-flight UART segment, and drops the whole row otherwise | Settled |
 | OI-49 | `temperature_control` log token | Settled: six tokens (`executor`, `fan_control`, `sensors`, `temperature_control`, `console`, `recorder`); `temperature_control` logs overheat latch set/clear and one `debug` decision row per enabled 5 s PID evaluation under its own token | Settled |
+| OI-50 | Watchdog hardware and reset behavior | Verify on the board that the FWDGT option bytes leave the watchdog in software-start mode so it does not run before `watchdog::start()`; measure the `/32`, reload `2499` timeout over the actual `IRC40K` range and confirm reset cause `watchdog`; confirm `DBG_CTL0.FWDGT_HOLD` freezes FWDGT during a debugger halt; exercise a hung task (reset, fans off, startup gate and self-test rerun), a normal `reboot` reported as `software`, a hang in `main` or a destructor reported as `watchdog`, and a 16-page factory format whose progress feeds prevent a watchdog reset | Bring-up check |
 
 ---
 
@@ -9736,6 +10457,8 @@ dynamic allocation is allowed in the control path.
 | 1.16 | 2026-12-17 | Merge `controller` into `executor` as directed: `executor` owns system state and fault arbitration, self-test/factory sequencing, the parameter manager, status/error publication, watchdog check-ins and the console command service, registering four tasks — `fault` priority 1, `coordinator` priority 7 and `terminal0`/`terminal1` priority 8; the system/business task is named `coordinator` and `controller` is removed from the layers, task table, module map, startup, state machines, interfaces and requirements; terminal tasks submit parameter, self-test, factory and reboot requests to the coordinator and handle bounded progress, prompt and format events, while the coordinator never formats console output or touches UART; only issuing terminal tasks call `recorder::save`/`format` for `update`, qualifying `test fan` and the factory format request, and format responses, prompts and log rows; the `controller` log token becomes `executor`, which logs its system, parameter, self-test, factory and command-induced transitions; executor `fault`/`coordinator` tasks, business flows, parser, command, lock and request/event sources are integer-only, and only terminal-task output formatters are on the `F32` whitelist; update Sections 1.1, 1.2.1, 1.4-1.8, 2.3, 2.7-2.9, 2.13-2.19, 3.1, 3.4, 3.6, 4, 5, 6, Appendix A and `docs/requirements.md` v0.69; the `fault` watchdog task remains registered under `executor`, correcting the initial three-task proposal |
 | 1.17 | 2026-12-18 | Apply the `executor` factory/command ownership directive and synchronize stream, Tty and own-fault ownership (design v1.17, requirements v0.70): factory control belongs to the `executor` coordinator task and every command and prompt answer is executed by the issuing terminal task; `console::Tty` owns one `uart::Port`, RX ring, provisional 1152 B line-buffered TX ring, nonblocking `AsyncInputStream`/console `OutputStream`, echo, line CRC and `WatchHandle`s, while only the owning terminal submits/reclaims port segments and a `log` framing view may write the shared TX ring from a logging caller under short scheduler critical sections; `log` formats rows directly into registered nonblocking output streams and flushes, with no history, row buffer, staging, cache or raw line device, one 512 B message workspace, and a nonbuffering framing view over `tty.output()` for the `log` command; each producer publishes and clears its own `error_status` entry (`sensors` groups, `temperature_control` `Overtemperature`, `fan_control` fan faults, `recorder` storage and `executor` only `Undervoltage`/`FactoryTest`) and the coordinator only aggregates `SystemStatus`/`FaultState`, observes status and never proxies another owner's entries; update Sections 1.1, 1.4-1.8, 2.3.1-2.3.7, 2.5, 2.8.1, 2.9, 2.11, 2.14-2.19, 3.4, 3.6, 4, 5, 6 and Appendix A; mark OI-48 settled and add OI-49 for the unresolved `temperature_control` log token |
 | 1.18 | 2026-12-20 | Synchronize the settled temperature, fan-safety, undervoltage, parameter, factory and console-log design decisions (design v1.18, requirements v0.71): `temperature_control` exposes only `init`/`set_parameters`/`get_parameters`/`get_status`/`enable`/`disable` with no `StatusSource`, events or callbacks, self-loads its shared parameter fields in `init()`, starts disabled with no cycle, runs a 5 s protection+PID evaluation while enabled with a fixed +/-0.5 degC deadband, velocity-form PID, seeding/anti-windup/aggressiveness/rounding, adaptation windows 120 s/300 s and gains 0.25x-4x, and logs overheat transitions plus one `debug` decision row per enabled evaluation; `enable()` starts a fresh `Off` loop/cycle and selects `Full` fallback until a valid new cycle, while nonblocking `disable()` masks output, clears the latch, cancels/abandons the in-flight cycle through `TemperatureReader::cancel()`/`one_wire::Bus::cancel()`, issues no fan command and freezes the last completed snapshot; `SensorGroupReading`/`TemperatureReader` add `consensus_warning`, and the factory sensor step runs one fresh direct one-shot cycle on both buses with no filter, counters, error, log, snapshot or `cycle_count` side effects; a severe `NoFg` channel is driven `Off` and kept stopped while all non-`NoFg` channels are forced `Full`; the recorder rejects sub-1 ms PA15 glitches and calls `fan_control::reapply_outputs()`, while confirmed undervoltage holds the fans, aborts normal work, disables temperature, publishes `Undervoltage`, stops new flash writes and recovers by releasing the hold, enabling temperature first and rerunning automatic self-test without restoring prior state; factory mode ignores undervoltage completely and suppresses normal error production naturally with only failed format `StorageSevere` and summary/abort `FactoryTest` entries; one complete shared `Parameters` record is owned by the recorder with module self-loading, terminal-only `set_parameters()`, module-owned learned self-test record RMW and terminal temperature refresh; `log` has six tokens including `temperature_control`, logs fan 100 ms and temperature 5 s decision rows, and drops a console log row whole only when the TX ring cannot hold the complete framed row regardless of an in-flight UART segment; update Sections 1.1, 1.5, 1.6, 1.7, 1.8, 2.3.1, 2.3.4, 2.3.7, 2.4.2, 2.5, 2.7, 2.8, 2.9, 2.10, 2.11, 2.13.8, 2.13.9, 2.14, 2.15, 2.16, 2.17, 2.18, 2.19, 3.1-3.6, 4, 5, 6 and Appendix A; mark OI-49 settled and update OI-14, OI-21, OI-43, OI-44 and OI-48 |
+| 1.19 | 2026-12-21 | Synchronize the settled taskless `watchdog` design (design v1.19, requirements v0.72): remove the executor `fault` task and all per-task watchdog check-in language, leaving `executor` with three tasks (`coordinator` priority 7, `terminal0`/`terminal1` priority 8); add the taskless `watchdog` service with `init`, `start`, `feed`, `prereboot` and `HEARTBEAT_INTERVAL` 500 ms, one freshness slot per non-idle worker, `init` programming FWDGT `/32` and reload `2499` unstarted, `start` stamping all slots and writing `0xCCCC` then `0xAAAA` with interrupts masked immediately before `start_tasks()`, 2.0 s nominal timeout (about 1.33-4.0 s over `IRC40K`), 1 s freshness window on paused `SteadyClock`, priority-2 `BASEPRI` slot check/latch/reload, permanent Running failure latch, 500 ms timed waits with feed on return, progress feed after every `flashrom::Writer` erase/write including retries and failures (recorder only; `flashrom` never feeds), one-page-at-a-time format feeding, direct PreReboot reload ignoring slots and latch, final normal feeds per task, idle masked return then prereboot, destructors, final feed and `platform::reboot()`, `FWDGT_HOLD` debug freeze, reset-cause decoding and no watchdog log token; update Sections 1.1, 1.2.1, 1.3, 1.4, 1.4.1, 1.5, 1.6, 1.7, 2.12.4, 2.12.6, 2.13.5, 2.13.6, 2.13.9, 2.15, 2.16, 2.17, 2.19, 3.1, 4, 5, 6 and `docs/requirements.md` v0.72; update OI-17, OI-34 and OI-47 and add OI-50 |
+| 1.20 | 2026-12-21 | Synchronize the settled console, factory, executor and parameter design (design v1.20, requirements v0.73): replace the executor global write lock with command classes (`Read`, `Set`, `Update`, `Test`, `Reboot` and local `echo`), mutual non-exclusion of Reads and Read/Set compatibility, exclusive Update/Test/Reboot, a coordinator FIFO of at most two waiting commands (one per terminal), same-terminal `E_BUSY` with only Ctrl-C accepted, Ctrl-C withdrawal of queued commands and waiting exclusive commands blocking later arrivals; define concrete per-terminal `TerminalShared` slots, `Request`/`Message` variants, nullary `CoordinatorPort`/`TerminalPort` `Work` ports and fixed-slot backpressure with no coalescing loss; make output line-atomic not frame-contiguous, remove MCU line editing/backspace/history, cap input at 96 bytes with discard-to-terminator `E_SYNTAX` and first-96-byte header echo, escape control bytes in Tty local echo and return `discard` no-staged as a full `OK` with a `message` row; split persisted `Parameters` into seven user fields plus runtime-only per-fan learned floors, make `recorder` record 38 B schema 2 (22 B 0xFF padding, CRC at 60-63) persisting and validating only the seven user fields with zero/false tail and empty-load no-default behavior, update `update` prepare/commit to preserve runtime learned floors on save and retain runtime/staged/candidate on failure, and make console `test fan` rows update runtime learned floors only with no save/threshold/`save_failed` row, `TestDone` blank release and cancel rows only for in-progress fans; settle `Tester` factory API with `FactoryFanOutcome`, `FactoryFanTestedCallback`, `FactoryFanTested`, `FactoryTestDone`, `test_factory()` outcome sequence and no learn/fault/recorder effect; settle `test factory` lifecycle with immediate takeover from `Run`/`FaultFull`, passive cleanup and `passive_ready`, control complete `OK` frame and prompts, bare whole-line `yes`/`no`/`abort`/Ctrl-C handling, confirm decline restoring prior state with no hardware/default/recovery/fault, format/LED/UART/fan/direct-sensor steps, failed entries retained until next factory entry/reset, common exit restoring defaults plus learned reset, applying both layers, re-enabling temperature and triggering recovery self-test with terminals held until `TestDone` and `FactoryFinished`, no factory fields in `status` and no polling, and complete undervoltage ignore through recovery; move log startup to framed `OK` header then framed column-name row then live rows with Ctrl-C blank termination, independent terminals and factory closure; make `reboot` exclusive with complete frame plus blank line and `tx_idle()` before `schedule::reboot()` and unavailable during factory/recovery; update Sections 1.3, 2.3.1-2.3.7, 2.7.1, 2.8, 2.9, 2.10, 2.11, 2.13, 2.14, 2.15, 2.16.4, 2.17, 2.18, 2.19, 3.1, 3.4-3.6, 4, 5, 6 and Appendix A; resolve OI-45 and OI-47 and update OI-01, OI-32 and OI-34 |
 
 ---
 
@@ -9761,25 +10484,30 @@ human form for terminal use; host software uses the checksummed form.
 | `discard` | `discard {NAME\|all}` | Header only; a named discard with no staged value adds one `message` row |
 | `reset` | `reset {all\|NAME}` | Header only |
 | `update` | `update` | Header only |
-| `test fan` | `test fan {1\|2\|3\|4\|5\|all}` | `fan,result,detail,rpm,start_pwm` column-name row, then one row per completed fan; runs through the asynchronous `Tester` while the issuing console waits for `TestDone` |
-| `test factory` | `test factory` | Header only; the start returns immediately, and questions are plain-text lines on the control console, also polled from `status`; the answers `yes`, `no` and `abort` are prompt tokens, not commands |
+| `test fan` | `test fan {1\|2\|3\|4\|5\|all}` | `fan,result,detail,rpm,start_pwm` column-name row, then one row per completed fan and the terminating blank line after `TestDone`; completed rows update runtime learned floors only, with no save step |
+| `test factory` | `test factory` | Header only; takeover is immediate and the complete `OK` frame is followed by plain-text `confirm` prompts on the control console; no `status` polling; both terminals stay held until recovery self-test `TestDone` and `FactoryFinished` |
 | `test led` | `test led {ready\|fault} {on\|off}` | Header only |
-| `reboot` | `reboot` | Header only; flushed, then all fans off, pins reset and MCU restarts |
+| `reboot` | `reboot` | Header only; the complete `OK` frame including the blank line is sent and `tx_idle()` is awaited before fans turn off, pins reset and the MCU restarts |
 | `version` | `version` | `key,value` column-name row and the `fw_version`, `build_date`, `build_id`, `protocol` rows |
 | `status` | `status` | `key,value` column-name row and every key in Section 2.3.7 |
 | `errors` | `errors` | `type,level,device,message` column-name row and one row per active condition; only the column-name row when none is active |
-| `log` | `log {error\|warning\|info\|debug}` | `time_ms,level,module,message` column-name row, then rows received live at or above the level while the stream is active; no replay |
+| `log` | `log {error\|warning\|info\|debug}` | Framed `OK` header, then `time_ms,level,module,message` column-name row, then rows received live at or above the level while the stream is active; no replay; Ctrl-C sends the terminating blank line |
 | `help` | `help [COMMAND]` | Plain text, one `<text>#<CRC32>` line per entry, no column-name row |
 | `echo` | `echo {on\|off}` | Header only; per console and not persisted |
 
-The `log` body is a live stream: rows arrive only while the subscription is
+The `log` body is a live stream: the framed `OK` header and framed
+column-name row are sent first, then rows arrive only while the subscription is
 active, no past entries are replayed, the executor registers a nonbuffering
 framing view over the issuing console's Tty output stream, and the executor
 defines and sends the framing. A row is accepted only when the TX ring can
 hold the complete framed row, independent of an in-flight UART segment; when
-it cannot, the whole row is dropped with no partial output or retry. The six
-module tokens are `executor`, `fan_control`, `sensors`, `temperature_control`,
-`console` and `recorder`.
+it cannot, the whole row is dropped with no partial output or retry. No
+staging buffer, queue or retry exists. The two terminals can hold independent
+log streams; any command exclusive with an active log waits in FIFO order.
+Ctrl-C ends the stream with the terminating blank line, and factory takeover
+closes the passive terminal's log the same way. The six module tokens are
+`executor`, `fan_control`, `sensors`, `temperature_control`, `console` and
+`recorder`.
 
 `set` accepts the seven user parameters `name`, `nominal_rpm`, `max_rpm`,
 `min_speed_percent`, `target_temp`, `stop_temp` and `overheat_temp`; `get` also
@@ -9816,6 +10544,27 @@ OK,USART0,update#C15FF613
 <empty line>
 ```
 
+`update` with no staged difference from the active seven user values clears
+the staged set and returns `OK` with no body and no flash operation. On
+`Saved`, both runtime layers receive the candidate while preserving the
+runtime learned floors; on failure the old active runtime values, the staged
+set and the recorder candidate cache are retained for retry. A storage failure
+returns `FAILED` with `E_STORAGE` and publishes `StorageWarning`; an
+undervoltage block returns `FAILED` with `E_STATE`. A named `discard` with no
+staged value returns a full `OK` response with a `message` row
+`no staged value` and the blank line. `test fan`, `test factory` and
+`test led` are exclusive commands; a same-terminal request while active or
+queued returns `E_BUSY`. `test factory` returns `E_BUSY` while factory
+execution (including recovery) is active and `E_STATE` outside `Run` or
+`FaultFull`; `test fan` returns `E_BUSY` during factory execution and
+`E_STATE` during undervoltage. `status` is a normal-state `Read` command and
+has no factory step, prompt or result fields; no host polling drives the
+factory test. `errors` is a `Read` snapshot of current conditions; failed
+factory entries stay retained until the next factory entry or reset. `reboot`
+is an exclusive command, never cancels another command and is unavailable with
+`E_BUSY` while factory execution or recovery holds the terminals; staged
+values are discarded on reboot.
+
 Test commands:
 
 ```text
@@ -9837,16 +10586,17 @@ OK,USART0,test led fault on#FB7F1583
 ```
 
 A test row's `detail` is `ok`, `early_aging`, `replace`, `no_fg`, `unstable`,
-`out_of_range`, `undervoltage`, `canceled` or the response-only `save_failed`.
-A canceled or aborted test keeps completed rows committed and emits a canceled
-row only for the fan in progress. Completed console test rows update learned values through
-the module-owned recorder record read-modify-write and refresh the temperature
-copy through `temperature_control::set_parameters`; one save runs at test end
-only when a learned flag changes false to true or the value changes by at
-least 5 points. When the single end-of-test save fails or is blocked, the
-stream appends the synthetic final row `0,severe,save_failed,0,0` before the
-terminating blank line while the header remains `OK`; `save_failed` does not
-alter any fan fault.
+`out_of_range`, `undervoltage` or `canceled`. A canceled or aborted test keeps
+completed rows committed and emits a canceled row only for the fan in progress,
+with no rows for untested fans. Completed console test rows update that
+channel's runtime `min_pwm` and `min_pwm_learned` in `fan_control` and refresh
+the runtime parameter copies, including `temperature_control::set_parameters`;
+they never write the recorder. `test fan` has no save step, no persistence
+threshold and no `save_failed` row. When the coordinator posts `TestDone`, the
+issuing terminal appends the terminating blank line and releases the command;
+the runtime learned values stay in effect without automatic revert and are lost
+on reboot or factory exit. Automatic power-on and recovery self-tests update
+only fan faults, never learned floors or the recorder.
 
 System and read commands:
 
@@ -9888,16 +10638,30 @@ OK,USART0,echo off#48191916
 <empty line>
 ```
 
-Factory mode ignores undervoltage completely: PA15 is masked to the factory
-path, no undervoltage hold, abort, `Undervoltage` entry or
-`BlockedUndervoltage` result occurs, and the only exit is `reboot` or a
-watchdog reset (Ctrl-C/`abort` cancels the sequence into `Aborted` but stays in
-factory mode until reboot). Temperature output stays disabled with sensor
-cycles stopped and abandoned, the fan factory path suspends normal fault
-arbitration, and the sensor step runs one fresh direct one-shot cycle on both
-buses. A failed factory format publishes `StorageSevere`, records the failed
-step and lets the hardware tests continue; a passing test leaves READY solid
-and FAULT off with no `FactoryTest` entry.
+Factory execution ignores undervoltage completely from takeover through the
+recovery self-test: PA15 is masked, and no undervoltage hold, abort, recovery
+gate, `Undervoltage` entry or `BlockedUndervoltage` result participates. The
+only persistence write is `recorder::format()` requested once after
+confirmation. The `confirm` prompt is answered on the control console; `no`,
+`abort` or Ctrl-C at `confirm` restores the previous normal running state and
+terminal service before any hardware change, with no build defaults, learned
+reset, recovery self-test, hardware change or factory fault. After `yes`,
+temperature output is disabled, self-test aborted, LED test blinks cleared, all
+fans stopped and `error_status` cleared; query/list views use build defaults
+without calling runtime setters or `recorder::set`. The format, LED, UART
+(passive console fixed string three times, prompt back on control), fan and
+direct sensor steps follow Section 2.15, with no `status` polling. The summary
+pass/fail result or an abort during execution enters the common exit path:
+restore the seven user parameters to build defaults, reset runtime learned
+floors to 0/false, apply both layers, re-enable temperature control and trigger
+the recovery self-test. Recovery counts as factory-test execution: both
+terminals remain held, no normal command or `reboot` is accepted, and
+`FactoryFinished` is sent to both terminals only after the recovery `TestDone`.
+Failed `FactoryTest` rows stay retained until entry into the next factory test
+or reset; a cancellation with no failed step publishes one with device `none`.
+A failed factory format publishes `StorageSevere` and lets the hardware tests
+continue; a passing summary leaves READY solid and FAULT off with no
+`FactoryTest` entry.
 
 A rejected command uses a `FAILED` header and exactly one code row; there is no
 column-name row:
@@ -9915,7 +10679,13 @@ E_ARGUMENT,get needs names or all#1101D6AB
 ```
 
 Commands are echoed byte for byte, so a line that needs CSV quoting is quoted
-in the header:
+in the header. Tty local echo is separate: with echo on it prints printable
+bytes unchanged, control bytes as `^X`, and line endings as CRLF; the firmware
+does no line editing or backspace handling and keeps no command history.
+Input lines are limited to 96 bytes excluding the terminator; an overlong line
+is discarded to its terminator and fails with `E_SYNTAX` while the header echo
+carries the first 96 accepted bytes. Output is line-atomic, not frame-contiguous:
+a whole prompt or log line may appear between lines of an open response frame.
 
 ```text
 FAILED,USART1,"bogus, x"#ACDA41EB
