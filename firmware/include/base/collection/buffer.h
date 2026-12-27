@@ -15,6 +15,7 @@ namespace base::collection {
  */
 class LinearBuffer : public base::io::OutputStream {
   public:
+    // Lifetime.
     /**
      * @brief   Creates an empty buffer with no storage.
      */
@@ -58,6 +59,7 @@ class LinearBuffer : public base::io::OutputStream {
      */
     LinearBuffer &operator=(LinearBuffer &&other) noexcept;
 
+    // Storage resizing.
     /**
      * @brief       Changes the capacity.
      *
@@ -79,6 +81,7 @@ class LinearBuffer : public base::io::OutputStream {
      */
     void resize_data(base::types::U32 data_size) noexcept;
 
+    // Output stream.
     /**
      * @brief       Appends one byte when room remains.
      *
@@ -103,6 +106,7 @@ class LinearBuffer : public base::io::OutputStream {
      */
     bool flush() noexcept override;
 
+    // Queries.
     /**
      * @brief   Returns the mutable storage start.
      *
@@ -134,6 +138,7 @@ class LinearBuffer : public base::io::OutputStream {
      */
     [[nodiscard]] bool empty() const noexcept;
 
+    // Conversions.
     /**
      * @brief   Views the used bytes as mutable memory.
      *
@@ -154,6 +159,7 @@ class LinearBuffer : public base::io::OutputStream {
  */
 class String {
   public:
+    // Lifetime.
     /**
      * @brief   Creates an empty string with no storage.
      */
@@ -202,6 +208,8 @@ class String {
      * @return          A reference to this string.
      */
     String &operator=(String &&other) noexcept;
+
+    // Text assignment.
     /**
      * @brief       Replaces the whole text with `text`.
      *
@@ -213,6 +221,7 @@ class String {
      */
     String &operator=(StringView text) noexcept;
 
+    // Storage management.
     /**
      * @brief       Changes the capacity.
      *
@@ -228,6 +237,7 @@ class String {
      */
     void clear() noexcept;
 
+    // Appending.
     /**
      * @brief       Appends one character.
      *
@@ -245,6 +255,7 @@ class String {
      */
     void append(StringView text) noexcept;
 
+    // Queries.
     /**
      * @brief   Returns the text start.
      *
@@ -270,6 +281,7 @@ class String {
      */
     [[nodiscard]] bool empty() const noexcept;
 
+    // Views.
     /**
      * @brief   Views the used text without allocating.
      *
@@ -289,6 +301,7 @@ class String {
  */
 class RingBuffer : public base::io::InputStream, public base::io::OutputStream {
   public:
+    // Lifetime.
     /**
      * @brief   Creates an empty ring with no storage.
      */
@@ -318,11 +331,13 @@ class RingBuffer : public base::io::InputStream, public base::io::OutputStream {
      */
     RingBuffer &operator=(RingBuffer &&other) noexcept;
 
+    // Clearing.
     /**
      * @brief   Discards all stored bytes.
      */
     void clear() noexcept;
 
+    // Queries.
     /**
      * @brief   Returns the storage capacity.
      *
@@ -342,6 +357,7 @@ class RingBuffer : public base::io::InputStream, public base::io::OutputStream {
      */
     [[nodiscard]] base::types::U32 free() const noexcept;
 
+    // Input stream.
     /**
      * @brief   Reports the next byte without consuming it.
      *
@@ -370,6 +386,8 @@ class RingBuffer : public base::io::InputStream, public base::io::OutputStream {
      * @return          Copied byte count per the `InputStream` contract.
      */
     base::types::S32 read_line(Span<base::types::Byte> out) noexcept override;
+
+    // Output stream.
     /**
      * @brief       Appends one byte when room remains.
      *

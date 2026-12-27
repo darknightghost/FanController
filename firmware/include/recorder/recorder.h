@@ -18,9 +18,10 @@ inline constexpr base::collection::StringView LOG_MODULE_NAME = "recorder";
  *          command.
  */
 struct DeviceName {
-    base::types::U8 length;   ///< Number of valid characters, 0 to 16.
-    char            text[16]; ///< Visible ASCII name bytes, zero beyond
-                              ///< `length`.
+    // Text storage.
+    base::types::U8 length;     ///< Number of valid characters, 0 to 16.
+    char            text[16];   ///< Visible ASCII name bytes, zero beyond
+                                ///< `length`.
 };
 
 /**
@@ -38,21 +39,26 @@ struct DeviceName {
  *          later.
  */
 struct Parameters {
-    DeviceName       name;        ///< Device name, 1 to 16 visible ASCII chars.
-    base::types::U16 nominal_rpm; ///< Nameplate speed, RPM, 500 to 20000.
-    base::types::U16 max_rpm;     ///< Maximum closed-loop speed, RPM, 500 to
-                                  ///< 20000.
+    // Persisted user settings.
+    DeviceName       name;              ///< Device name, 1 to 16 visible ASCII
+                                        ///< chars.
+    base::types::U16 nominal_rpm;       ///< Nameplate speed, RPM, 500 to 20000.
+    base::types::U16 max_rpm;           ///< Maximum closed-loop speed, RPM, 500
+                                        ///< to 20000.
     base::types::U8  min_speed_percent; ///< Minimum running target speed,
                                         ///< percent of `max_rpm`, 0 to 100.
     base::types::S16 target_temp;       ///< Temperature control target, 1/16
                                         ///< degC.
-    base::types::S16 stop_temp; ///< Temperature control stop threshold, 1/16
-                                ///< degC.
-    base::types::S16 overheat_temp; ///< Over-temperature threshold, 1/16
-                                    ///< degC.
-    base::types::U8  min_pwm[5];    ///< Runtime learned per-channel floor,
-                                    ///< percent, 0 to 100.
-    bool min_pwm_learned[5]; ///< Whether each channel floor has been learned.
+    base::types::S16 stop_temp;         ///< Temperature control stop threshold,
+                                        ///< 1/16 degC.
+    base::types::S16 overheat_temp;     ///< Over-temperature threshold, 1/16
+                                        ///< degC.
+
+    // Runtime learned floors.
+    base::types::U8 min_pwm[5];         ///< Runtime learned per-channel floor,
+                                        ///< percent, 0 to 100.
+    bool            min_pwm_learned[5]; ///< Whether each channel floor has been
+                                        ///< learned.
 };
 
 /**
@@ -73,16 +79,17 @@ enum class State : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(State value) noexcept;
+constexpr base::collection::StringView to_text(State value) noexcept;
 
 /**
  * @brief   Outcome of one `update()` call.
  */
 enum class UpdateResult : base::types::U8 {
-    Updated,             ///< Fresh record verified and snapshot installed.
-    BlockedUndervoltage, ///< Stopped before record consistency; no fault;
-                         ///< unchanged.
-    Failed, ///< Storage write failed; `StorageWarning` raised; unchanged.
+    Updated,                ///< Fresh record verified and snapshot installed.
+    BlockedUndervoltage,    ///< Stopped before record consistency; no fault;
+                            ///< unchanged.
+    Failed,                 ///< Storage write failed; `StorageWarning` raised;
+                            ///< unchanged.
 };
 
 /**
@@ -93,16 +100,17 @@ enum class UpdateResult : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(UpdateResult value) noexcept;
+constexpr base::collection::StringView to_text(UpdateResult value) noexcept;
 
 /**
  * @brief   Outcome of one `format()` call.
  */
 enum class FormatResult : base::types::U8 {
-    Formatted,           ///< Usable layout installed and empty.
-    BlockedUndervoltage, ///< Generic non-factory caller stopped before new
-                         ///< writes; no new fault.
-    Failed, ///< No usable layout or residual record; `StorageSevere`.
+    Formatted,              ///< Usable layout installed and empty.
+    BlockedUndervoltage,    ///< Generic non-factory caller stopped before new
+                            ///< writes; no new fault.
+    Failed,                 ///< No usable layout or residual record;
+                            ///< `StorageSevere`.
 };
 
 /**
@@ -113,7 +121,7 @@ enum class FormatResult : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(FormatResult value) noexcept;
+constexpr base::collection::StringView to_text(FormatResult value) noexcept;
 
 /**
  * @brief   Clears the read snapshot, invalidates the superblock cache and

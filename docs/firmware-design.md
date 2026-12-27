@@ -492,7 +492,7 @@ using ResetDoneCallback = base::EventCallback<Presence>;
 template <>
 struct base::EventCallbackRegister<one_wire::Event::ResetDone>
 {
-    using type = one_wire::ResetDoneCallback; ///< Reset completion callback.
+    using Type = one_wire::ResetDoneCallback; ///< Reset completion callback.
 };
 ```
 
@@ -514,7 +514,7 @@ WatchHandle add(IWatched<decltype(Event)>& service, F&& callback) noexcept;
 ```
 
 `MatchesEventCallback<Event, F>` holds when `F` satisfies `CallableWith` for
-the argument types of `EventCallbackRegister<Event>::type`. `IWatchedImpl` is
+the argument types of `EventCallbackRegister<Event>::Type`. `IWatchedImpl` is
 the non-template implementation that keeps the service's node table and the
 post function; `IWatched<Event>` binds a service to its enumeration, so a
 post, a registration or a callback alias that names a value of another
@@ -1177,8 +1177,9 @@ Header and source layout: [C]
 - `firmware/include/<module>/*.h` contains public declarations: types,
   constants and function prototypes. It does not contain ordinary function
   bodies.
-- `firmware/source/<module>/*.hpp` contains private declarations and the
-  inline/template implementations that must be visible in a translation unit.
+- `firmware/include/<module>/*.hpp` contains the inline, `constexpr` and
+  template implementations of the matching public header; the `.h` includes
+  it at its end so every consumer sees those definitions.
 - `firmware/source/<module>/*.cpp` contains out-of-line implementations.
 - Startup and low-level assembly lives in `.S` files under `source/platform`
   and the relevant low-level module.
@@ -3263,7 +3264,7 @@ void init() noexcept;
 template <>
 struct base::EventCallbackRegister<one_wire::Event::ResetDone>
 {
-    using type = one_wire::ResetDoneCallback; ///< Reset completion callback.
+    using Type = one_wire::ResetDoneCallback; ///< Reset completion callback.
 };
 
 /**
@@ -3272,7 +3273,7 @@ struct base::EventCallbackRegister<one_wire::Event::ResetDone>
 template <>
 struct base::EventCallbackRegister<one_wire::Event::SearchDone>
 {
-    using type = one_wire::SearchDoneCallback; ///< Search completion callback.
+    using Type = one_wire::SearchDoneCallback; ///< Search completion callback.
 };
 ```
 
@@ -3664,7 +3665,7 @@ public:
 template <>
 struct base::EventCallbackRegister<sensors::Event::ReadingDone>
 {
-    using type = sensors::ReadingDoneCallback; ///< Cycle completion callback.
+    using Type = sensors::ReadingDoneCallback; ///< Cycle completion callback.
 };
 ```
 
@@ -4215,7 +4216,7 @@ void init() noexcept;
 template <>
 struct base::EventCallbackRegister<fan_control::Event::FanTested>
 {
-    using type = fan_control::FanTestedCallback; ///< Fan result callback.
+    using Type = fan_control::FanTestedCallback; ///< Fan result callback.
 };
 
 /**
@@ -4224,7 +4225,7 @@ struct base::EventCallbackRegister<fan_control::Event::FanTested>
 template <>
 struct base::EventCallbackRegister<fan_control::Event::FactoryFanTested>
 {
-    using type = fan_control::FactoryFanTestedCallback; ///< Factory row callback.
+    using Type = fan_control::FactoryFanTestedCallback; ///< Factory row callback.
 };
 ```
 
@@ -9072,7 +9073,7 @@ template <auto Event>
     requires IsEnum<decltype(Event)>
 struct EventCallbackRegister
 {
-    using type = EventCallback<>; ///< Nullary callback for events without data.
+    using Type = EventCallback<>; ///< Nullary callback for events without data.
 };
 
 /**
@@ -9086,7 +9087,7 @@ template <auto Event, typename F>
 concept MatchesEventCallback =
     IsEnum<decltype(Event)> &&
     requires(F&& callable) {
-        static_cast<typename EventCallbackRegister<Event>::type>(
+        static_cast<typename EventCallbackRegister<Event>::Type>(
             static_cast<F&&>(callable));
     };
 
@@ -10649,7 +10650,7 @@ void init() noexcept;
 template <>
 struct base::EventCallbackRegister<fan_control::Event::FanTested>
 {
-    using type = fan_control::FanTestedCallback; ///< Fan result callback.
+    using Type = fan_control::FanTestedCallback; ///< Fan result callback.
 };
 
 /**
@@ -10658,7 +10659,7 @@ struct base::EventCallbackRegister<fan_control::Event::FanTested>
 template <>
 struct base::EventCallbackRegister<fan_control::Event::FactoryFanTested>
 {
-    using type = fan_control::FactoryFanTestedCallback; ///< Factory row callback.
+    using Type = fan_control::FactoryFanTestedCallback; ///< Factory row callback.
 };
 ```
 
@@ -10845,10 +10846,13 @@ build and `-freflection` stays off.
 
 Enumerations are formatted through a function call, not reflection. An
 enumeration that is passed to `format` has
-`StringView to_text(E value) noexcept` beside its declaration, and the
-`Formatter<E>` partial specialization for `IsEnum` types calls it through
-argument-dependent lookup. The text is a view, so the formatter needs no length
-search.
+`constexpr StringView to_text(E value) noexcept` beside its declaration, with
+its definition inline in the module's `.hpp` included at the end of that
+header, and the `Formatter<E>` partial specialization for `IsEnum` types calls
+it through argument-dependent lookup. The text is a view, so the formatter
+needs no length search; the `constexpr` definition also lets a compile-time
+constant argument fold to the literal name and lets callers use the mapping in
+constant expressions.
 For a value that equals one of the enumerators, `to_text` returns the
 enumerator's qualified name as a literal through `StringView`'s
 string-literal constructor, which drops the terminating null: the full type

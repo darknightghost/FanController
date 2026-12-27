@@ -27,8 +27,8 @@ static_assert(TIMER14_PSC <= 0xFFFF);
  */
 class SteadyClock {
   public:
-    using Duration  = base::chrono::Milliseconds;        ///< The tick length.
-    using TimePoint = base::chrono::TimePoint<Duration>; ///< The instant type.
+    using Duration  = base::chrono::Milliseconds;           ///< Tick length.
+    using TimePoint = base::chrono::TimePoint<Duration>;    ///< Instant type.
 
     /**
      * @brief   Returns the current coherent millisecond instant.

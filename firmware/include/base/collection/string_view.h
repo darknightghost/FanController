@@ -9,6 +9,7 @@ namespace base::collection {
  */
 class StringView {
   public:
+    // Construction.
     /**
      * @brief   Creates an empty view.
      */
@@ -37,6 +38,7 @@ class StringView {
         m_data(text), m_size(Size - 1)
     {}
 
+    // Queries and indexing.
     /**
      * @brief   Returns the start of the viewed text.
      *
@@ -83,6 +85,8 @@ class StringView {
      */
     [[nodiscard]] constexpr StringView
         substr(base::types::U32 offset, base::types::U32 count) const noexcept;
+
+    // Comparison.
     /**
      * @brief       Compares size and character bytes.
      *
@@ -93,8 +97,9 @@ class StringView {
     constexpr bool operator==(StringView other) const noexcept;
 
   private:
-    const char      *m_data; ///< Start of the viewed text; null when empty.
-    base::types::U32 m_size; ///< Number of viewed characters.
+    // View bounds.
+    const char      *m_data;    ///< Start of the viewed text; null when empty.
+    base::types::U32 m_size;    ///< Number of viewed characters.
 };
 
 } // namespace base::collection

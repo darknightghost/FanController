@@ -28,7 +28,7 @@ enum class ConsolePort : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(ConsolePort value) noexcept;
+constexpr base::collection::StringView to_text(ConsolePort value) noexcept;
 
 /**
  * @brief   Console output stream with TX line checksum controls.
@@ -46,6 +46,7 @@ base::collection::StringView to_text(ConsolePort value) noexcept;
  */
 class OutputStream : public base::io::AsyncOutputStream {
   public:
+    // Line writing.
     /**
      * @brief       Appends one byte to the pending line workspace.
      *
@@ -67,6 +68,8 @@ class OutputStream : public base::io::AsyncOutputStream {
      */
     base::types::Size write(base::collection::Span<const base::types::Byte>
                                 bytes) noexcept override;
+
+    // Line commit and discard.
     /**
      * @brief   Atomically commits the complete pending line to the TX ring.
      *
@@ -85,6 +88,8 @@ class OutputStream : public base::io::AsyncOutputStream {
      *          ring.
      */
     void discard_line() noexcept;
+
+    // Line checksum.
     /**
      * @brief   Reports whether line CRC tracking is on.
      *
@@ -108,6 +113,8 @@ class OutputStream : public base::io::AsyncOutputStream {
      *          Tracking off does nothing.
      */
     void append_checksum() noexcept;
+
+    // Transmitter status.
     /**
      * @brief   Reports whether all committed output has left the UART.
      *
@@ -149,6 +156,7 @@ class OutputStream : public base::io::AsyncOutputStream {
  */
 class Tty {
   public:
+    // Lifetime.
     /**
      * @brief           Creates the Tty and its port on the given watcher.
      *
@@ -161,6 +169,7 @@ class Tty {
      */
     ~Tty() noexcept;
 
+    // Copy and move bans.
     /** @brief Tty cannot be copied. */
     Tty(const Tty &) = delete;
     /** @brief Tty cannot be copy-assigned. */
@@ -170,6 +179,7 @@ class Tty {
     /** @brief Tty cannot be move-assigned. */
     Tty &operator=(Tty &&) = delete;
 
+    // Stream access.
     /**
      * @brief   Returns the nonblocking input stream.
      *
@@ -182,6 +192,8 @@ class Tty {
      * @return  Output stream over the pending whole-line workspace and TX ring.
      */
     OutputStream &output() noexcept;
+
+    // Echo control.
     /**
      * @brief   Reports the echo switch.
      *

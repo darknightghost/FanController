@@ -38,7 +38,7 @@ using TaskEntry = void (*)() noexcept;
  * @brief   Scheduler events posted to tasks.
  */
 enum class Event : base::types::U16 {
-    Exit, ///< Normal shutdown requested.
+    Exit,   ///< Normal shutdown requested.
 };
 
 /**
@@ -49,7 +49,7 @@ enum class Event : base::types::U16 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(Event value) noexcept;
+constexpr base::collection::StringView to_text(Event value) noexcept;
 
 /**
  * @brief   Registers the tick entry and makes the boot context the idle task.
@@ -211,6 +211,7 @@ bool shutdown_requested() noexcept;
  */
 class CriticalSection {
   public:
+    // Lifetime.
     /**
      * @brief   Raises BASEPRI to priority 2 and saves the previous state.
      */
@@ -234,6 +235,7 @@ class CriticalSection {
  */
 class InterruptMask {
   public:
+    // Lifetime.
     /**
      * @brief   Masks interrupts and saves the previous state.
      */

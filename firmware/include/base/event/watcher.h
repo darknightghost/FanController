@@ -11,8 +11,8 @@ namespace base::event {
  * @brief   Result of a bounded watcher wait.
  */
 enum class WaitResult : base::types::U8 {
-    Event,   ///< A watch entry is pending.
-    Timeout, ///< The caller's deadline passed without a pending entry.
+    Event,      ///< A watch entry is pending.
+    Timeout,    ///< The caller's deadline passed without a pending entry.
 };
 
 /**
@@ -29,6 +29,7 @@ class WaitPort {
     using LockState
         = base::types::U32; ///< Saved interrupt state returned by `lock()`.
 
+    // Locking and time.
     /**
      * @brief   Takes the watcher lock.
      *
@@ -48,6 +49,8 @@ class WaitPort {
      */
     [[nodiscard]] virtual chrono::TimePoint<chrono::Milliseconds>
         now() const noexcept = 0;
+
+    // Parking and wakeup.
     /**
      * @brief   Parks the owning task until woken.
      *
@@ -82,6 +85,7 @@ class Watcher;
  */
 class WatchHandle {
   public:
+    // Lifetime.
     /**
      * @brief   Creates an empty handle owning no watch.
      */
@@ -110,6 +114,7 @@ class WatchHandle {
   private:
     friend class Watcher;
 
+    // Registration state.
     Watcher *m_watcher; ///< Owning watcher; null when empty.
     void    *m_entry;   ///< Registration entry; null when empty.
 };
@@ -125,6 +130,7 @@ class WatchHandle {
  */
 class Watcher {
   public:
+    // Lifetime.
     /**
      * @brief       Creates a watcher bound to one scheduler port.
      *
@@ -143,6 +149,7 @@ class Watcher {
     Watcher(Watcher &&)                 = delete;
     Watcher &operator=(Watcher &&)      = delete;
 
+    // Waiting and dispatch.
     /**
      * @brief   Blocks until at least one watch entry is pending.
      *
@@ -183,6 +190,7 @@ class Watcher {
      */
     void dispatch() noexcept;
 
+    // Callback registration.
     /**
      * @brief           Registers a callback for one event of a service.
      *
@@ -225,7 +233,7 @@ class Watcher {
                      F                                     &&callback) noexcept;
 
   private:
-    WaitPort *m_port; ///< Scheduler port bound to this watcher.
+    WaitPort *m_port;   ///< Scheduler port bound to this watcher.
 };
 
 } // namespace base::event

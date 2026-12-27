@@ -16,9 +16,9 @@ inline constexpr base::collection::StringView LOG_MODULE_NAME = "sensors";
  * @brief   Status of one temperature sensor group.
  */
 enum class SensorGroupStatus : base::types::U8 {
-    Ok,      ///< Consensus reading is healthy.
-    Warning, ///< Consensus degraded but a reading is still available.
-    Severe,  ///< No usable consensus reading.
+    Ok,         ///< Consensus reading is healthy.
+    Warning,    ///< Consensus degraded but a reading is still available.
+    Severe,     ///< No usable consensus reading.
 };
 
 /**
@@ -29,7 +29,8 @@ enum class SensorGroupStatus : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(SensorGroupStatus value) noexcept;
+constexpr base::collection::StringView
+    to_text(SensorGroupStatus value) noexcept;
 
 /**
  * @brief   Published state of one temperature sensor group.
@@ -38,21 +39,27 @@ base::collection::StringView to_text(SensorGroupStatus value) noexcept;
  *          meaningful only when `has_value` is true.
  */
 struct SensorGroupReading {
-    SensorGroupStatus status;      ///< Status of the last completed cycle.
-    base::types::S16  average;     ///< Filtered temperature, 1/16 degC; valid
-                                   ///< only when `has_value`.
-    base::types::U8   valid_count; ///< Valid sensors in the last cycle, 0 to 3.
-    base::types::U8   total_count; ///< Detected sensors in the group, 0 to 8.
-    bool              has_value; ///< Whether the last cycle published a value.
-    bool consensus_warning;      ///< Whether consensus degradation caused the
-                                 ///< warning.
+    // Reading status.
+    SensorGroupStatus status;   ///< Status of the last completed cycle.
+    base::types::S16  average;  ///< Filtered temperature, 1/16 degC; valid only
+                                ///< when `has_value`.
+
+    // Device counts.
+    base::types::U8 valid_count;    ///< Valid sensors in the last cycle, 0 to
+                                    ///< 3.
+    base::types::U8 total_count;    ///< Detected sensors in the group, 0 to 8.
+
+    // Publication flags.
+    bool has_value;         ///< Whether the last cycle published a value.
+    bool consensus_warning; ///< Whether consensus degradation caused the
+                            ///< warning.
 };
 
 /**
  * @brief   Events posted by one temperature reader.
  */
 enum class Event : base::types::U16 {
-    ReadingDone, ///< The cycle finished with a value and status.
+    ReadingDone,    ///< The cycle finished with a value and status.
 };
 
 /**
@@ -63,7 +70,7 @@ enum class Event : base::types::U16 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(Event value) noexcept;
+constexpr base::collection::StringView to_text(Event value) noexcept;
 
 /**
  * @brief   Operating mode of one temperature reader.
@@ -81,7 +88,7 @@ enum class Mode : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(Mode value) noexcept;
+constexpr base::collection::StringView to_text(Mode value) noexcept;
 
 /**
  * @brief       Called when one sensor cycle completes.
@@ -111,6 +118,7 @@ using ReadingDoneCallback
  */
 class TemperatureReader : public base::event::IWatched<Event> {
   public:
+    // Lifetime.
     /**
      * @brief       Creates the reader of one group and registers its callbacks.
      *
@@ -131,6 +139,7 @@ class TemperatureReader : public base::event::IWatched<Event> {
                       base::memory::SharedPtr<one_wire::Bus> bus,
                       Mode                                   mode) noexcept;
 
+    // Cycle control.
     /**
      * @brief   Starts one cycle with a ROM search.
      *
@@ -163,6 +172,7 @@ class TemperatureReader : public base::event::IWatched<Event> {
      */
     [[nodiscard]] bool busy() const noexcept;
 
+    // Last cycle inspection.
     /**
      * @brief   Returns the number of valid devices in the last cycle.
      *
@@ -205,5 +215,5 @@ class TemperatureReader : public base::event::IWatched<Event> {
  */
 template<>
 struct base::event::EventCallbackRegister<sensors::Event::ReadingDone> {
-    using type = sensors::ReadingDoneCallback; ///< Cycle completion callback.
+    using Type = sensors::ReadingDoneCallback;  ///< Cycle completion callback.
 };

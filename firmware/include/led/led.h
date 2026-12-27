@@ -9,8 +9,8 @@ namespace led {
  * @brief   One panel LED.
  */
 enum class Id : base::types::U8 {
-    Ready, ///< Front-panel READY LED on PF7, active-low.
-    Fault, ///< Front-panel FAULT LED on PF6, active-low.
+    Ready,  ///< Front-panel READY LED on PF7, active-low.
+    Fault,  ///< Front-panel FAULT LED on PF6, active-low.
 };
 
 /**
@@ -21,15 +21,15 @@ enum class Id : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(Id value) noexcept;
+constexpr base::collection::StringView to_text(Id value) noexcept;
 
 /**
  * @brief   One automatic LED pattern.
  */
 enum class Pattern : base::types::U8 {
-    Off,   ///< Output high, LED off.
-    On,    ///< Output low, LED solid on.
-    Blink, ///< 1 Hz, 50%: 500 ms on then 500 ms off.
+    Off,    ///< Output high, LED off.
+    On,     ///< Output low, LED solid on.
+    Blink,  ///< 1 Hz, 50%: 500 ms on then 500 ms off.
 };
 
 /**
@@ -40,7 +40,7 @@ enum class Pattern : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(Pattern value) noexcept;
+constexpr base::collection::StringView to_text(Pattern value) noexcept;
 
 /**
  * @brief   Initializes both LED pins and registers the private pattern task.

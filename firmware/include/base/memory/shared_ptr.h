@@ -33,6 +33,7 @@ template<typename T>
     requires(! base::traits::IsVoid<T>)
 class WeakPtr {
   public:
+    // Lifetime.
     /**
      * @brief   Creates an empty weak pointer.
      */
@@ -78,6 +79,7 @@ class WeakPtr {
      */
     WeakPtr &operator=(WeakPtr &&other) noexcept;
 
+    // Observation and release.
     /**
      * @brief   Attempts to obtain a strong reference.
      *
@@ -98,7 +100,7 @@ class WeakPtr {
     void reset() noexcept;
 
   private:
-    detail::ControlBlock *m_control; ///< Control block; null when empty.
+    detail::ControlBlock *m_control;    ///< Control block; null when empty.
 };
 
 /**
@@ -114,6 +116,7 @@ template<typename T>
     requires(! base::traits::IsVoid<T>)
 class SharedPtr {
   public:
+    // Lifetime.
     /**
      * @brief   Creates an empty pointer.
      */
@@ -162,6 +165,7 @@ class SharedPtr {
      */
     SharedPtr &operator=(SharedPtr &&other) noexcept;
 
+    // Object access.
     /**
      * @brief   Returns the owned pointer.
      *
@@ -190,6 +194,8 @@ class SharedPtr {
      * @return  True when `get()` is non-null.
      */
     explicit operator bool() const noexcept;
+
+    // Release.
     /**
      * @brief   Releases the held reference.
      */
@@ -213,8 +219,8 @@ class SharedPtr {
      */
     SharedPtr(T *pointer, detail::ControlBlock *control) noexcept;
 
-    T                    *m_pointer; ///< Owned pointer; null when empty.
-    detail::ControlBlock *m_control; ///< Control block; null when empty.
+    T                    *m_pointer;    ///< Owned pointer; null when empty.
+    detail::ControlBlock *m_control;    ///< Control block; null when empty.
 };
 
 /**

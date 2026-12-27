@@ -14,45 +14,45 @@ namespace gpio {
  *          (Section 2.2).
  */
 enum class GPIOPin : base::types::U8 {
-    PA0  = 0x00, ///< PA0.
-    PA1  = 0x01, ///< PA1.
-    PA2  = 0x02, ///< PA2.
-    PA3  = 0x03, ///< PA3.
-    PA4  = 0x04, ///< PA4.
-    PA5  = 0x05, ///< PA5.
-    PA6  = 0x06, ///< PA6.
-    PA7  = 0x07, ///< PA7.
-    PA8  = 0x08, ///< PA8.
-    PA9  = 0x09, ///< PA9.
-    PA10 = 0x0A, ///< PA10.
-    PA11 = 0x0B, ///< PA11.
-    PA12 = 0x0C, ///< PA12.
-    PA13 = 0x0D, ///< PA13.
-    PA14 = 0x0E, ///< PA14.
-    PA15 = 0x0F, ///< PA15.
-    PB0  = 0x10, ///< PB0.
-    PB1  = 0x11, ///< PB1.
-    PB2  = 0x12, ///< PB2.
-    PB3  = 0x13, ///< PB3.
-    PB4  = 0x14, ///< PB4.
-    PB5  = 0x15, ///< PB5.
-    PB6  = 0x16, ///< PB6.
-    PB7  = 0x17, ///< PB7.
-    PB8  = 0x18, ///< PB8.
-    PB9  = 0x19, ///< PB9.
-    PB10 = 0x1A, ///< PB10.
-    PB11 = 0x1B, ///< PB11.
-    PB12 = 0x1C, ///< PB12.
-    PB13 = 0x1D, ///< PB13.
-    PB14 = 0x1E, ///< PB14.
-    PB15 = 0x1F, ///< PB15.
-    PC13 = 0x2D, ///< PC13.
-    PC14 = 0x2E, ///< PC14.
-    PC15 = 0x2F, ///< PC15.
-    PF0  = 0x50, ///< PF0.
-    PF1  = 0x51, ///< PF1.
-    PF6  = 0x56, ///< PF6.
-    PF7  = 0x57, ///< PF7.
+    PA0  = 0x00,    ///< PA0.
+    PA1  = 0x01,    ///< PA1.
+    PA2  = 0x02,    ///< PA2.
+    PA3  = 0x03,    ///< PA3.
+    PA4  = 0x04,    ///< PA4.
+    PA5  = 0x05,    ///< PA5.
+    PA6  = 0x06,    ///< PA6.
+    PA7  = 0x07,    ///< PA7.
+    PA8  = 0x08,    ///< PA8.
+    PA9  = 0x09,    ///< PA9.
+    PA10 = 0x0A,    ///< PA10.
+    PA11 = 0x0B,    ///< PA11.
+    PA12 = 0x0C,    ///< PA12.
+    PA13 = 0x0D,    ///< PA13.
+    PA14 = 0x0E,    ///< PA14.
+    PA15 = 0x0F,    ///< PA15.
+    PB0  = 0x10,    ///< PB0.
+    PB1  = 0x11,    ///< PB1.
+    PB2  = 0x12,    ///< PB2.
+    PB3  = 0x13,    ///< PB3.
+    PB4  = 0x14,    ///< PB4.
+    PB5  = 0x15,    ///< PB5.
+    PB6  = 0x16,    ///< PB6.
+    PB7  = 0x17,    ///< PB7.
+    PB8  = 0x18,    ///< PB8.
+    PB9  = 0x19,    ///< PB9.
+    PB10 = 0x1A,    ///< PB10.
+    PB11 = 0x1B,    ///< PB11.
+    PB12 = 0x1C,    ///< PB12.
+    PB13 = 0x1D,    ///< PB13.
+    PB14 = 0x1E,    ///< PB14.
+    PB15 = 0x1F,    ///< PB15.
+    PC13 = 0x2D,    ///< PC13.
+    PC14 = 0x2E,    ///< PC14.
+    PC15 = 0x2F,    ///< PC15.
+    PF0  = 0x50,    ///< PF0.
+    PF1  = 0x51,    ///< PF1.
+    PF6  = 0x56,    ///< PF6.
+    PF7  = 0x57,    ///< PF7.
 };
 
 /**
@@ -63,16 +63,16 @@ enum class GPIOPin : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(GPIOPin value) noexcept;
+constexpr base::collection::StringView to_text(GPIOPin value) noexcept;
 
 /**
  * @brief   Pin direction and peripheral multiplexing mode.
  */
 enum class Mode : base::types::U8 {
-    Input,     ///< Digital input.
-    Output,    ///< Digital output.
-    Alternate, ///< Peripheral alternate function.
-    Analog,    ///< Analog mode.
+    Input,      ///< Digital input.
+    Output,     ///< Digital output.
+    Alternate,  ///< Peripheral alternate function.
+    Analog,     ///< Analog mode.
 };
 
 /**
@@ -83,14 +83,14 @@ enum class Mode : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(Mode value) noexcept;
+constexpr base::collection::StringView to_text(Mode value) noexcept;
 
 /**
  * @brief   Output driver type.
  */
 enum class Output : base::types::U8 {
-    PushPull,  ///< Push-pull driver.
-    OpenDrain, ///< Open-drain driver.
+    PushPull,   ///< Push-pull driver.
+    OpenDrain,  ///< Open-drain driver.
 };
 
 /**
@@ -101,15 +101,15 @@ enum class Output : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(Output value) noexcept;
+constexpr base::collection::StringView to_text(Output value) noexcept;
 
 /**
  * @brief   Input pull configuration.
  */
 enum class Pull : base::types::U8 {
-    Floating, ///< No pull resistor.
-    Up,       ///< Internal pull-up.
-    Down,     ///< Internal pull-down.
+    Floating,   ///< No pull resistor.
+    Up,         ///< Internal pull-up.
+    Down,       ///< Internal pull-down.
 };
 
 /**
@@ -120,15 +120,15 @@ enum class Pull : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(Pull value) noexcept;
+constexpr base::collection::StringView to_text(Pull value) noexcept;
 
 /**
  * @brief   EXTI edge trigger selection.
  */
 enum class Trigger : base::types::U8 {
-    Rising,  ///< Rising edge.
-    Falling, ///< Falling edge.
-    Both,    ///< Both edges.
+    Rising,     ///< Rising edge.
+    Falling,    ///< Falling edge.
+    Both,       ///< Both edges.
 };
 
 /**
@@ -139,17 +139,20 @@ enum class Trigger : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(Trigger value) noexcept;
+constexpr base::collection::StringView to_text(Trigger value) noexcept;
 
 /**
  * @brief   Complete configuration of one pin.
  */
 struct PinConfig {
-    Mode            mode; ///< Pin direction and multiplexing mode.
-    Output          output = Output::PushPull; ///< Output driver type.
-    Pull            pull   = Pull::Floating;   ///< Input pull configuration.
-    base::types::U8 af
-        = 0; ///< Alternate function number, `Mode::Alternate` only.
+    // Direction and driver.
+    Mode   mode;                        ///< Pin direction and mux mode.
+    Output output = Output::PushPull;   ///< Output driver type.
+
+    // Input and alternate function.
+    Pull            pull = Pull::Floating;  ///< Input pull configuration.
+    base::types::U8 af   = 0;               ///< Alternate function number,
+                                            ///< `Mode::Alternate` only.
 };
 
 /**

@@ -27,7 +27,7 @@ enum class Event : base::types::U16 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(Event value) noexcept;
+constexpr base::collection::StringView to_text(Event value) noexcept;
 
 /**
  * @brief   Selects the console.
@@ -45,7 +45,7 @@ enum class Which : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(Which value) noexcept;
+constexpr base::collection::StringView to_text(Which value) noexcept;
 
 /**
  * @brief   Move-only handle for one contiguous TX ring segment.
@@ -57,6 +57,7 @@ base::collection::StringView to_text(Which value) noexcept;
  */
 class TxSegment {
   public:
+    // Lifetime.
     /**
      * @brief   Creates an empty handle owning no ring range.
      */
@@ -89,6 +90,7 @@ class TxSegment {
      */
     ~TxSegment() noexcept;
 
+    // Inspection.
     /**
      * @brief   Returns the segment start in the TX ring.
      *
@@ -114,6 +116,7 @@ class TxSegment {
  */
 class Port : public base::event::IWatched<Event> {
   public:
+    // Lifetime.
     /**
      * @brief           Creates the port and enables it.
      *
@@ -133,6 +136,7 @@ class Port : public base::event::IWatched<Event> {
      */
     ~Port() noexcept;
 
+    // Transmission.
     /**
      * @brief       Starts one TX ring segment on the wire.
      *

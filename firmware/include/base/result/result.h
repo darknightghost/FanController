@@ -22,6 +22,7 @@ template<typename T, typename E>
     requires(! base::traits::IsVoid<T> && ! base::traits::IsVoid<E>)
 class Result {
   public:
+    // Lifetime.
     /**
      * @brief       Copies the held alternative.
      *
@@ -55,6 +56,7 @@ class Result {
      */
     ~Result() noexcept;
 
+    // State and payload access.
     /**
      * @brief   Reports whether the success payload is held.
      *

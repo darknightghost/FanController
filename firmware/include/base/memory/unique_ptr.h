@@ -18,6 +18,7 @@ template<typename T>
     requires(! base::traits::IsVoid<T>)
 class UniquePtr {
   public:
+    // Lifetime.
     /**
      * @brief   Creates an empty pointer.
      */
@@ -51,6 +52,7 @@ class UniquePtr {
      */
     ~UniquePtr() noexcept;
 
+    // Ownership.
     /**
      * @brief   Returns the owned pointer without releasing it.
      *
@@ -70,6 +72,7 @@ class UniquePtr {
      */
     void reset(T *pointer = nullptr) noexcept;
 
+    // Object access.
     /**
      * @brief   Dereferences the owned object.
      *
@@ -94,7 +97,7 @@ class UniquePtr {
     explicit operator bool() const noexcept;
 
   private:
-    T *m_pointer; ///< Owned object; null when empty.
+    T *m_pointer;   ///< Owned object; null when empty.
 };
 
 /**
@@ -110,6 +113,7 @@ template<typename T>
     requires(! base::traits::IsVoid<T>)
 class UniquePtr<T[]> {
   public:
+    // Lifetime.
     /**
      * @brief   Creates an empty pointer.
      */
@@ -143,6 +147,7 @@ class UniquePtr<T[]> {
      */
     ~UniquePtr() noexcept;
 
+    // Ownership.
     /**
      * @brief   Returns the owned array pointer without releasing it.
      *
@@ -162,6 +167,7 @@ class UniquePtr<T[]> {
      */
     void reset(T *pointer = nullptr) noexcept;
 
+    // Element access.
     /**
      * @brief       Accesses one element.
      *
@@ -180,7 +186,7 @@ class UniquePtr<T[]> {
     explicit operator bool() const noexcept;
 
   private:
-    T *m_pointer; ///< Owned array; null when empty.
+    T *m_pointer;   ///< Owned array; null when empty.
 };
 
 /**

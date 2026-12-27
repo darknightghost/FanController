@@ -187,13 +187,22 @@ being repeated.
   stays the only authority. A function with no declaration (`static`, anonymous namespace,
   file-local callback) carries the full block at its definition instead; `@param` or `@return`
   text in a `.cpp` file is correct only for such functions.
-- Header members, constants and enumerators get a one-line `///<` trailing comment saying what
-  the value is: bounds, unit, subject; the sentence ends with a period. Units and coordinate
-  systems are mandatory for numeric members. The why is not derived there; point at this file
-  or the design section (`see design 2.6`). When a declaration no longer fits, fold it and keep
-  the trailing comment on the second line. Group class members by purpose, one intent comment
-  per group and a blank line between groups. A constant that exists only in a `.cpp` gets a
-  grouped `//` comment above its group instead, because the why rarely fits on one line.
+- Header members, constants and enumerators get a `///<` trailing comment saying what the value
+  is: bounds, unit, subject; the sentence ends with a period. Units and coordinate systems are
+  mandatory for numeric members. The why is not derived there; point at this file or the design
+  section (`see design 2.6`). Within each contiguous declaration block or purpose group, align
+  trailing `///<` comments to the next 4-column tab stop after the longest declaration line
+  (`((max_code_length / 4) + 1) * 4`). Wrap comment text at the 80-column limit and align each
+  continuation line to the same comment column with `///< `; when a declaration no longer fits,
+  fold it and keep the trailing comment on the second line.
+- Group class and struct data members by purpose in declaration order: one `//` comment above
+  the first member of each group saying what the group holds, and a blank line between groups;
+  never reorder fields to make groups. Group methods the same way when a class has many
+  methods: one `//` comment above the first method of each purpose group and a blank line
+  between groups. Group comments are capitalized, end with a period, and sit directly above the
+  first declaration's Doxygen block (for example `// Lifetime.`). A constant that exists only
+  in a `.cpp` gets a grouped `//` comment above its group instead, because the why rarely fits
+  on one line.
 - A function with three or more logical steps (sample, validate, compute, apply, publish) opens
   each blank-line-separated section with a one-line intent comment: verb first, capitalized,
   period, same indentation (`// Get samples.`, `// Apply limits.`, `// Publish.`). Short

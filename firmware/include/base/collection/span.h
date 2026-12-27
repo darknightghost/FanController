@@ -15,6 +15,7 @@ template<typename T>
              && base::traits::IsObject<base::traits::RemoveCv<T>>)
 class Span {
   public:
+    // Construction.
     /**
      * @brief   Creates an empty view.
      */
@@ -29,6 +30,8 @@ class Span {
      * @param[in]   size    Element count.
      */
     constexpr Span(T *data, base::types::Size size) noexcept;
+
+    // Element access and size.
     /**
      * @brief   Returns the start of the viewed range.
      *

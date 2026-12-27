@@ -9,21 +9,24 @@
  * @brief   Why the MCU last reset.
  */
 enum class ResetCause : base::types::U8 {
-    PowerOn,  ///< Power-on or brown-out reset.
-    Software, ///< `SYSRESETREQ` from `platform::reboot()`.
-    Watchdog, ///< FWDGT timeout reset.
-    Fault,    ///< Abnormal reboot marker with captured CPU fault status.
-    Other,    ///< Any other reset source.
+    PowerOn,    ///< Power-on or brown-out reset.
+    Software,   ///< `SYSRESETREQ` from `platform::reboot()`.
+    Watchdog,   ///< FWDGT timeout reset.
+    Fault,      ///< Abnormal reboot marker with captured CPU fault status.
+    Other,      ///< Any other reset source.
 };
 
 /**
  * @brief   Reset cause and fault registers captured at boot.
  */
 struct ResetInfo {
-    ResetCause       cause; ///< Reset cause decoded at startup.
+    // Reset source.
+    ResetCause cause;   ///< Reset cause decoded at startup.
+
+    // Captured fault status.
     base::types::U32 cfsr;  ///< Captured `CFSR`; meaningful only for `Fault`.
     base::types::U32 hfsr;  ///< Captured `HFSR`; meaningful only for `Fault`.
-    base::types::U32 pc; ///< Captured stacked PC; meaningful only for `Fault`.
+    base::types::U32 pc;    ///< Captured stacked PC; valid only for `Fault`.
 };
 
 /**
@@ -34,7 +37,7 @@ struct ResetInfo {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(ResetCause value) noexcept;
+constexpr base::collection::StringView to_text(ResetCause value) noexcept;
 
 namespace platform {
 
@@ -48,24 +51,31 @@ inline constexpr base::types::U32 CPU_TARGET_HZ = 84'000'000;
  *          Hz values.
  */
 struct Clocks {
-    base::types::U32 hxtal_hz;   ///< Selected HXTAL frequency, Hz.
-    base::types::U32 pll_prediv; ///< PLL input divider factor, 1 or 2.
-    base::types::U32 pll_mul;    ///< PLL multiplier factor, 2 to 32.
-    base::types::U32 pll_mf;  ///< PLL multiplier field encoding, `pll_mul - 2`.
-    base::types::U32 ahb_div; ///< AHB prescaler factor, 1.
-    base::types::U32 apb1_div;   ///< APB1 prescaler factor, 1 to 16.
-    base::types::U32 apb2_div;   ///< APB2 prescaler factor, 1 to 16.
-    base::types::U32 cpu_hz;     ///< Core clock frequency, Hz.
-    base::types::U32 ahb_hz;     ///< AHB clock frequency, Hz.
-    base::types::U32 apb1_hz;    ///< APB1 clock frequency, Hz.
-    base::types::U32 apb2_hz;    ///< APB2 clock frequency, Hz.
-    base::types::U32 timer0_hz;  ///< TIMER0 kernel clock, Hz.
-    base::types::U32 timer1_hz;  ///< TIMER1 kernel clock, Hz.
-    base::types::U32 timer2_hz;  ///< TIMER2 kernel clock, Hz.
-    base::types::U32 timer13_hz; ///< TIMER13 kernel clock, Hz.
-    base::types::U32 timer14_hz; ///< TIMER14 kernel clock, Hz.
-    base::types::U32 timer15_hz; ///< TIMER15 kernel clock, Hz.
-    base::types::U32 timer16_hz; ///< TIMER16 kernel clock, Hz.
+    // PLL selection.
+    base::types::U32 hxtal_hz;      ///< Selected HXTAL frequency, Hz.
+    base::types::U32 pll_prediv;    ///< PLL input divider factor, 1 or 2.
+    base::types::U32 pll_mul;       ///< PLL multiplier factor, 2 to 32.
+    base::types::U32 pll_mf;        ///< PLL multiplier field, `pll_mul - 2`.
+
+    // Bus prescalers.
+    base::types::U32 ahb_div;   ///< AHB prescaler factor, 1.
+    base::types::U32 apb1_div;  ///< APB1 prescaler factor, 1 to 16.
+    base::types::U32 apb2_div;  ///< APB2 prescaler factor, 1 to 16.
+
+    // Derived bus clocks.
+    base::types::U32 cpu_hz;    ///< Core clock frequency, Hz.
+    base::types::U32 ahb_hz;    ///< AHB clock frequency, Hz.
+    base::types::U32 apb1_hz;   ///< APB1 clock frequency, Hz.
+    base::types::U32 apb2_hz;   ///< APB2 clock frequency, Hz.
+
+    // Derived timer clocks.
+    base::types::U32 timer0_hz;     ///< TIMER0 kernel clock, Hz.
+    base::types::U32 timer1_hz;     ///< TIMER1 kernel clock, Hz.
+    base::types::U32 timer2_hz;     ///< TIMER2 kernel clock, Hz.
+    base::types::U32 timer13_hz;    ///< TIMER13 kernel clock, Hz.
+    base::types::U32 timer14_hz;    ///< TIMER14 kernel clock, Hz.
+    base::types::U32 timer15_hz;    ///< TIMER15 kernel clock, Hz.
+    base::types::U32 timer16_hz;    ///< TIMER16 kernel clock, Hz.
 };
 
 /**
@@ -188,17 +198,17 @@ static_assert(Clk.apb2_hz <= 42'000'000);
  * @brief   Virtual interrupt numbers of the registered sources.
  */
 enum class Irq : base::types::U8 {
-    Timer14,   ///< TIMER14 wrap interrupt.
-    DmaUsart0, ///< DMA0 channel servicing USART0.
-    DmaUsart1, ///< DMA0 channel servicing USART1.
-    Usart0,    ///< USART0 global interrupt.
-    Usart1,    ///< USART1 global interrupt.
-    SysTick,   ///< Cortex-M4 SysTick timer.
-    Exti0,     ///< EXTI line 0 (fan F3 FG).
-    Exti1,     ///< EXTI line 1 (fan F5 FG).
-    Exti4,     ///< EXTI line 4 (fan F2 FG).
-    Exti7,     ///< EXTI line 7 (fan F1 FG).
-    Exti15,    ///< EXTI line 15 (PA15 undervoltage input).
+    Timer14,    ///< TIMER14 wrap interrupt.
+    DmaUsart0,  ///< DMA0 channel servicing USART0.
+    DmaUsart1,  ///< DMA0 channel servicing USART1.
+    Usart0,     ///< USART0 global interrupt.
+    Usart1,     ///< USART1 global interrupt.
+    SysTick,    ///< Cortex-M4 SysTick timer.
+    Exti0,      ///< EXTI line 0 (fan F3 FG).
+    Exti1,      ///< EXTI line 1 (fan F5 FG).
+    Exti4,      ///< EXTI line 4 (fan F2 FG).
+    Exti7,      ///< EXTI line 7 (fan F1 FG).
+    Exti15,     ///< EXTI line 15 (PA15 undervoltage input).
 };
 
 /**
@@ -209,7 +219,7 @@ enum class Irq : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(Irq value) noexcept;
+constexpr base::collection::StringView to_text(Irq value) noexcept;
 
 /**
  * @brief   An interrupt service routine.

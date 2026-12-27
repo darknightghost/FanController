@@ -8,12 +8,15 @@ namespace base::diagnostics {
  * @brief   RAM usage counters.
  */
 struct RamStats {
-    base::types::U32 used;        ///< Static bytes plus allocated heap bytes.
-    base::types::U32 total;       ///< SRAM size in bytes.
-    base::types::U32 static_size; ///< `.data` and `.bss` bytes.
-    base::types::U32 heap_used;   ///< Allocated heap bytes.
-    base::types::U32 heap_total;  ///< Heap arena bytes.
-    base::types::U32 stack_peak;  ///< Sum of stack high-water marks, bytes.
+    // Memory totals.
+    base::types::U32 used;  ///< Static bytes plus allocated heap bytes.
+    base::types::U32 total; ///< SRAM size in bytes.
+
+    // Region breakdown.
+    base::types::U32 static_size;   ///< `.data` and `.bss` bytes.
+    base::types::U32 heap_used;     ///< Allocated heap bytes.
+    base::types::U32 heap_total;    ///< Heap arena bytes.
+    base::types::U32 stack_peak;    ///< Sum of stack high-water marks, bytes.
 };
 
 /**

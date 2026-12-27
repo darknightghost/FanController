@@ -36,15 +36,15 @@ enum class Event : base::types::U16 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(Event value) noexcept;
+constexpr base::collection::StringView to_text(Event value) noexcept;
 
 /**
  * @brief   Result of a reset/presence cycle.
  */
 enum class Presence : base::types::U8 {
-    Absent,   ///< No device answered the reset pulse.
-    Present,  ///< At least one device answered.
-    StuckLow, ///< The line stayed low after release; the pin was restarted.
+    Absent,     ///< No device answered the reset pulse.
+    Present,    ///< At least one device answered.
+    StuckLow,   ///< The line stayed low after release; the pin was restarted.
 };
 
 /**
@@ -55,14 +55,14 @@ enum class Presence : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(Presence value) noexcept;
+constexpr base::collection::StringView to_text(Presence value) noexcept;
 
 /**
  * @brief   Selects the bus.
  */
 enum class Which : base::types::U8 {
-    Ctrl, ///< Control-point bus on PB5.
-    Env,  ///< Ambient bus on PB6.
+    Ctrl,   ///< Control-point bus on PB5.
+    Env,    ///< Ambient bus on PB6.
 };
 
 /**
@@ -73,14 +73,14 @@ enum class Which : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(Which value) noexcept;
+constexpr base::collection::StringView to_text(Which value) noexcept;
 
 /**
  * @brief   One device's 64-bit ROM code.
  */
 struct RomId {
     base::types::U64
-        value; ///< Family code in the low byte, CRC8 in the top byte.
+        value;  ///< Family code in the low byte, CRC8 in the top byte.
 };
 
 /**
@@ -124,6 +124,7 @@ using SearchDoneCallback = base::event::EventCallback<base::types::U8>;
  */
 class Bus : public base::event::IWatched<Event> {
   public:
+    // Lifetime.
     /**
      * @brief       Creates the interface of one bus.
      *
@@ -140,6 +141,7 @@ class Bus : public base::event::IWatched<Event> {
      */
     ~Bus() noexcept;
 
+    // Bus transactions.
     /**
      * @brief   Starts a reset/presence cycle.
      *
@@ -184,6 +186,8 @@ class Bus : public base::event::IWatched<Event> {
      * @return      False while the bus holds a request.
      */
     bool search(base::collection::Span<RomId> out) noexcept;
+
+    // Cancellation.
     /**
      * @brief   Cancels any operation in flight and returns the bus to idle
      *          high.
@@ -223,7 +227,7 @@ void init() noexcept;
  */
 template<>
 struct base::event::EventCallbackRegister<one_wire::Event::ResetDone> {
-    using type = one_wire::ResetDoneCallback; ///< Reset completion callback.
+    using Type = one_wire::ResetDoneCallback;   ///< Reset completion callback.
 };
 
 /**
@@ -231,5 +235,5 @@ struct base::event::EventCallbackRegister<one_wire::Event::ResetDone> {
  */
 template<>
 struct base::event::EventCallbackRegister<one_wire::Event::SearchDone> {
-    using type = one_wire::SearchDoneCallback; ///< Search completion callback.
+    using Type = one_wire::SearchDoneCallback;  ///< Search completion callback.
 };

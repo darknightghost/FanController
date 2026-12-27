@@ -17,10 +17,10 @@ inline constexpr base::types::U32 LOG_DEVICE_CAPACITY = 4;
  * @brief   Severity of one log entry.
  */
 enum class LogLevel : base::types::U8 {
-    Error,   ///< Severe fault or protective action.
-    Warning, ///< Degraded condition that still runs.
-    Info,    ///< State transition, result or request.
-    Debug,   ///< Development detail.
+    Error,      ///< Severe fault or protective action.
+    Warning,    ///< Degraded condition that still runs.
+    Info,       ///< State transition, result or request.
+    Debug,      ///< Development detail.
 };
 
 /**
@@ -31,7 +31,7 @@ enum class LogLevel : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(LogLevel value) noexcept;
+constexpr base::collection::StringView to_text(LogLevel value) noexcept;
 
 /**
  * @brief   One transient log record.
@@ -43,12 +43,16 @@ base::collection::StringView to_text(LogLevel value) noexcept;
  *          and is not retained after the call returns.
  */
 struct LogEntry {
+    // Entry metadata.
     clock::SteadyClock::TimePoint time;     ///< Uptime, milliseconds.
     base::types::U32              sequence; ///< 32-bit call counter; wraps.
     LogLevel                      level;    ///< Entry severity.
-    base::collection::StringView  module; ///< Source namespace's module token.
-    base::collection::LinearBuffer
-        text; ///< Message bytes, capacity `LOG_TEXT_CAPACITY`.
+    base::collection::StringView  module;   ///< Source namespace's module
+                                            ///< token.
+
+    // Message text.
+    base::collection::LinearBuffer text;    ///< Message bytes, capacity
+                                            ///< `LOG_TEXT_CAPACITY`.
 };
 
 namespace log {
@@ -67,6 +71,7 @@ void init() noexcept;
  */
 class DeviceHandle {
   public:
+    // Lifetime.
     /**
      * @brief   Creates an empty handle that owns no registration.
      */
@@ -108,6 +113,7 @@ class DeviceHandle {
      */
     ~DeviceHandle() noexcept;
 
+    // Registration state.
     /**
      * @brief   Reports whether this handle owns a registration.
      *

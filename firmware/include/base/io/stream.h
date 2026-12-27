@@ -10,7 +10,7 @@ namespace base::io {
  * @brief   Event posted when an input stream has data to read.
  */
 enum class InputEvent : base::types::U16 {
-    ReadReady, ///< At least one byte can be read or a line is complete.
+    ReadReady,  ///< At least one byte can be read or a line is complete.
 };
 
 /**

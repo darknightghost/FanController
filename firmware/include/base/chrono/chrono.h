@@ -13,13 +13,14 @@ namespace base::chrono {
  */
 template<base::types::S64 Num, base::types::S64 Den>
 struct Ratio {
-    static constexpr base::types::S64 NUM = Num; ///< Ratio numerator.
-    static constexpr base::types::S64 DEN = Den; ///< Ratio denominator.
+    // Ratio terms.
+    static constexpr base::types::S64 NUM = Num;    ///< Ratio numerator.
+    static constexpr base::types::S64 DEN = Den;    ///< Ratio denominator.
 };
 
-using Second = Ratio<1, 1>;       ///< A tick of one second.
-using Milli  = Ratio<1, 1000>;    ///< A tick of one millisecond.
-using Micro  = Ratio<1, 1000000>; ///< A tick of one microsecond.
+using Second = Ratio<1, 1>;         ///< A tick of one second.
+using Milli  = Ratio<1, 1000>;      ///< A tick of one millisecond.
+using Micro  = Ratio<1, 1000000>;   ///< A tick of one microsecond.
 
 /**
  * @brief   Whether `Period` is a ratio tag with `NUM` and `DEN` members.
@@ -59,6 +60,7 @@ template<typename Rep, typename Period>
     requires(ChronoRep<Rep> && ChronoPeriod<Period>)
 class Duration {
   public:
+    // Lifetime.
     /**
      * @brief   Creates a zero duration.
      */
@@ -69,6 +71,8 @@ class Duration {
      * @param[in]   count   Tick count.
      */
     constexpr explicit Duration(Rep count) : m_count(count) {}
+
+    // Observation.
     /**
      * @brief   Returns the raw tick count.
      *
@@ -346,6 +350,7 @@ template<typename Duration>
     requires ChronoDuration<Duration>
 class TimePoint {
   public:
+    // Lifetime.
     /**
      * @brief   Creates an epoch instant.
      */
@@ -358,6 +363,8 @@ class TimePoint {
     constexpr explicit TimePoint(Duration since_epoch) :
         m_since_epoch(since_epoch)
     {}
+
+    // Observation.
     /**
      * @brief   Returns the duration since the epoch.
      *
@@ -369,14 +376,12 @@ class TimePoint {
     }
 
   private:
-    Duration m_since_epoch {}; ///< Duration since the epoch.
+    Duration m_since_epoch {};  ///< Duration since the epoch.
 };
 
-using Seconds = Duration<base::types::S64, Second>; ///< A count of seconds.
-using Milliseconds
-    = Duration<base::types::S64, Milli>; ///< A count of milliseconds.
-using Microseconds
-    = Duration<base::types::S64, Micro>; ///< A count of microseconds.
+using Seconds      = Duration<base::types::S64, Second>;    ///< Seconds.
+using Milliseconds = Duration<base::types::S64, Milli>;     ///< Milliseconds.
+using Microseconds = Duration<base::types::S64, Micro>;     ///< Microseconds.
 
 /**
  * @brief       Adds a duration to an instant modulo 2^64 ticks.

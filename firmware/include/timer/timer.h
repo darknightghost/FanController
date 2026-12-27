@@ -21,11 +21,11 @@ static_assert(PWM_ARR <= 0xFFFF);
  * @brief   Fan channel PWM output.
  */
 enum class PwmChannel : base::types::U8 {
-    Fan1, ///< FAN1 F1 PWM on PA6, TIMER15_CH0.
-    Fan2, ///< FAN2 F2 PWM on PA0, TIMER1_CH0.
-    Fan3, ///< FAN3 F3 PWM on PA1, TIMER1_CH1.
-    Fan4, ///< FAN4 F4 PWM on PA11, TIMER0_CH3.
-    Fan5, ///< FAN5 F5 PWM on PA8, TIMER0_CH0.
+    Fan1,   ///< FAN1 F1 PWM on PA6, TIMER15_CH0.
+    Fan2,   ///< FAN2 F2 PWM on PA0, TIMER1_CH0.
+    Fan3,   ///< FAN3 F3 PWM on PA1, TIMER1_CH1.
+    Fan4,   ///< FAN4 F4 PWM on PA11, TIMER0_CH3.
+    Fan5,   ///< FAN5 F5 PWM on PA8, TIMER0_CH0.
 };
 
 /**
@@ -36,7 +36,7 @@ enum class PwmChannel : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(PwmChannel value) noexcept;
+constexpr base::collection::StringView to_text(PwmChannel value) noexcept;
 
 /**
  * @brief   Initializes the five fan PWM outputs and the F4 tachometer counter.

@@ -140,7 +140,7 @@ namespace detail {
  */
 template<bool Condition, typename TrueType, typename FalseType>
 struct ConditionalSelector {
-    using Type = TrueType; ///< Selected type.
+    using Type = TrueType;  ///< Selected type.
 };
 
 /**

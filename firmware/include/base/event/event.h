@@ -38,6 +38,7 @@ template<typename... Args>
     requires EventArguments<Args...>
 class EventCallback {
   public:
+    // Lifetime.
     /**
      * @brief   Creates an empty callback.
      */
@@ -77,6 +78,7 @@ class EventCallback {
      */
     ~EventCallback() noexcept;
 
+    // Callable binding.
     /**
      * @brief       Stores a callable compatible with `Args...`.
      *
@@ -90,6 +92,7 @@ class EventCallback {
         requires CallableWith<base::traits::RemoveCvref<F>, Args...>
     explicit EventCallback(F &&callable) noexcept;
 
+    // Invocation and inspection.
     /**
      * @brief       Invokes the stored callable; does nothing when empty.
      *
@@ -120,7 +123,8 @@ class EventCallback {
 template<auto Event>
     requires base::traits::IsEnum<decltype(Event)>
 struct EventCallbackRegister {
-    using type = EventCallback<>; ///< Nullary callback for events without data.
+    using Type = EventCallback<>;   ///< Nullary callback for events without
+                                    ///< data.
 };
 
 /**
@@ -136,7 +140,7 @@ struct EventCallbackRegister {
 template<auto Event, typename F>
 concept MatchesEventCallback
     = base::traits::IsEnum<decltype(Event)> && requires(F &&callable) {
-          static_cast<typename EventCallbackRegister<Event>::type>(
+          static_cast<typename EventCallbackRegister<Event>::Type>(
               static_cast<F &&>(callable));
       };
 
@@ -148,6 +152,7 @@ concept MatchesEventCallback
  */
 class IWatchedImpl {
   protected:
+    // Lifetime.
     /**
      * @brief   Creates a service with no watcher registrations.
      */
@@ -173,6 +178,7 @@ template<typename Event>
     requires base::traits::IsEnum<Event>
 class IWatched : public IWatchedImpl {
   protected:
+    // Lifetime.
     /**
      * @brief   Creates a service with no watcher registrations.
      */
@@ -183,6 +189,7 @@ class IWatched : public IWatchedImpl {
     ~IWatched() noexcept;
 
   public:
+    // Event posting.
     /**
      * @brief       Posts one event value with optional inline arguments.
      *

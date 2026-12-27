@@ -4,18 +4,18 @@
 
 namespace base::types {
 
-using U8      = __UINT8_TYPE__;   ///< 8-bit unsigned integer.
-using U16     = __UINT16_TYPE__;  ///< 16-bit unsigned integer.
-using U32     = __UINT32_TYPE__;  ///< 32-bit unsigned integer.
-using U64     = __UINT64_TYPE__;  ///< 64-bit unsigned integer.
-using S8      = __INT8_TYPE__;    ///< 8-bit signed integer.
-using S16     = __INT16_TYPE__;   ///< 16-bit signed integer.
-using S32     = __INT32_TYPE__;   ///< 32-bit signed integer.
-using S64     = __INT64_TYPE__;   ///< 64-bit signed integer.
-using UintPtr = __UINTPTR_TYPE__; ///< Pointer-sized unsigned integer.
-using IntPtr  = __INTPTR_TYPE__;  ///< Pointer-sized signed integer.
-using F32     = float;            ///< IEEE binary32 floating point.
-using F64     = double;           ///< IEEE binary64 floating point.
+using U8      = __UINT8_TYPE__;     ///< 8-bit unsigned integer.
+using U16     = __UINT16_TYPE__;    ///< 16-bit unsigned integer.
+using U32     = __UINT32_TYPE__;    ///< 32-bit unsigned integer.
+using U64     = __UINT64_TYPE__;    ///< 64-bit unsigned integer.
+using S8      = __INT8_TYPE__;      ///< 8-bit signed integer.
+using S16     = __INT16_TYPE__;     ///< 16-bit signed integer.
+using S32     = __INT32_TYPE__;     ///< 32-bit signed integer.
+using S64     = __INT64_TYPE__;     ///< 64-bit signed integer.
+using UintPtr = __UINTPTR_TYPE__;   ///< Pointer-sized unsigned integer.
+using IntPtr  = __INTPTR_TYPE__;    ///< Pointer-sized signed integer.
+using F32     = float;              ///< IEEE binary32 floating point.
+using F64     = double;             ///< IEEE binary64 floating point.
 
 static_assert(sizeof(F32) == 4, "F32 must be 32 bits");
 static_assert(sizeof(F64) == 8, "F64 must be 64 bits");
@@ -148,6 +148,6 @@ template<typename To>
     requires base::traits::IsIntegral<To>
 constexpr To to_integer(Byte value) noexcept;
 
-using Size = UintPtr; ///< Bytes or elements; a plain alias like `size_t`.
+using Size = UintPtr;   ///< Bytes or elements; a plain alias like `size_t`.
 
 } // namespace base::types

@@ -15,11 +15,16 @@ inline constexpr base::collection::StringView LOG_MODULE_NAME
  * @brief   Snapshot of the temperature control service.
  */
 struct TemperatureStatus {
-    sensors::SensorGroupReading ctrl; ///< Latest CTRL group reading.
-    sensors::SensorGroupReading env;  ///< Latest ENV group reading.
-    base::types::U32 cycle_count;     ///< Completed normal cycles since enable.
-    bool             over_temperature; ///< Active over-temperature latch.
-    bool             enabled; ///< Whether the temperature output is enabled.
+    // Sensor readings.
+    sensors::SensorGroupReading ctrl;   ///< Latest CTRL group reading.
+    sensors::SensorGroupReading env;    ///< Latest ENV group reading.
+
+    // Control state.
+    base::types::U32 cycle_count;       ///< Completed normal cycles since
+                                        ///< enable.
+    bool             over_temperature;  ///< Active over-temperature latch.
+    bool             enabled;           ///< Whether the temperature output is
+                                        ///< enabled.
 };
 
 /**

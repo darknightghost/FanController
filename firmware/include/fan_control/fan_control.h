@@ -18,9 +18,9 @@ inline constexpr base::collection::StringView LOG_MODULE_NAME = "fan_control";
  * @brief   Requested mode of one fan channel.
  */
 enum class FanMode : base::types::U8 {
-    Off,     ///< Channel disabled: EN high and PWM duty 0 percent.
-    Percent, ///< Closed-loop speed percentage of `max_rpm`.
-    Full,    ///< 100 percent PWM, open loop, bypassing the speed loop.
+    Off,        ///< Channel disabled: EN high and PWM duty 0 percent.
+    Percent,    ///< Closed-loop speed percentage of `max_rpm`.
+    Full,       ///< 100 percent PWM, open loop, bypassing the speed loop.
 };
 
 /**
@@ -31,7 +31,7 @@ enum class FanMode : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(FanMode value) noexcept;
+constexpr base::collection::StringView to_text(FanMode value) noexcept;
 
 /**
  * @brief   Normalized command for one fan channel.
@@ -41,9 +41,9 @@ base::collection::StringView to_text(FanMode value) noexcept;
  *          in 0 to 100.
  */
 struct FanCommand {
-    FanMode         mode;    ///< Requested channel mode.
-    base::types::U8 percent; ///< Requested speed percentage, percent, 0 to
-                             ///< 100.
+    // Command selection.
+    FanMode         mode;       ///< Requested channel mode.
+    base::types::U8 percent;    ///< Requested speed percentage, 0 to 100.
 };
 
 /**
@@ -67,36 +67,40 @@ enum class FanFaultReason : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(FanFaultReason value) noexcept;
+constexpr base::collection::StringView to_text(FanFaultReason value) noexcept;
 
 /**
  * @brief   Aggregate fault of one fan channel.
  */
 struct FanFault {
-    error_status::FaultLevel level;  ///< Fault severity.
-    FanFaultReason           reason; ///< Cause of the fault.
+    // Fault details.
+    error_status::FaultLevel level;     ///< Fault severity.
+    FanFaultReason           reason;    ///< Cause of the fault.
 };
 
 /**
  * @brief   Published command and measurements of one fan channel.
  */
 struct FanTelemetry {
-    FanCommand       command;     ///< Effective normalized command.
-    base::types::U16 rpm;         ///< Measured speed, RPM.
-    base::types::U8  pwm_percent; ///< Applied PWM duty, percent, 0 to 100.
-    bool             enabled;     ///< Whether the channel is enabled.
-    bool             fg_valid; ///< Whether the latest FG speed sample is valid.
-    FanFault         fault;    ///< Channel fault level and reason.
+    // Command and measurements.
+    FanCommand       command;       ///< Effective normalized command.
+    base::types::U16 rpm;           ///< Measured speed, RPM.
+    base::types::U8  pwm_percent;   ///< Applied PWM duty, percent, 0 to 100.
+
+    // State and fault.
+    bool     enabled;   ///< Whether the channel is enabled.
+    bool     fg_valid;  ///< Whether the latest FG speed sample is valid.
+    FanFault fault;     ///< Channel fault level and reason.
 };
 
 /**
  * @brief   Outcome class of one tested fan.
  */
 enum class TestResult : base::types::U8 {
-    Pass,     ///< Healthy fan.
-    Warning,  ///< Fan runs but is aging or degraded.
-    Severe,   ///< Fan damaged or unable to run.
-    Canceled, ///< Test stopped before this fan's result was committed.
+    Pass,       ///< Healthy fan.
+    Warning,    ///< Fan runs but is aging or degraded.
+    Severe,     ///< Fan damaged or unable to run.
+    Canceled,   ///< Test stopped before this fan's result was committed.
 };
 
 /**
@@ -107,20 +111,21 @@ enum class TestResult : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(TestResult value) noexcept;
+constexpr base::collection::StringView to_text(TestResult value) noexcept;
 
 /**
  * @brief   Detail token accompanying one test result.
  */
 enum class TestDetail : base::types::U8 {
-    Ok,         ///< Healthy result.
-    EarlyAging, ///< 90% to below 95% of `nominal_rpm`.
-    Replace,  ///< 70% to below 90%, or severe below 70% or start only at 100%.
-    NoFg,     ///< No tach feedback appeared during the search.
-    Unstable, ///< Speed did not settle within the test limit.
-    Undervoltage, ///< The test was aborted by undervoltage.
-    Canceled,     ///< The test was canceled or aborted by another protection.
-    OutOfRange,   ///< Full-speed RPM outside 100-20000 RPM.
+    Ok,             ///< Healthy result.
+    EarlyAging,     ///< 90% to below 95% of `nominal_rpm`.
+    Replace,        ///< 70% to below 90%, or severe below 70% or start only at
+                    ///< 100%.
+    NoFg,           ///< No tach feedback appeared during the search.
+    Unstable,       ///< Speed did not settle within the test limit.
+    Undervoltage,   ///< The test was aborted by undervoltage.
+    Canceled,       ///< The test was canceled or aborted by another protection.
+    OutOfRange,     ///< Full-speed RPM outside 100-20000 RPM.
 };
 
 /**
@@ -131,7 +136,7 @@ enum class TestDetail : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(TestDetail value) noexcept;
+constexpr base::collection::StringView to_text(TestDetail value) noexcept;
 
 /**
  * @brief   Outcome of one channel in a factory fan test.
@@ -140,14 +145,14 @@ base::collection::StringView to_text(TestDetail value) noexcept;
  *          updates learned floors or the recorder.
  */
 enum class FactoryFanOutcome : base::types::U8 {
-    Pass,       ///< Full-speed RPM and 50% drop and stop all passed.
-    NoFg,       ///< No valid tach feedback appeared within 10 s.
-    OutOfRange, ///< Stable full-speed RPM outside 100-20000 RPM.
-    UnderSpeed, ///< Stable full RPM below 70 percent of nominal_rpm.
-    Unstable, ///< Speed did not stabilize during the full- or half-speed step.
-    NoDrop,   ///< 50 percent duty produced no measurable RPM drop.
-    StillRunning, ///< FG remained active past the 1 s EN-off stop timeout.
-    Canceled,     ///< Test canceled while this channel was in progress.
+    Pass,           ///< Full-speed RPM and 50% drop and stop all passed.
+    NoFg,           ///< No valid tach feedback appeared within 10 s.
+    OutOfRange,     ///< Stable full-speed RPM outside 100-20000 RPM.
+    UnderSpeed,     ///< Stable full RPM below 70 percent of nominal_rpm.
+    Unstable,       ///< Speed did not stabilize during full or half step.
+    NoDrop,         ///< 50 percent duty produced no measurable RPM drop.
+    StillRunning,   ///< FG remained active past the 1 s EN-off stop timeout.
+    Canceled,       ///< Test canceled while this channel was in progress.
 };
 
 /**
@@ -158,16 +163,17 @@ enum class FactoryFanOutcome : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(FactoryFanOutcome value) noexcept;
+constexpr base::collection::StringView
+    to_text(FactoryFanOutcome value) noexcept;
 
 /**
  * @brief   Events posted by the tester.
  */
 enum class Event : base::types::U16 {
-    FanTested,        ///< One normal test result row is ready.
-    TestDone,         ///< A normal test has finished and posted all rows.
-    FactoryFanTested, ///< One factory fan result row is ready.
-    FactoryTestDone, ///< A factory fan test has finished and left all fans off.
+    FanTested,          ///< One normal test result row is ready.
+    TestDone,           ///< A normal test has finished and posted all rows.
+    FactoryFanTested,   ///< One factory fan result row is ready.
+    FactoryTestDone,    ///< A factory fan test finished with all fans off.
 };
 
 /**
@@ -178,7 +184,7 @@ enum class Event : base::types::U16 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(Event value) noexcept;
+constexpr base::collection::StringView to_text(Event value) noexcept;
 
 /**
  * @brief       Called when one fan's test step commits a result.
@@ -243,10 +249,11 @@ using FactoryTestDoneCallback = base::event::EventCallback<>;
  * @brief   Per-channel outcome of a global setter call.
  */
 enum class FanSetStatus : base::types::U8 {
-    Applied,     ///< The requested command took effect.
-    DefaultFull, ///< No detection data: a speed request was replaced by `Full`.
-    FaultFull,   ///< A severe fan fault forces `Full` over the request.
-    Off,         ///< A stop request took effect.
+    Applied,        ///< The requested command took effect.
+    DefaultFull,    ///< No detection data: a speed request was replaced by
+                    ///< `Full`.
+    FaultFull,      ///< A severe fan fault forces `Full` over the request.
+    Off,            ///< A stop request took effect.
 };
 
 /**
@@ -257,14 +264,15 @@ enum class FanSetStatus : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(FanSetStatus value) noexcept;
+constexpr base::collection::StringView to_text(FanSetStatus value) noexcept;
 
 /**
  * @brief   Effective command and outcome for one channel.
  */
 struct FanSetResult {
-    FanCommand   command; ///< Effective normalized command.
-    FanSetStatus status;  ///< Why that command resulted.
+    // Command and outcome.
+    FanCommand   command;   ///< Effective normalized command.
+    FanSetStatus status;    ///< Why that command resulted.
 };
 
 /**
@@ -284,6 +292,7 @@ struct FanSetResults {
  */
 class Tester : public base::event::IWatched<Event> {
   public:
+    // Lifetime.
     /**
      * @brief   Creates the service object.
      *
@@ -299,6 +308,7 @@ class Tester : public base::event::IWatched<Event> {
      */
     ~Tester() noexcept;
 
+    // Test control.
     /**
      * @brief       Starts an asynchronous test of one fan.
      *
@@ -355,6 +365,7 @@ class Tester : public base::event::IWatched<Event> {
      */
     bool test_factory() noexcept;
 
+    // Cancellation and status.
     /**
      * @brief   Requests cancellation of the active test.
      *
@@ -520,7 +531,7 @@ void init() noexcept;
  */
 template<>
 struct base::event::EventCallbackRegister<fan_control::Event::FanTested> {
-    using type = fan_control::FanTestedCallback; ///< Fan result callback.
+    using Type = fan_control::FanTestedCallback;    ///< Fan result callback.
 };
 
 /**
@@ -529,6 +540,6 @@ struct base::event::EventCallbackRegister<fan_control::Event::FanTested> {
 template<>
 struct base::event::EventCallbackRegister<
     fan_control::Event::FactoryFanTested> {
-    using type
-        = fan_control::FactoryFanTestedCallback; ///< Factory row callback.
+    using Type
+        = fan_control::FactoryFanTestedCallback;    ///< Factory row callback.
 };

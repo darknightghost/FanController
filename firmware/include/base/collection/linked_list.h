@@ -34,6 +34,7 @@ class LinkedList {
      */
     class NodeHandle {
       public:
+        // Lifetime.
         /**
          * @brief   Creates an empty handle.
          */
@@ -67,6 +68,7 @@ class LinkedList {
          */
         ~NodeHandle() noexcept;
 
+        // Held-node access.
         /**
          * @brief   Reports whether a detached node is held.
          *
@@ -95,7 +97,7 @@ class LinkedList {
       private:
         friend class LinkedList;
 
-        Node *m_node; ///< Detached node; null when empty.
+        Node *m_node;   ///< Detached node; null when empty.
     };
 
     /**
@@ -107,6 +109,7 @@ class LinkedList {
      */
     class Iterator {
       public:
+        // Creation and dereference.
         /**
          * @brief   Creates an end iterator.
          */
@@ -130,6 +133,7 @@ class LinkedList {
          */
         T *operator->() const noexcept;
 
+        // Traversal and comparison.
         /**
          * @brief   Advances to the next element.
          *
@@ -165,7 +169,7 @@ class LinkedList {
       private:
         friend class LinkedList;
 
-        Node *m_node; ///< Current node; null at the end.
+        Node *m_node;   ///< Current node; null at the end.
     };
 
     /**
@@ -177,6 +181,7 @@ class LinkedList {
      */
     class ConstIterator {
       public:
+        // Creation and dereference.
         /**
          * @brief   Creates an end iterator.
          */
@@ -200,6 +205,7 @@ class LinkedList {
          */
         const T *operator->() const noexcept;
 
+        // Traversal and comparison.
         /**
          * @brief   Advances to the next element.
          *
@@ -235,9 +241,10 @@ class LinkedList {
       private:
         friend class LinkedList;
 
-        Node *m_node; ///< Current node; null at the end.
+        Node *m_node;   ///< Current node; null at the end.
     };
 
+    // Lifetime.
     /**
      * @brief   Creates an empty list.
      */
@@ -272,6 +279,7 @@ class LinkedList {
      */
     ~LinkedList() noexcept;
 
+    // Size and ends.
     /**
      * @brief   Reports whether the list has no elements.
      *
@@ -314,6 +322,7 @@ class LinkedList {
      */
     const T *back() const noexcept;
 
+    // Iteration.
     /**
      * @brief   Returns the first mutable iterator.
      *
@@ -342,6 +351,7 @@ class LinkedList {
      */
     ConstIterator end() const noexcept;
 
+    // Node insertion.
     /**
      * @brief       Allocates one detached node holding `value`.
      *
@@ -409,6 +419,7 @@ class LinkedList {
      */
     Iterator insert_before(Iterator position, NodeHandle &&node) noexcept;
 
+    // Node removal.
     /**
      * @brief       Unlinks one node and frees it immediately.
      *
@@ -433,6 +444,7 @@ class LinkedList {
      */
     NodeHandle detach(Iterator position) noexcept;
 
+    // List clearing.
     /**
      * @brief   Unlinks and frees every node.
      *
@@ -443,14 +455,18 @@ class LinkedList {
 
   private:
     struct Node {
-        T     value;    ///< Stored element.
+        // Payload.
+        T value;    ///< Stored element.
+
+        // Links.
         Node *previous; ///< Previous node; null at the head.
         Node *next;     ///< Next node; null at the tail.
     };
 
-    Node            *m_head; ///< First node; null when empty.
-    Node            *m_tail; ///< Last node; null when empty.
-    base::types::U32 m_size; ///< Linked node count.
+    // List bounds and size.
+    Node            *m_head;    ///< First node; null when empty.
+    Node            *m_tail;    ///< Last node; null when empty.
+    base::types::U32 m_size;    ///< Linked node count.
 };
 
 } // namespace base::collection

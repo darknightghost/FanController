@@ -29,12 +29,13 @@ enum class Error : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(Error value) noexcept;
+constexpr base::collection::StringView to_text(Error value) noexcept;
 
 /**
  * @brief   Error flags raised by one FMC request.
  */
 struct Status {
+    // Error flags.
     bool program_error; ///< `PGERR` was raised during the call.
     bool protect_error; ///< `WPERR` was raised during the call.
 };
@@ -74,6 +75,7 @@ class Reader {
  */
 class Writer {
   public:
+    // Lifetime.
     /** @brief Writer cannot be copied. */
     Writer(const Writer &) = delete;
     /** @brief Writer cannot be copy-assigned. */
@@ -88,6 +90,7 @@ class Writer {
      */
     ~Writer() noexcept;
 
+    // Storage operations.
     /**
      * @brief       Erases one page.
      *

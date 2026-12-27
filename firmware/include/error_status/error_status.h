@@ -10,9 +10,9 @@ namespace error_status {
  * @brief   Severity of a fault or protection condition.
  */
 enum class FaultLevel : base::types::U8 {
-    None,    ///< No fault.
-    Warning, ///< Degraded condition that still runs.
-    Severe,  ///< Protective action or unusable condition.
+    None,       ///< No fault.
+    Warning,    ///< Degraded condition that still runs.
+    Severe,     ///< Protective action or unusable condition.
 };
 
 /**
@@ -23,7 +23,7 @@ enum class FaultLevel : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(FaultLevel value) noexcept;
+constexpr base::collection::StringView to_text(FaultLevel value) noexcept;
 
 /**
  * @brief   Kind and fixed severity of one active condition.
@@ -33,21 +33,21 @@ base::collection::StringView to_text(FaultLevel value) noexcept;
  *          (Section 2.18).
  */
 enum class ErrorType : base::types::U8 {
-    FanMissing,        ///< Fan missing or no tach feedback; severe.
-    UnderSpeedWarning, ///< Fan speed below target; warning.
-    UnderSpeedSevere,  ///< Fan speed below target; severe.
-    EarlyAging,        ///< Self-test early-aging warning.
-    ReplaceWarning,    ///< Self-test degradation; warning.
-    ReplaceSevere,     ///< Self-test degradation; severe.
-    Unstable,          ///< Self-test speed did not stabilize; severe.
-    OutOfRange,        ///< Full-speed RPM outside 100-20000 RPM; severe.
-    SensorWarning,     ///< Sensor group degraded; warning.
-    SensorSevere,      ///< Sensor group failed; severe.
-    Undervoltage,      ///< 24 V input below threshold; protection.
-    Overtemperature,   ///< Temperature at or above overheat; protection.
-    StorageWarning,    ///< Recorder storage condition; warning.
-    StorageSevere,     ///< Recorder storage condition; severe.
-    FactoryTest,       ///< Failed or canceled factory test or step; severe.
+    FanMissing,         ///< Fan missing or no tach feedback; severe.
+    UnderSpeedWarning,  ///< Fan speed below target; warning.
+    UnderSpeedSevere,   ///< Fan speed below target; severe.
+    EarlyAging,         ///< Self-test early-aging warning.
+    ReplaceWarning,     ///< Self-test degradation; warning.
+    ReplaceSevere,      ///< Self-test degradation; severe.
+    Unstable,           ///< Self-test speed did not stabilize; severe.
+    OutOfRange,         ///< Full-speed RPM outside 100-20000 RPM; severe.
+    SensorWarning,      ///< Sensor group degraded; warning.
+    SensorSevere,       ///< Sensor group failed; severe.
+    Undervoltage,       ///< 24 V input below threshold; protection.
+    Overtemperature,    ///< Temperature at or above overheat; protection.
+    StorageWarning,     ///< Recorder storage condition; warning.
+    StorageSevere,      ///< Recorder storage condition; severe.
+    FactoryTest,        ///< Failed or canceled factory test or step; severe.
 };
 
 /**
@@ -58,7 +58,7 @@ enum class ErrorType : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(ErrorType value) noexcept;
+constexpr base::collection::StringView to_text(ErrorType value) noexcept;
 
 /**
  * @brief   Device or subsystem named by one active condition.
@@ -88,7 +88,7 @@ enum class ErrorDevice : base::types::U8 {
  * @return      Qualified enumerator literal, or an empty view for an unknown
  *              value.
  */
-base::collection::StringView to_text(ErrorDevice value) noexcept;
+constexpr base::collection::StringView to_text(ErrorDevice value) noexcept;
 
 /**
  * @brief   Wire fields of one rendered `errors` row.
@@ -96,11 +96,15 @@ base::collection::StringView to_text(ErrorDevice value) noexcept;
  * @note    All views refer to static literals owned by `error_status`.
  */
 struct ErrorRow {
-    base::collection::StringView type; ///< Condition type token.
-    base::collection::StringView
-        level; ///< `warning`, `severe` or `protection`.
-    base::collection::StringView device;  ///< Device or subsystem token.
-    base::collection::StringView message; ///< Short fixed English description.
+    // Condition identity.
+    base::collection::StringView type;      ///< Condition type token.
+    base::collection::StringView level;     ///< `warning`, `severe` or
+                                            ///< `protection`.
+    base::collection::StringView device;    ///< Device or subsystem token.
+
+    // Condition description.
+    base::collection::StringView message;   ///< Short fixed English
+                                            ///< description.
 };
 
 class ErrorList;
@@ -198,6 +202,7 @@ ErrorList snapshot() noexcept;
  */
 class ErrorList {
   public:
+    // Lifetime.
     /**
      * @brief   Creates an empty list that owns no rows.
      */
@@ -234,6 +239,7 @@ class ErrorList {
      */
     ~ErrorList() noexcept;
 
+    // Row access.
     /**
      * @brief   Returns the row array, or null when empty.
      */
@@ -268,6 +274,7 @@ class ErrorList {
   private:
     friend ErrorList snapshot() noexcept;
 
+    // Snapshot construction.
     /**
      * @brief       Takes ownership of `rows` for `count` rendered rows.
      *
@@ -279,9 +286,10 @@ class ErrorList {
     ErrorList(base::memory::UniquePtr<ErrorRow[]> rows,
               base::types::U32                    count) noexcept;
 
+    // Row storage.
     base::memory::UniquePtr<ErrorRow[]>
-                     m_rows;  ///< Owned row array; null when empty.
-    base::types::U32 m_count; ///< Number of rows.
+                     m_rows;    ///< Owned row array; null when empty.
+    base::types::U32 m_count;   ///< Number of rows.
 };
 
 } // namespace error_status
