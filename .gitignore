@@ -48,6 +48,9 @@ tags
 hardware/FanController_backup/*
 *.log
 
+# Local clangd compile database (generated locally)
+firmware/compile_commands.json
+
 # Local agent instructions (machine-specific)
 AGENTS.local.md
 

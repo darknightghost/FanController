@@ -2,7 +2,8 @@
 #
 # Naming conventions follow the Rust style required by AGENTS.md:
 #   functions / variables: snake_case, types: UpperCamelCase,
-#   constants / macros: SCREAMING_SNAKE_CASE.
+#   constants / macros: SCREAMING_SNAKE_CASE,
+#   private/protected class members: m_ prefix, static members: _ prefix.
 ---
 Checks: >
   clang-analyzer-*,
@@ -54,6 +55,10 @@ CheckOptions:
     value: lower_case
   - key: readability-identifier-naming.VariableCase
     value: lower_case
+  - key: readability-identifier-naming.MemberPrefix
+    value: m_
+  - key: readability-identifier-naming.PublicMemberPrefix
+    value: ''
   - key: readability-identifier-naming.GlobalConstantCase
     value: UPPER_CASE
   - key: readability-identifier-naming.ConstantCase

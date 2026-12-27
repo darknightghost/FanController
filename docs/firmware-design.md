@@ -8563,7 +8563,7 @@ public:
     private:
         friend class LinkedList;
 
-        Node* node_; ///< Detached node; null when empty.
+        Node* m_node; ///< Detached node; null when empty.
     };
 
     /**
@@ -8634,7 +8634,7 @@ public:
     private:
         friend class LinkedList;
 
-        Node* node_; ///< Current node; null at the end.
+        Node* m_node; ///< Current node; null at the end.
     };
 
     /**
@@ -8705,7 +8705,7 @@ public:
     private:
         friend class LinkedList;
 
-        Node* node_; ///< Current node; null at the end.
+        Node* m_node; ///< Current node; null at the end.
     };
 
     /**
@@ -8917,9 +8917,9 @@ private:
         Node* next;     ///< Next node; null at the tail.
     };
 
-    Node* head_; ///< First node; null when empty.
-    Node* tail_; ///< Last node; null when empty.
-    U32 size_;   ///< Linked node count.
+    Node* m_head; ///< First node; null when empty.
+    Node* m_tail; ///< Last node; null when empty.
+    U32   m_size; ///< Linked node count.
 };
 
 /**
@@ -10044,8 +10044,8 @@ private:
      */
     ErrorList(base::UniquePtr<ErrorRow[]> rows, U32 count) noexcept;
 
-    base::UniquePtr<ErrorRow[]> rows_; ///< Owned row array; null when empty.
-    U32 count_;                        ///< Number of rows.
+    base::UniquePtr<ErrorRow[]> m_rows; ///< Owned row array; null when empty.
+    U32                         m_count; ///< Number of rows.
 };
 
 } // namespace error_status

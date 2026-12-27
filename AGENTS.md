@@ -135,8 +135,13 @@ Naming for C/C++ firmware code follows the same Rust-inspired conventions:
 | Types (struct/union/enum/typedef) | `UpperCamelCase` | `FanChannel` |
 | Concepts | `UpperCamelCase` | `IsSame` |
 | Enum constants | `UpperCamelCase` | `FanStateReady` |
+| Non-public class data members | `m_` prefix + `snake_case` | `m_count` |
+| Static data members | `_` prefix + `snake_case` | `_state` |
 | Constants, macros | `SCREAMING_SNAKE_CASE` | `FAN_CHANNEL_COUNT` |
 | Files | `snake_case` | `fan_control.c` |
+
+`static constexpr` class constants keep the constant casing rather than taking the `_` prefix; an
+identifier beginning with `_` followed by an uppercase letter is reserved in C++.
 
 - Run `clang-format -i <files>` after creating or editing C/C++ sources, and `yapf -i <files>` for
   Python. When a compilation database exists, run `clang-tidy <file> -- <compile flags>`.
@@ -163,8 +168,15 @@ being repeated.
   `@brief`; body prose when the brief needs context; `@note` for caller requirements -
   locking, call order, pointer lifetime, preconditions, failure or discard semantics, and
   units the type does not encode (degC, RPM, ms, percent duty); `@tparam`; `@param` for every
-  parameter with its direction - `[in]`, `[out]` or `[in, out]` - and names aligned; `@return`
-  last. A type block uses `@brief`, body prose and `@note` only.
+  parameter with its direction - `[in]`, `[out]` or `[in, out]`; `@return`
+  last. A blank line separates every change of command tag (for example between the
+  `@tparam` group and the `@param` group, and between `@param` and `@return`), while
+  consecutive lines of the same tag stay in one paragraph. Align fields within each
+  block to 4-column tab stops: all tag tokens are padded to one column with at least one
+  space after the longest tag, `@param` names start in that column and are padded to the
+  description column with at least one space after the longest name, and wrapped
+  continuation lines align under the description column. A type block uses `@brief`,
+  body prose and `@note` only.
 - Function and type comments are `/** ... */` blocks above the declaration, never line
   comments. A function-pointer type and a functor type count as functions: they carry the
   same block and document the call contract (`@param`, `@return`, call context) their

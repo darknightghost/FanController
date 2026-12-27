@@ -1,0 +1,10 @@
+--target=arm-none-eabi
+-ffreestanding
+-mcpu=cortex-m4
+-mthumb
+-mfpu=fpv4-sp-d16
+-mfloat-abi=hard
+-Wall
+-Wextra
+-Iinclude
+-I.lsp

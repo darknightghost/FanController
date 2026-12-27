@@ -1,0 +1,21 @@
+If:
+  PathMatch: .*\.(h|hh|hpp|hxx|cc|cpp|cxx)$
+CompileFlags:
+  Add:
+    - -xc++
+    - -std=c++26
+    - -fno-exceptions
+    - -fno-rtti
+    - -fno-threadsafe-statics
+    - -fno-use-cxa-atexit
+    - -fno-unwind-tables
+    - -fno-asynchronous-unwind-tables
+    - -include
+    - .lsp/compat.h
+---
+If:
+  PathMatch: .*\.(c|C)$
+CompileFlags:
+  Add:
+    - -xc
+    - -std=c11
