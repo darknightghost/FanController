@@ -2,6 +2,7 @@
 
 #include <base/collection/string_view.h>
 #include <base/types/types.h>
+
 #include <platform/platform.h>
 
 namespace timer {

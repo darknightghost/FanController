@@ -1,12 +1,14 @@
 #pragma once
 
-#include <board_config.h>
-
 #include <base/collection/string_view.h>
 #include <base/event/event.h>
 #include <base/memory/shared_ptr.h>
 #include <base/types/types.h>
+
+#include <board_config.h>
+
 #include <error_status/error_status.h>
+
 #include <recorder/recorder.h>
 
 namespace fan_control {

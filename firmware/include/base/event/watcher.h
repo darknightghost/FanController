@@ -1,9 +1,12 @@
 #pragma once
 
-#include <base/chrono/chrono.h>
-#include <base/event/event.h>
 #include <base/traits/type_traits.h>
+
 #include <base/types/types.h>
+
+#include <base/chrono/chrono.h>
+
+#include <base/event/event.h>
 
 namespace base::event {
 

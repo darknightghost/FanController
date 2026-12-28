@@ -146,8 +146,13 @@ identifier beginning with `_` followed by an uppercase letter is reserved in C++
 - Run `clang-format -i <files>` after creating or editing C/C++ sources, and `yapf -i <files>` for
   Python. When a compilation database exists, run `clang-tidy <file> -- <compile flags>`.
 - Includes: use angle-bracket form resolved from configured include roots, never paths relative to
-  the current file; group includes by category with one blank line between groups; `clang-format`
-  sorts within each group.
+  the current file. Separate groups with one blank line and sort lines within each group. Group
+  other modules at module level and the current file's module at directory level (for `base`,
+  `base/<dir>`). Order groups from the most foundational and farthest from the current module
+  downward, keeping every depended-upon group above the groups that depend on it whenever
+  possible, and order unrelated groups alphabetically. Put the generated `<board_config.h>` in
+  its own group after `base`, and leave the trailing `<module>/<file>.hpp` include at the end of
+  its `.h`.
 - Do not restyle third-party or generated code; keep formatting-only changes separate from
   functional changes.
 - Template type parameters are constrained with concepts in the template head; `enable_if` SFINAE

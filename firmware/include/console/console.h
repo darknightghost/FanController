@@ -5,6 +5,7 @@
 #include <base/event/watcher.h>
 #include <base/io/stream.h>
 #include <base/types/types.h>
+
 #include <uart/uart.h>
 
 namespace console {

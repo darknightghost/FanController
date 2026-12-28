@@ -6,6 +6,7 @@
 #include <base/io/stream.h>
 #include <base/traits/type_traits.h>
 #include <base/types/types.h>
+
 #include <clock/clock.h>
 
 /// Message buffer capacity, bytes.

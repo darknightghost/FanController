@@ -1,8 +1,10 @@
 #pragma once
 
-#include <base/collection/span.h>
-#include <base/event/event.h>
 #include <base/types/types.h>
+
+#include <base/collection/span.h>
+
+#include <base/event/event.h>
 
 namespace base::io {
 

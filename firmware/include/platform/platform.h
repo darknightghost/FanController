@@ -1,9 +1,9 @@
 #pragma once
 
-#include <board_config.h>
-
 #include <base/collection/string_view.h>
 #include <base/types/types.h>
+
+#include <board_config.h>
 
 /**
  * @brief   Why the MCU last reset.

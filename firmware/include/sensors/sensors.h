@@ -4,7 +4,9 @@
 #include <base/event/event.h>
 #include <base/event/watcher.h>
 #include <base/memory/shared_ptr.h>
+#include <base/misc/flags.h>
 #include <base/types/types.h>
+
 #include <one_wire/one_wire.h>
 
 namespace sensors {
@@ -33,16 +35,25 @@ constexpr base::collection::StringView
     to_text(SensorGroupStatus value) noexcept;
 
 /**
+ * @brief   Publication flags of one completed sensor cycle.
+ */
+enum class PublicationFlag : base::types::U8 {
+    HasValue         = 1u << 0, ///< The last cycle published a value.
+    ConsensusWarning = 1u << 1, ///< Consensus degradation caused the warning.
+};
+DECLARE_FLAGS(PublicationFlag);
+
+/**
  * @brief   Published state of one temperature sensor group.
  *
  * @note    `status` is the result of the last completed cycle. `average` is
- *          meaningful only when `has_value` is true.
+ *          meaningful only when `flags` contains `PublicationFlag::HasValue`.
  */
 struct SensorGroupReading {
     // Reading status.
     SensorGroupStatus status;   ///< Status of the last completed cycle.
     base::types::S16  average;  ///< Filtered temperature, 1/16 degC; valid only
-                                ///< when `has_value`.
+                                ///< when `HasValue` is set.
 
     // Device counts.
     base::types::U8 valid_count;    ///< Valid sensors in the last cycle, 0 to
@@ -50,9 +61,7 @@ struct SensorGroupReading {
     base::types::U8 total_count;    ///< Detected sensors in the group, 0 to 8.
 
     // Publication flags.
-    bool has_value;         ///< Whether the last cycle published a value.
-    bool consensus_warning; ///< Whether consensus degradation caused the
-                            ///< warning.
+    PublicationFlags flags; ///< Publication outcomes of the last cycle.
 };
 
 /**

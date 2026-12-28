@@ -1,6 +1,7 @@
 #pragma once
 
 #include <base/traits/type_traits.h>
+
 #include <base/types/types.h>
 
 namespace base::memory {

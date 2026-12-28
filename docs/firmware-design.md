@@ -1,7 +1,7 @@
 # Fan Controller Firmware - Design
 
-**Status:** Draft v1.25 for review. This document does not approve implementation.
-**Date:** 2026-12-27
+**Status:** Draft v1.28 for review. This document does not approve implementation.
+**Date:** 2026-12-28
 **Target board:** `BoardController`, GD32F330CBT6
 **Scope:** controller firmware only. Hardware changes are out of scope.
 **Companion documents:** [requirements.md](requirements.md) contains the firmware requirements and system context; [hardware-design.md](hardware-design.md) describes the hardware.
@@ -359,6 +359,71 @@ Floating-point rules: [C]
   handlers the reserved 72-byte FP area is not written, so stack painting can
   under-report by up to 72 bytes; the `temperature` task's stack budget adds
   that margin (Section 1.3.3).
+
+#### 1.2.2 Flags and byte-order conversion
+
+- [C] `base::misc::Flags<Enum>` is the flag-set type for a flag enumeration
+  `Enum`. `DECLARE_FLAGS(Enum)` is placed at namespace scope in the enum's
+  namespace directly after the enum declaration: it defines the ADL-visible
+  marker checked by `base::traits::IsFlagType` and aliases `Enums` to
+  `base::misc::Flags<Enum>`, so `StatusFlag` declares `StatusFlags`:
+
+  ```cpp
+  enum class StatusFlag : base::types::U8 {
+      ProgramError = 1u << 0,
+      ProtectError = 1u << 1,
+  };
+  DECLARE_FLAGS(StatusFlag);
+  ```
+
+- `Flags<Enum>` wraps one `Underlying` integer (`Flags<Enum>::Underlying`, also
+  selected by `base::traits::UnderlyingType`) with the same size, alignment,
+  trivial-copyability and layout as the flag enum and its underlying type.
+  Construction is `constexpr`: default construction is zero, and construction
+  and assignment from a single `Enum` convert implicitly. It provides `mask()`,
+  `to_integer()`, `test(Enum)`/`test(Flags)`, static `from_integer(Underlying)`,
+  `clear()`, `set(Enum)`/`set(Flags)`, `clear(Enum)`/`clear(Flags)` and compound
+  assignment `|=`, `&=`, `^=` with an enum or flag set.
+- Bitwise `|`, `&` and `^` between every combination of `Flags<Enum>` and
+  `Enum` (including enum-enum) and unary `~` for both return `Flags<Enum>`.
+  They are `constexpr` global operator templates constrained by
+  `IsFlagType`; no per-enum `using` declarations are needed. The complement is
+  taken within `Underlying`.
+- `base::bits` declares the `constexpr` byte-order functions
+  `to_little_endian`, `to_big_endian`, `from_little_endian` and
+  `from_big_endian`. They accept non-bool integral values, as well as
+  enumeration and `base::misc::Flags` values whose underlying type is a
+  non-bool integral, at 1, 2, 4 or 8 bytes; an enumeration or flag set is
+  byte-swapped through its object representation at the same width and the
+  result keeps its type. `EndianValue` recognizes enumerations and flag sets
+  through the `base::traits::UnderlyingType` selection. A one-byte value is
+  unchanged, and wider values are byte-swapped when the compiler target's
+  native byte order differs from the requested order. `to_*` yields a native
+  value whose object bytes carry the requested target order, and `from_*`
+  converts those target-order bytes back to the native value. `__BYTE_ORDER__`
+  selects native order at compile time; the functions emit no runtime branch
+  and call no library routine.
+- Native byte order belongs to the compiled target object representation (the
+  GD32F330 is little-endian). Target byte order belongs to an external
+  contract: a protocol field, a persisted or flash byte layout, or a device
+  register definition. The two are never conflated. Every multi-byte field,
+  register value, flash word or serialized word that has a specified target
+  order is wrapped in the matching helper at its exact width before it is
+  stored or after it is loaded, and is never read through a native struct or
+  integer image that assumes native order. Multi-byte flag enumerations specify
+  their target order in the enumerator values themselves: every enumerator of
+  one enum wraps its mask in the same `base::bits::to_little_endian` or
+  `to_big_endian` call at the enum's exact underlying width, for example
+  `base::bits::to_little_endian(base::types::U16 {1u << 0})`; a one-byte flag
+  enum uses the literal mask. `Flags` stores the resulting native masks as-is
+  and never applies a byte-order helper again in its operations.
+- The existing flag uses are migrated: `flashrom` replaces its `Status` struct
+  with `StatusFlag`/`StatusFlags` (Section 2.12), `sensors` replaces the
+  `SensorGroupReading` booleans with `PublicationFlag`/`PublicationFlags`
+  (Section 2.5), DS18B20 scratchpad temperature and recorder serialized fields
+  use explicit little-endian target order through `base::bits` (Sections 2.5
+  and 2.13), and `flashrom::Writer` takes its input span as an address-ordered
+  byte sequence.
 
 ### 1.3 Scheduling and concurrency
 
@@ -3431,8 +3496,12 @@ entry owns both and gives each its watcher.
 - The module sends three DS18B20 command groups over `one_wire::Bus`: skip
   ROM (`0xCC`) with `Convert T` (`0x44`), match ROM (`0x55`) with the eight
   ROM bytes, and read scratchpad (`0xBE`) with nine read bytes. Bytes 0-1 of
-  the scratchpad are the 12-bit temperature in 1/16 degC two's complement;
-  all nine bytes are checked with the Dallas CRC8 (polynomial
+  the scratchpad are the 12-bit temperature in 1/16 degC two's complement in
+  explicit little-endian target byte order. The firmware treats bytes 0-1 as
+  one 16-bit little-endian field and converts it with
+  `base::bits::from_little_endian` at 16-bit width before sign-extending the
+  12-bit value; it does not reinterpret the scratchpad bytes as a native
+  integer image. All nine bytes are checked with the Dallas CRC8 (polynomial
   `x^8 + x^5 + x^4 + 1`, reflected `0x8C`). [P]
 - A device whose scratchpad transaction fails or whose CRC8 does not match is
   read once more within the same cycle; only the second failure counts as a
@@ -3448,7 +3517,7 @@ entry owns both and gives each its watcher.
   replaced device starts at zero. [P]
 - A search that enumerates more than three devices uses the three lowest ROM
   IDs; the extras are ignored and raise the group to `Warning` at least,
-  with `consensus_warning` false when no consensus degradation is present.
+  with `ConsensusWarning` clear when no consensus degradation is present.
   Fewer than three enumerated devices make the group `Severe` at once. [C]
 
 #### 2.5.3 Group consensus
@@ -3470,10 +3539,11 @@ The pairwise rule over the three used devices:
 4. A device reaching its third consecutive failed cycle makes the whole group
    `Severe` (damaged) whatever the other readings say. [C]
 
-The delivered `SensorGroupStatus` sets `consensus_warning` true for the
-degraded consensus cases (exactly one consistent pair, the chain case and a
-two-reading average) and false for `Ok` or for a `Warning` caused only by
-extra devices; when both apply, true wins. `Severe` carries no value. [C]
+The delivered `SensorGroupReading` sets `PublicationFlag::ConsensusWarning` in
+`flags` for the degraded consensus cases (exactly one consistent pair, the
+chain case and a two-reading average) and leaves it clear for `Ok` or for a
+`Warning` caused only by extra devices; when both apply, the flag stays set.
+`Severe` carries no value. [C]
 
 The pairwise rule, the chain case and the two- and one-reading cases are
 confirmed. The consensus average is exact in 1/48 degC steps, the
@@ -3484,13 +3554,15 @@ it rounded to the nearest 1/16 degC before the terminal formatter renders it.
 - A completed normal cycle posts `ReadingDone` through `IWatched` with the
   filtered value and status as its argument pack. `Ok` and `Warning` deliver
   a value; `Severe` delivers NaN, so the temperature loop holds and the
-  terminal formatter prints `ctrl_temp` and `env_temp` empty (`has_value`
-  false, Section 4). The snapshot also carries the valid and total counts and
-  `consensus_warning`, which is true when the `Warning` comes from consensus
-  degradation (one consistent pair, the chain case or a two-reading average)
-  and false when it comes only from extra devices; a direct-mode cycle follows
-  the same status rule without the filter or side effects (Sections 2.5.1 and
-  2.5.3). The temperature code registers once through
+  terminal formatter prints `ctrl_temp` and `env_temp` empty
+  (`PublicationFlag::HasValue` clear, Section 4). The snapshot also carries
+  the valid and total counts and `flags`, whose `PublicationFlag::HasValue`
+  bit records whether a value was published and whose
+  `PublicationFlag::ConsensusWarning` bit records whether a `Warning` came
+  from consensus degradation (one consistent pair, the chain case or a
+  two-reading average) rather than only from extra devices; a direct-mode
+  cycle follows the same status rule without the filter or side effects
+  (Sections 2.5.1 and 2.5.3). The temperature code registers once through
   `watcher.add<sensors::Event::ReadingDone>(*reader, callback)`, where the
   callback takes `(base::F32, SensorGroupStatus)` and is a lambda capturing
   the temperature state it updates; the argument pack is five bytes, so it
@@ -4773,8 +4845,9 @@ executor.
   no filter, consensus, failure counter, status snapshot, `error_status` or
   `cycle_count`. The last completed readings and `cycle_count` stay frozen in
   `TemperatureStatus` with `enabled = false`; an empty pre-sampling snapshot
-  has `has_value` false and all counts 0. Calling `disable()` while already
-  disabled changes nothing.
+  has both `SensorGroupReading::flags` empty (`PublicationFlag::HasValue`
+  clear) and all counts 0. Calling `disable()` while already disabled changes
+  nothing.
 - `get_status()` returns the integer `TemperatureStatus` snapshot copied under
   a short priority-2 `BASEPRI` critical section; the snapshot fields are the
   last completed normal cycle's group readings (nearest 1/16 degC),
@@ -4933,8 +5006,8 @@ Outputs:
 `Full` is the fallback when either group has no completed post-enable reading
 or any group is `Severe`; a sensor-severe `Full` does not set the overheat
 latch. Before the first completed cycle the snapshot has no values
-(`has_value` false). There is no temperature-to-RPM table and no fixed curve.
-[C]
+(`PublicationFlag::HasValue` clear in both group readings). There is no
+temperature-to-RPM table and no fixed curve. [C]
 
 #### 2.9.3 Baseline state machine
 
@@ -5375,11 +5448,12 @@ enum class Error : U8
 /**
  * @brief Error flags raised by one FMC request.
  */
-struct Status
+enum class StatusFlag : U8
 {
-    bool program_error; ///< `PGERR` was raised during the call.
-    bool protect_error; ///< `WPERR` was raised during the call.
+    ProgramError = 1u << 0, ///< `PGERR` was raised during the call.
+    ProtectError = 1u << 1, ///< `WPERR` was raised during the call.
 };
+DECLARE_FLAGS(StatusFlag);
 
 /**
  * @brief Read access to the recorder region.
@@ -5427,7 +5501,7 @@ public:
      *
      * @return The error flags the erase raised.
      */
-    Status erase(U32 page_address) noexcept;
+    StatusFlags erase(U32 page_address) noexcept;
 
     /**
      * @brief Programs bytes into erased flash.
@@ -5440,7 +5514,7 @@ public:
      *
      * @return The error flags the program raised.
      */
-    Status write(U32 address, base::Span<const base::Byte> bytes) noexcept;
+    StatusFlags write(U32 address, base::Span<const base::Byte> bytes) noexcept;
 };
 
 /**
@@ -5504,7 +5578,7 @@ the written and stored data, and the manual states that no programming error
 is generated. The bitmap therefore clears bits in place, and a torn or stale
 block is caught by the read-back verification the recorder performs on every
 write (Section 2.13.3), not by an error flag. `PGERR` stays armed for the
-case where `BPEN` was lost, and `Status` reports it.
+case where `BPEN` was lost, and `StatusFlag::ProgramError` reports it.
 
 #### 2.12.3 Reader and virtual addresses
 
@@ -5541,7 +5615,17 @@ keeps the region writable for that time and is a defect.
 requires 1 KB alignment. `write(address, bytes)` programs an erased span at a
 2-byte-aligned virtual address; a word-aligned start programs 32-bit words,
 and a `4n + 2` span ends with one 16-bit halfword, because the FMC accepts
-word and halfword writes only. Both calls return `Status`.
+word and halfword writes only. Both calls return `StatusFlags`.
+
+`bytes` is an address-ordered byte sequence: byte `i` is programmed at virtual
+address `address + i`, independent of the compiler's native byte order. For
+each 32-bit word or final 16-bit halfword the writer assembles the logical
+value from consecutive span bytes with byte 0 as its least significant byte
+and converts that value to the native FMC data-register representation with
+`base::bits::to_little_endian` at the same 16- or 32-bit width. The programmed
+flash bytes therefore keep the little-endian target layout of the recorder
+regardless of how the caller built the span; the input is never reinterpreted
+as a native integer image.
 
 One call runs this sequence:
 
@@ -5578,13 +5662,13 @@ FMC is commanded, so a layout bug cannot erase or program the code region.
 The reader reports the same mistake as `Error::OutOfRange` to its caller,
 because a read cannot damage anything.
 
-An error `Status` is a data condition, not a defect: the recorder owns the
-policy. Any abnormal block is skipped and a fresh copy is written to another
-block; a bitmap write failure is retried once and, if the retry still fails,
-the whole cluster is skipped (Section 2.13). A storage write failure is
+An error `StatusFlags` value is a data condition, not a defect: the recorder
+owns the policy. Any abnormal block is skipped and a fresh copy is written to
+another block; a bitmap write failure is retried once and, if the retry still
+fails, the whole cluster is skipped (Section 2.13). A storage write failure is
 published as a warning (`StorageWarning`) and a console write command returns
-failure. `protect_error` means the page is write protected; the design
-sets no write protection, so it indicates option-byte corruption and the
+failure. `StatusFlag::ProtectError` means the page is write protected; the
+design sets no write protection, so it indicates option-byte corruption and the
 recorder reports a storage fault.
 
 #### 2.12.6 Timing and preemption
@@ -5673,6 +5757,16 @@ the old layout instead of misreading it (Section 2.13.4). [C]
 | 33 | 1 B | `min_speed_percent` |
 | 34 | 4 B | Reserved, zero |
 
+All multi-byte integer fields in the record and block layouts are stored in
+explicit little-endian target byte order, independent of the compiler's
+native byte order: the bytes at a field's listed offset are the little-endian
+encoding of its value at the listed width. Serialization converts each
+multi-byte field with `base::bits::to_little_endian` at that exact width
+before emitting its bytes; decoding reads the field bytes and converts them
+with `base::bits::from_little_endian` at the same width. Single-byte fields
+(`name` length, `name` text bytes and `min_speed_percent`) are raw bytes.
+The block CRC value is serialized little-endian in its 4-byte field.
+
 The record is 38 B and stores only the seven persisted user parameters
 (`name`, `nominal_rpm`, `max_rpm`, `min_speed_percent`, `target_temp`,
 `stop_temp`, `overheat_temp`). Schema version 2 uses this seven-field layout;
@@ -5685,9 +5779,11 @@ the record. [C]
 
 Serialization is field by field from the seven persisted user fields of
 `Parameters` (Section 4): the `name` length and text bytes are copied
-explicitly and the unused text bytes are written zero; no structure image is
-copied by `memcpy`, so padding and `bool` representation cannot leak into the
-record. The runtime-only `min_pwm`/`min_pwm_learned` tail is ignored on both
+explicitly, each multi-byte field is encoded with
+`base::bits::to_little_endian` at its exact width, and the unused text bytes
+and reserved word are written zero; no structure image is copied by `memcpy`,
+so padding and `bool` representation cannot leak into the record. The
+runtime-only `min_pwm`/`min_pwm_learned` tail is ignored on both
 set and load; `load()` returns it as zero/false because it is not persisted.
 Unknown schema versions are invalid records and are skipped like any abnormal
 block.
@@ -5710,7 +5806,12 @@ are trusted without range, ordering or padding revalidation. [C]
 
 Only the record and the CRC are programmed; the padding remains `0xFF` and is
 included in the CRC calculation. This keeps the write short and avoids
-programming erased bytes. CRC-32 (ISO-HDLC) is confirmed. [C]
+programming erased bytes. The CRC is computed over the stored bytes 0-59 and
+its 32-bit value is stored in explicit little-endian target byte order at
+offsets 60-63 with `base::bits::to_little_endian` at 32-bit width; verification
+computes the same byte-stream CRC, decodes bytes 60-63 with
+`base::bits::from_little_endian` at 32-bit width and compares the two values.
+CRC-32 (ISO-HDLC) is confirmed. [C]
 
 A write is committed by:
 
@@ -5753,6 +5854,16 @@ the write lock and undervoltage block (Section 2.13.6). [C]
 | 10 | 2 B | `skip`: consecutive bad clusters following this cluster |
 | 12 | 2 B | `layout`: compile-time geometry/layout identifier |
 | 14 | 50 B | Reserved |
+
+Every multi-byte field in the superblock (`magic`, merged state/sequence,
+bitmap copies A and B, `skip` and `layout`) is stored in explicit little-endian
+target byte order at the width listed in the table. Encoding and decoding wrap
+each field with `base::bits::to_little_endian` and
+`base::bits::from_little_endian` at that exact width. The bitmap bit numbering
+stays logical inside its 16-bit little-endian field: bit 0 is block 1 through
+bit 14 is block 15, and bit 15 is unused; byte order never changes the
+bit-to-block mapping. Reserved bytes 14-63 are written zero and ignored on
+read.
 
 - Sequence values:
   - `0xFFFF`: formatted but not active, or format-complete.
@@ -5808,14 +5919,17 @@ the write lock and undervoltage block (Section 2.13.6). [C]
   recycled cluster preserves its prior `skip`; a later runtime failure
   increments it lazily.
 - Updating `skip` does not touch bitmap copy B, `layout` or the reserved bytes.
-  The recorder reads the current 32-bit word at offsets 8-11 (bitmap copy B at
-  bytes 8-9 and `skip` at bytes 10-11), builds the same word with only the
-  `skip` field reduced to its new encoded value, and writes the whole aligned
-  word through the single `Writer` under `BPEN`. Bytes 12-63 (the layout
-  identifier and reserved bytes) are outside this word and are never
-  programmed. Because the stored value is the bitwise AND, bitmap copy B is
-  unchanged and only the next skip bit clears. The write is read back and
-  verified; a failure is retried once, and a still failing update is a storage
+  The recorder reads the current aligned 32-bit word at offsets 8-11 (bitmap
+  copy B at bytes 8-9 and `skip` at bytes 10-11), decodes both 16-bit fields
+  with `base::bits::from_little_endian`, replaces `skip` with its new encoded
+  value, builds the logical word with bitmap copy B in bits 0-15 and the new
+  `skip` value in bits 16-31, converts it with `base::bits::to_little_endian`
+  at 32-bit width and writes the whole aligned word through the single
+  `Writer` under `BPEN`. Bytes 12-63 (the layout identifier and reserved
+  bytes) are outside this word and are never programmed. Because the stored
+  value is the bitwise AND, bitmap copy B is unchanged and only the next skip
+  bit clears. The write is read back and verified under the same field
+  encoding; a failure is retried once, and a still failing update is a storage
   write failure. [C]
 - A candidate cluster is never the active cluster. If the formula
   `(i + 1 + skip) mod cluster_count` yields the active index `i`, no candidate
@@ -5871,8 +5985,9 @@ previous read snapshot stays installed unless the new record commits.
    - Verify the candidate is erased and formatted with the current `layout`;
      if not, erase it and write its superblock (magic, `layout`, sequence
      `0xFFFF`, both bitmap copies all `1`, preserved or computed `skip`,
-     reserved zero), then verify. A candidate that cannot be erased, written or
-     verified is bad: increment the previous active cluster's `skip` (up to
+     reserved zero, and every multi-byte field in the little-endian layout of
+     Section 2.13.4), then verify. A candidate that cannot be erased, written
+     or verified is bad: increment the previous active cluster's `skip` (up to
      16, verified whole-word update); a failed skip update after its retry
      fails the update with `StorageWarning`; then try the next candidate. An
      active `skip` already at 16 or a next candidate equal to the active
@@ -5926,8 +6041,8 @@ clusters). Any cluster that still contains old data is erased and reformatted
 as soon as the active cluster has a valid committed block. [C]
 Every erase and program goes through the single `flashrom::Writer`
 (Section 2.12); each call blocks until the operation completes, because the
-core cannot fetch while the FMC is busy, and returns its `Status`. There is
-no FMC interrupt and no completion event. [C]
+core cannot fetch while the FMC is busy, and returns its `StatusFlags`.
+There is no FMC interrupt and no completion event. [C]
 
 #### 2.13.6 Read, recovery and caches
 
@@ -6604,9 +6719,10 @@ the factory Q&A itself exercises it. [C]
    depend on `temperature_control::get_status()` or on a temperature cycle.
    Judge both groups from the direct cycle's integer `SensorGroupReading`
    entries. Pass requires three valid devices per group; a `Warning` caused
-   only by extra devices (`consensus_warning` false) still passes; any
-   `Warning` with `consensus_warning` true (consensus degradation) or a
-   `Severe` fails that bus. The direct readers are released after the step.
+   only by extra devices (`PublicationFlag::ConsensusWarning` clear) still
+   passes; any `Warning` with `PublicationFlag::ConsensusWarning` set
+   (consensus degradation) or a `Severe` fails that bus. The direct readers
+   are released after the step.
    [C]
 
 9. Summary and exit: on entering `Summary`, compute the fixed summary rows
@@ -7113,10 +7229,11 @@ shutdown paragraph in Section 1.7. [C]
   publishes and clears each sensor group's `SensorWarning` or `SensorSevere`
   condition (device `SensorCtrl` or `SensorEnv`) at the completed cycle that
   changes the group status; a group `Warning` includes the extra-device-only
-  case (`consensus_warning` false), while a consensus degradation has
-  `consensus_warning` true (Section 2.5). `temperature_control` publishes and
-  clears the protection `Overtemperature` entry (device `Power`) at the latch
-  transition that changes its overheat state. The executor publishes only its
+  case (`PublicationFlag::ConsensusWarning` clear), while a consensus
+  degradation has `PublicationFlag::ConsensusWarning` set (Section 2.5).
+  `temperature_control` publishes and clears the protection `Overtemperature`
+  entry (device `Power`) at the latch transition that changes its overheat
+  state. The executor publishes only its
   own protection `Undervoltage` entry (device `Power`) and the severe
   `FactoryTest` entries for failed factory steps (failed item as device,
   including device `Power` for the factory UV step) or cancellation with no
@@ -8094,7 +8211,7 @@ non-fan severe faults whose full-speed bit is set still win and abort the test.
 | `Uart` | Passive terminal prints fixed string three times CRLF and waits TX ring/wire idle; control terminal prompted `uart0`/`uart1` and answered | `Uv` or execution `abort`/Ctrl-C to `Exit` (skipping `Summary`) |
 | `Uv` | Normal UV supervisor stays masked; system_task polls raw `POWER_LOW` through `gpio::read_pin()` every 1 ms, prompts `uv_low`, checks a sampled low debounced for 1 ms within 1 s, then always prompts `uv_restore` after `uv_low` `yes` and checks a sampled continuous high for `T_recover` within 2 s; `no` or failed check records one failed UV step with device `Power`, no UV state or side effects, remaining steps continue | `Fan` or execution `abort`/Ctrl-C to `Exit` (skipping `Summary`) |
 | `Fan` | `Tester::test_factory()` runs F1-F5 sequentially under direct test control (bypasses the normal command start-floor clamp and `running_floor`, every upward step still passes the bottom-layer scheduler): starts at `FAN_DEFAULT_START_PWM` (100%) [C], EN on, valid FG up to 10 s, FG-adaptive to 100%, measure, direct 50%, measure, EN off, FG stop check 1 s; rows `FactoryFanTested`, single failure doesn't stop rest, `FactoryTestDone` leaves fans off | `Sensor` or execution `abort`/Ctrl-C to `Exit` (skipping `Summary`) |
-| `Sensor` | system_task runs one direct cycle with fresh `Mode::Direct` `TemperatureReader` objects on both held buses (bypassing filter/status counts/log) and judges integer `SensorGroupReading`: three valid devices per bus; extra-device-only `Warning` (`consensus_warning=false`) passes, consensus `Warning` or `Severe` fails | `Summary` or execution `abort`/Ctrl-C to `Exit` (skipping `Summary`) |
+| `Sensor` | system_task runs one direct cycle with fresh `Mode::Direct` `TemperatureReader` objects on both held buses (bypassing filter/status counts/log) and judges integer `SensorGroupReading`: three valid devices per bus; extra-device-only `Warning` (`PublicationFlag::ConsensusWarning` clear) passes, consensus `Warning` or `Severe` fails | `Summary` or execution `abort`/Ctrl-C to `Exit` (skipping `Summary`) |
 | `Summary` | Fill the fixed summary snapshot in shared state; set summary pass/fail; each failed step publishes one retained severe `FactoryTest` entry with its fixed mapped device and `overall` publishes none (no entry on pass; none active during steps); at most 12 `FactoryTest` entries plus separate `StorageSevere` for a failed format (13 entries/416 B at Summary); fans off; temperature disabled; no parameter record write; post `FactorySummary{}` to the control terminal and wait for `FactorySummaryDone{}`; control alone emits the complete framed summary block of Section 2.3.2 (second complete response frame, `OK` header echo of the original `test factory` line, 13 data rows, per-line CRC, blank terminator, never dropped) before `Exit`; passive receives no summary; `Summary` is non-cancelable (`abort` `FAILED,E_STATE`, Ctrl-C ignored) and normal commands and `reboot` reject `FAILED,E_BUSY` on both terminals; summary is skipped on a confirmed decline or an abort/Ctrl-C after `yes` before `Summary` | `FactorySummaryDone` acknowledged → `Exit` |
 | `Exit` | Restore seven build-default user parameters, clear runtime learned floors to 0/false, reset the staging table to build defaults, apply runtime copy to both layers, re-enable temperature control, trigger the recovery self-test; Option A ends here: temperature and sensors operate normally during recovery and may publish `SensorWarning`/`SensorSevere`/`Overtemperature`, while the recovery self-test itself updates only fan faults, not learned floors, staging or recorder, and retained `FactoryTest`/`StorageSevere` are preserved; calls no `recorder::update` or parameter record write; READY `Blink` until recovery `TestDone`, then `On`; FAULT follows active entries; both terminals and the execute token stay held with normal commands and `reboot` rejecting `FAILED,E_BUSY`; recovery is non-cancelable (`abort` `FAILED,E_STATE`, Ctrl-C ignored) | Recovery `TestDone` then cleanup clears active prompt and factory flag, clears the normal UV mask with fresh normal 1 ms PA15 resample, restores both sessions and normal service, and posts `FactoryFinished{}` to both terminals; the control terminal processes it and the guard releases the token last; failed entries retained until next confirmed factory run (`yes`) or reset |
 
@@ -9285,6 +9402,87 @@ constexpr To duration_cast(Duration<Rep, Period> from);
 
 } // namespace base::chrono
 
+namespace base::misc
+{
+
+/**
+ * @brief Bit mask over one enumeration marked by `DECLARE_FLAGS`.
+ *
+ * @note Layout matches the enumeration and its underlying integer;
+ * multi-byte flag enumerators specify target order in their initializers and
+ * `Flags` never converts byte order again (Section 1.2.2).
+ */
+template <typename Enum>
+    requires base::traits::IsFlagType<Enum>
+class Flags
+{
+public:
+    using Underlying = base::traits::UnderlyingType<Enum>;
+
+    constexpr Flags() noexcept;
+    constexpr Flags(Enum flag) noexcept;
+    constexpr Flags& operator=(Enum flag) noexcept;
+
+    [[nodiscard]] constexpr Underlying mask() const noexcept;
+    [[nodiscard]] constexpr Underlying to_integer() const noexcept;
+    [[nodiscard]] static constexpr Flags
+    from_integer(Underlying value) noexcept;
+    [[nodiscard]] constexpr bool test(Enum flag) const noexcept;
+    [[nodiscard]] constexpr bool test(Flags flags) const noexcept;
+
+    constexpr void clear() noexcept;
+    constexpr void set(Enum flag) noexcept;
+    constexpr void set(Flags flags) noexcept;
+    constexpr void clear(Enum flag) noexcept;
+    constexpr void clear(Flags flags) noexcept;
+
+    constexpr Flags& operator|=(Flags flags) noexcept;
+    constexpr Flags& operator|=(Enum flag) noexcept;
+    constexpr Flags& operator&=(Flags flags) noexcept;
+    constexpr Flags& operator&=(Enum flag) noexcept;
+    constexpr Flags& operator^=(Flags flags) noexcept;
+    constexpr Flags& operator^=(Enum flag) noexcept;
+};
+
+// DECLARE_FLAGS(Enum) is invoked in the enum's namespace and declares
+// `using Enums = base::misc::Flags<Enum>` plus the IsFlagType ADL marker.
+
+} // namespace base::misc
+
+// Global operator templates constrained by base::traits::IsFlagType:
+// `|`, `&` and `^` for (Flags, Flags), (Flags, Enum), (Enum, Flags) and
+// (Enum, Enum), returning Flags<Enum>; unary `~` for Flags<Enum> and Enum,
+// returning Flags<Enum>.
+
+namespace base::bits
+{
+
+/**
+ * @brief Whether `T` is a non-bool 1/2/4/8-byte integral, enumeration, or
+ * flag-set value accepted by the byte-order helpers; an enumeration or flag
+ * set must be trivially copyable and have a same-size non-bool underlying
+ * type selected by UnderlyingType.
+ */
+template <typename T>
+concept EndianValue =
+    detail::IntegralEndianValue<T> ||
+    detail::UnderlyingEndianValue<T>;
+
+template <typename T>
+    requires EndianValue<T>
+[[nodiscard]] constexpr T to_little_endian(T value) noexcept;
+template <typename T>
+    requires EndianValue<T>
+[[nodiscard]] constexpr T to_big_endian(T value) noexcept;
+template <typename T>
+    requires EndianValue<T>
+[[nodiscard]] constexpr T from_little_endian(T value) noexcept;
+template <typename T>
+    requires EndianValue<T>
+[[nodiscard]] constexpr T from_big_endian(T value) noexcept;
+
+} // namespace base::bits
+
 namespace clock
 {
 
@@ -9507,16 +9705,25 @@ enum class SensorGroupStatus : U8
 };
 
 /**
+ * @brief Publication flags of one completed sensor cycle.
+ */
+enum class PublicationFlag : U8
+{
+    HasValue         = 1u << 0, ///< The last cycle published a value.
+    ConsensusWarning = 1u << 1, ///< Consensus degradation caused the warning.
+};
+DECLARE_FLAGS(PublicationFlag);
+
+/**
  * @brief Integer reading of one sensor group.
  */
 struct SensorGroupReading
 {
-    SensorGroupStatus status;            ///< Status of the last completed cycle.
-    S16               average;           ///< 1/16 degC; valid when `has_value`.
-    U8                valid_count;       ///< Devices with a valid reading, 0 to 3.
-    U8                total_count;       ///< Enumerated devices, 0 to 8.
-    bool              has_value;         ///< The last cycle published a value.
-    bool              consensus_warning; ///< True when a `Warning` comes from consensus degradation; false for extra devices alone; true wins if both.
+    SensorGroupStatus status;      ///< Status of the last completed cycle.
+    S16               average;     ///< 1/16 degC; valid only with `HasValue`.
+    U8                valid_count; ///< Devices with a valid reading, 0 to 3.
+    U8                total_count; ///< Enumerated devices, 0 to 8.
+    PublicationFlags  flags;       ///< Publication outcomes of the last cycle.
 };
 
 /**
@@ -10827,13 +11034,18 @@ in `namespace base`, not the library header and not reflection. The subset
 follows the project naming instead of the standard spellings: the predicates
 are UpperCamelCase concepts (`IsSame`, `IsIntegral`, `IsPointer`,
 `IsNullPointer`, `IsVoid`, `IsObject`, `IsFunction`, `IsArray`, `IsEnum`,
-`IsConvertible` and `IsTriviallyCopyable`) and the transforms are
-UpperCamelCase alias templates (`RemoveCv`, `RemoveReference`, `RemoveCvref`
-and `Conditional`), with no `_v` or `_t` suffix, plus the class template
-`TypeIdentity<T>`, whose nested `Type` names `T` unchanged and makes a
-template argument non-deduced; the `requires` clauses of the formatter, the
-`EventCallback` argument pack, `MatchesEventCallback` and `Watcher::add` are
-written over these names. One constraint judges a callable instead of a
+`IsFlagType`, `IsConvertible` and `IsTriviallyCopyable`) and the transforms
+are UpperCamelCase alias templates (`RemoveCv`, `RemoveReference`,
+`RemoveCvref`, `Conditional` and `UnderlyingType`), with no `_v` or `_t`
+suffix, plus the class template `TypeIdentity<T>`, whose nested `Type` names
+`T` unchanged and makes a template argument non-deduced; the `requires`
+clauses of the formatter, the `EventCallback` argument pack,
+`MatchesEventCallback` and `Watcher::add` are written over these names.
+`UnderlyingType<T>` yields `__underlying_type(T)` for an enumeration and
+`Flags<Enum>::Underlying` for a `Flags<Enum>` set. `IsFlagType<T>` is true
+only for an enumeration marked by `DECLARE_FLAGS` in its own namespace,
+detected through the macro's ADL-visible marker, and false for an unmarked
+enumeration. One constraint judges a callable instead of a
 type, because GCC provides no builtin for it: `CallableWith<F, A...>` holds
 when an `F` can be called with `A...`, and it is written as a
 requires-expression. A trait the compiler implements as a builtin is taken
@@ -10935,7 +11147,7 @@ Interfaces:
   `base::Result<base::Span<const base::Byte>, Error>` over the flash bytes
   without copying, and `writer()` returns the single `Writer`, which holds
   the FMC unlocked for its lifetime, relocks at destruction and reports each
-  erase and program in its returned `Status`. The calls block until the
+  erase and program in its returned `StatusFlags`. The calls block until the
   operation completes and post no event.
 - `recorder::init()`, `recorder::load()`, `recorder::update(parameters)`,
   `recorder::format()`, `recorder::get_state()` and `recorder::State`,
@@ -11016,7 +11228,8 @@ Interfaces:
   `get_status()` returns the integer
   `TemperatureStatus` snapshot copied under a short priority-2 `BASEPRI`
   critical section; the snapshot carries both `SensorGroupReading` values
-  with `consensus_warning`, `cycle_count`, the overheat latch and `enabled`.
+  with their `PublicationFlags` (`HasValue`/`ConsensusWarning`), `cycle_count`,
+  the overheat latch and `enabled`.
   The executor reads `get_status()` on demand when producing `status` output
   and examining fault/self-test decisions; it does not poll it and has no
   factory display polling. It never publishes sensor or overtemperature
@@ -11047,8 +11260,11 @@ Interfaces:
   and receives every completed enabled cycle as a `ReadingDone` event whose
   callback takes an `F32` value and a `SensorGroupStatus` as direct arguments
   (Section 2.5.3). After `ReadingDone` it reads the reader's
-  `valid_count()`, `total_count()` and `consensus_warning()` for the integer
-  `TemperatureStatus` fields. `cancel()` interrupts and abandons an in-flight
+  `valid_count()`, `total_count()` and `consensus_warning()` and fills the
+  integer `TemperatureStatus` fields: `PublicationFlag::HasValue` is set when
+  the cycle delivered a value (`Ok` or `Warning`), and
+  `PublicationFlag::ConsensusWarning` is set from `consensus_warning()`.
+  `cancel()` interrupts and abandons an in-flight
   cycle with no `ReadingDone` and no filter, consensus, failure-counter,
   `error_status`, log, snapshot or `cycle_count` update. For the factory
   sensor step the `system_task` task creates fresh `Mode::Direct` readers
@@ -11524,6 +11740,9 @@ dynamic allocation is allowed in the control path.
 | 1.23 | 2026-12-26 | Add the interactive factory undervoltage test and keep the normal PA15 undervoltage supervisor completely masked throughout factory execution: add `FactoryStep::Uv` between `Uart` and `Fan` and prompt tokens `uv_low`/`uv_restore` (`FactoryPrompt::UvLow`/`UvRestore`); the system_task reads raw `POWER_LOW` through `gpio::read_pin()` in 1 ms timed polls, checks a 1 ms-debounced low trigger within 1 s after `uv_low` `yes`, always sends `uv_restore` to have the supply restored after `uv_low` `yes`, and checks continuous-high recovery for `T_recover` within 2 s; `no` or a failed check records one failed UV step with `FactoryTest` device `Power` while remaining hardware steps continue; the UV step never unmasks the ISR/recorder supervisor, never enters UV state, cuts fans, changes LEDs/temperature/recorder/system state or publishes `Undervoltage`/`BlockedUndervoltage`, and a low outside the UV step remains manual bench adjustment; add `gpio` to the executor module-map dependencies, update the factory prompt table, flow, state tables, resource bounds (12 factory-failure entries, 384 B), OI-34 and Appendix A, and synchronize `docs/requirements.md` v0.76 |
 | 1.24 | 2026-12-27 | Apply the owner's 100% default floor, post-self-test console activation, framed factory summary, calculated cold gate and consolidated state matrix (design v1.24, requirements v0.77): set `FAN_DEFAULT_START_PWM` and the factory test starting floor to 100% [C] and let direct test control bypass the normal command start-floor clamp and `running_floor` for the normal 5% self-test search and factory 100% start while every upward test step keeps the anti-inrush scheduler; only console `test fan` qualifying rows still learn runtime-only floors, and automatic, recovery and factory tests never learn; order startup as all module `init()` (build defaults, zero/false runtime tail, no flash, no dynamic-global dependency) then `.init_array` constructors then watchdog start and worker starts then idle, with system_task initial startup calling `fan_control::load_parameters()`/`temperature_control::load_parameters()` (recorder lazy scan under the armed watchdog, empty storage keeps defaults with no seeding or boot write), running the automatic power-on self-test with no console service, constructing and initializing both `console::Tty` objects from parked terminal watchers (each constructor creates and enables its port), then releasing both terminal tasks, which discard buffered pre-release input and accept commands only after release; emit a control-only complete framed second response at factory `Summary` before `Exit` (`OK` header echoing the exact accepted `test factory` line, `item,result,detail,full_rpm,half_rpm` column row, 13 fixed rows, blank terminator, per-line CRC, normal no-drop whole-line output with bounded waits and watchdog feeds), with a fixed summary snapshot and `FactorySummary`/`FactorySummaryDone` acknowledgement handshake, a maximum of 12 mapped `FactoryTest` entries plus separate `StorageSevere` on format failure, non-cancelable `Summary` and recovery (`abort` `FAILED,E_STATE`, Ctrl-C ignored, normal commands/`reboot` `FAILED,E_BUSY`), and no summary on confirm decline or early abort; set the cold power-on gate to the calculated `T_charge = 100 ms` [C] and keep recovery `T_recover = T_charge + 500 ms` about 600 ms [C]; add the consolidated Section 3.1.1 state-availability matrix and synchronize Sections 1.1, 1.2, 1.5-1.8, 2.3, 2.7-2.9, 2.13.8, 2.14, 2.15, 2.18, 2.19, 3.1, 3.4, 3.6, 4, 5, 6 and Appendix A, and `docs/requirements.md` v0.77 |
 | 1.25 | 2026-12-27 | Apply the factory, error-status and console-lifetime review (design v1.25, requirements v0.78): make factory entry one atomic interrupt-masked/scheduler-critical transition granting the exclusive token, revalidating `Run`/`FaultFull`, and setting the factory flag and normal UV mask while discarding a pending unconfirmed PA15 event, with invalid state releasing the token with mask clear; define Option A suppression after `yes` through `Summary`/abort before recovery and re-enable temperature/sensors at `Exit` so they may publish `SensorWarning`/`SensorSevere`/`Overtemperature` during recovery while the recovery self-test itself updates only fan faults and retained `FactoryTest`/`StorageSevere` are preserved; split confirmed decline (`no`/`abort`/Ctrl-C before `yes`) from abort after `yes`, with cleanup clearing prompt/factory flag, clearing UV mask with a fresh normal 1 ms PA15 resample, restoring sessions/service, posting `FactoryFinished{}` to both terminals and releasing the token guard last; generalize `FactoryFinished{}` as completion for recovery `TestDone`, confirmed decline and pre-change abort; make `recorder::format()` itself publish `StorageSevere` before returning `Failed` while the control terminal returns only `FactoryFormatResult`; set READY `On` during factory confirmation/steps/`Summary`, `Blink` during `Exit` recovery until `TestDone` then `On`, and qualify FAULT off with failed-format `StorageSevere` from Format onward and recovery-time entries; set error bounds to 10 normal, 13 (416 B) at Summary, 21 (672 B) during Exit recovery and 22 absolute (704 B) with at most 22 list nodes; reserve two executor module-static aligned slots for `console::Tty`, construct both by placement new from `system_task` after startup self-test using parked terminal watchers, have both terminal tasks wait until both are initialized before release, have each terminal task explicitly destroy its constructed Tty once at normal shutdown, and never destroy an unconstructed slot; rename `coordinator` to `system_task` throughout; synchronize Sections 1.4, 1.5, 1.6, 1.7, 1.8, 2.3.1, 2.3.4, 2.3.6, 2.8.1, 2.11, 2.13.9, 2.15, 2.18, 2.19, 3.1, 3.1.1, 3.5, 3.6, 4, 5, 6, Appendix A and `docs/requirements.md` v0.78 |
+| 1.26 | 2026-12-28 | Add the base flag-set and byte-order facilities and migrate existing flags (design v1.26, requirements v0.79): add `base::misc::Flags<Enum>`, `DECLARE_FLAGS(Enum)` with an ADL marker and `Enums` alias, `IsFlagType`, public `Underlying` and `UnderlyingType` support, constexpr construction/conversion/assignment, `mask`/`to_integer`/`from_integer`/`test`/`set`/`clear` operations and `IsFlagType`-constrained global bitwise operators with no per-enum `using` declarations; require layout to match the flag enum and underlying integer; add `base::bits` constexpr `to_little_endian`, `to_big_endian`, `from_little_endian` and `from_big_endian` for 1/2/4/8-byte non-bool integrals and keep native and explicit target byte order separate; require every multi-byte persisted, protocol, flash-word and register value to use the matching helper at exact width, and every multi-byte flag enumerator to wrap its mask in one same target-order helper at the enum's exact underlying width while `Flags` never reconverts; migrate `flashrom::Status` to `StatusFlag`/`StatusFlags` and `SensorGroupReading` booleans to `PublicationFlag`/`PublicationFlags`; specify little-endian DS18B20 scratchpad decoding, flashrom span/word byte order, recorder record/block/superblock field encoding and CRC storage, and skip-word construction; update Sections 1.2.2, 2.5, 2.12, 2.13, 3.4, 4 and `docs/requirements.md` FR-005/006/020, NFR-018, Section 5.1 and acceptance |
+| 1.27 | 2026-12-28 | Accept enumerations in `base::bits::EndianValue` (design v1.27, requirements v0.80): accept non-bool enumerations whose underlying type is a non-bool 1/2/4/8-byte integral, preserve the enumeration type through `to_little_endian`, `to_big_endian`, `from_little_endian` and `from_big_endian`, byte-swap at the same width through the object representation, and keep rejecting `bool` and bool-underlying enumerations; update Sections 1.2.2 and 4, `docs/requirements.md` NFR-018 and compile-time byte-order acceptance |
+| 1.28 | 2026-12-28 | Extend `base::bits::EndianValue` to `base::misc::Flags` sets through the `base::traits::UnderlyingType` specialization (design v1.28, requirements v0.81): accept trivially copyable enumerations and flag sets with a same-size non-bool 1/2/4/8-byte underlying integer, preserve the source type through all four byte-order helpers, reject bool-underlying flag sets, and use the generic `byte_swap` object-representation path; update Sections 1.2.2 and 4, `docs/requirements.md` NFR-018 and compile-time byte-order acceptance |
 
 ---
 

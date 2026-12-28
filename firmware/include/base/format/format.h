@@ -1,9 +1,12 @@
 #pragma once
 
-#include <base/collection/span.h>
-#include <base/io/stream.h>
 #include <base/traits/type_traits.h>
+
 #include <base/types/types.h>
+
+#include <base/collection/span.h>
+
+#include <base/io/stream.h>
 
 namespace base::format {
 

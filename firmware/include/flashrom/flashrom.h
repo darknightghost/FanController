@@ -4,6 +4,7 @@
 #include <base/collection/string_view.h>
 #include <base/memory/shared_ptr.h>
 #include <base/memory/unique_ptr.h>
+#include <base/misc/flags.h>
 #include <base/result/result.h>
 #include <base/types/types.h>
 
@@ -34,11 +35,11 @@ constexpr base::collection::StringView to_text(Error value) noexcept;
 /**
  * @brief   Error flags raised by one FMC request.
  */
-struct Status {
-    // Error flags.
-    bool program_error; ///< `PGERR` was raised during the call.
-    bool protect_error; ///< `WPERR` was raised during the call.
+enum class StatusFlag : base::types::U8 {
+    ProgramError = 1u << 0, ///< `PGERR` was raised during the call.
+    ProtectError = 1u << 1, ///< `WPERR` was raised during the call.
 };
+DECLARE_FLAGS(StatusFlag);
 
 /**
  * @brief   Read access to the recorder region.
@@ -105,7 +106,7 @@ class Writer {
      *
      * @return      The error flags the erase raised.
      */
-    Status erase(base::types::U32 page_address) noexcept;
+    StatusFlags erase(base::types::U32 page_address) noexcept;
 
     /**
      * @brief       Programs bytes into erased flash.
@@ -122,7 +123,7 @@ class Writer {
      *
      * @return      The error flags the program raised.
      */
-    Status
+    StatusFlags
         write(base::types::U32                                address,
               base::collection::Span<const base::types::Byte> bytes) noexcept;
 

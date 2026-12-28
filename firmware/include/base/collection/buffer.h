@@ -1,9 +1,11 @@
 #pragma once
 
+#include <base/types/types.h>
+
 #include <base/collection/span.h>
 #include <base/collection/string_view.h>
+
 #include <base/io/stream.h>
-#include <base/types/types.h>
 
 namespace base::collection {
 

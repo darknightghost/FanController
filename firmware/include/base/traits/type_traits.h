@@ -112,6 +112,39 @@ concept IsArray = __is_array(T);
 template<typename T>
 concept IsEnum = __is_enum(T);
 
+namespace detail {
+
+/**
+ * @brief   Fallback marker probe for flag enumeration types.
+ *
+ * @note    Deleted so an unmarked enumeration fails the probe; `DECLARE_FLAGS`
+ *          declares a matching overload in the enumeration's own namespace that
+ *          argument-dependent lookup finds.
+ *
+ * @tparam  T Candidate enumeration type.
+ */
+template<typename T>
+constexpr void base_flag_type_tag(T *) noexcept = delete;
+
+/**
+ * @brief   Whether argument-dependent lookup finds a flag-type marker for `T`.
+ *
+ * @tparam  T Candidate enumeration type.
+ */
+template<typename T>
+concept HasFlagTypeTag = requires(T *value) { base_flag_type_tag(value); };
+
+} // namespace detail
+
+/**
+ * @brief   Whether `T` is an enumeration marked by `DECLARE_FLAGS`.
+ *
+ * @tparam  T Type to classify.
+ */
+template<typename T>
+concept IsFlagType
+    = IsEnum<RemoveCvref<T>> && detail::HasFlagTypeTag<RemoveCvref<T>>;
+
 /**
  * @brief   Whether a value of `From` converts to `To`.
  *
@@ -130,6 +163,29 @@ template<typename T>
 concept IsTriviallyCopyable = __is_trivially_copyable(T);
 
 namespace detail {
+
+/**
+ * @brief   Selects the underlying integer type of an enumeration or flag set.
+ *
+ * The primary is declared only; an enumeration uses the builtin underlying
+ * type, and `base::misc::Flags` specializes the selector for its own
+ * underlying type.
+ *
+ * @tparam  T Enumeration or flag-set type.
+ */
+template<typename T>
+struct UnderlyingTypeSelector;
+
+/**
+ * @brief   Selects the builtin underlying type of an enumeration.
+ *
+ * @tparam  T Enumeration type.
+ */
+template<typename T>
+    requires IsEnum<T>
+struct UnderlyingTypeSelector<T> {
+    using Type = __underlying_type(T);  ///< Builtin underlying integer type.
+};
 
 /**
  * @brief   Selects one of two types by a compile-time condition.
@@ -176,5 +232,14 @@ template<typename T>
 struct TypeIdentity {
     using Type = T; ///< The wrapped type.
 };
+
+/**
+ * @brief   The underlying integer type of an enumeration or flag set.
+ *
+ * @tparam  T Enumeration or `base::misc::Flags<Enum>` type.
+ */
+template<typename T>
+using UnderlyingType =
+    typename detail::UnderlyingTypeSelector<RemoveCvref<T>>::Type;
 
 } // namespace base::traits

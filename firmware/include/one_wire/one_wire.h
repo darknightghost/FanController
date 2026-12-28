@@ -5,6 +5,7 @@
 #include <base/event/event.h>
 #include <base/memory/shared_ptr.h>
 #include <base/types/types.h>
+
 #include <platform/platform.h>
 
 namespace one_wire {
