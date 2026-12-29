@@ -124,12 +124,15 @@ enum class FormatResult : base::types::U8 {
 constexpr base::collection::StringView to_text(FormatResult value) noexcept;
 
 /**
- * @brief   Clears the read snapshot, invalidates the superblock cache and
- *          registers its task.
+ * @brief   Opens the undervoltage input, clears the read snapshot,
+ *          invalidates the superblock cache and registers its task.
  *
- * @note    Init phase only, after `flashrom::init` and before the first access;
- *          touches no flash. The first `load`, `update` or `format` loads the
- *          superblock cache and runs scan/recovery lazily.
+ * @note    Init phase only, after `flashrom::init`, before the startup gate
+ *          and before the first access; touches no flash. Enables the GPIOA
+ *          port clock, configures `POWER_LOW` (PA15) as a floating input,
+ *          registers the PA15 handler on `platform::Irq::Exti15` and arms its
+ *          both-edge EXTI line. The first `load`, `update` or `format` loads
+ *          the superblock cache and runs scan/recovery lazily.
  */
 void init() noexcept;
 

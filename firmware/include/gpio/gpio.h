@@ -156,12 +156,24 @@ struct PinConfig {
 };
 
 /**
+ * @brief       Enables the clock gate of one pin's GPIO port.
+ *
+ * @note        Init phase only, before accessing any pin of that port. Sets
+ *              the port's `RCU_AHBEN` bit from the port code in `pin`; the
+ *              gate covers the whole port and the write is idempotent.
+ *
+ * @param[in]   pin Pin whose port clock gate is enabled.
+ */
+void enable_port_clock(GPIOPin pin) noexcept;
+
+/**
  * @brief       Configures one pin's mode, driver, pull and alternate function.
  *
- * @note        Init phase, once per pin. Uses the lowest output speed (2 MHz),
- *              never touches the output latch and opens no clock gate; the
- *              caller must write the safe output latch value before selecting
- *              output or alternate mode (Section 2.2).
+ * @note        Init phase, once per pin. Uses the lowest output speed (2 MHz)
+ *              and never touches the output latch or the port clock gate; the
+ *              caller enables the port with `enable_port_clock()`, writes the
+ *              safe output latch value and then selects output or alternate
+ *              mode (Section 2.2).
  *
  * @param[in]   pin     Pin to configure.
  * @param[in]   config  Complete pin configuration.
@@ -172,7 +184,8 @@ void configure_pin(GPIOPin pin, PinConfig config) noexcept;
  * @brief       Configures one input pin as an EXTI interrupt source.
  *
  * @note        Init phase, once per pin after `platform::register_isr()`. The
- *              pin must already be an input. Enables `RCU_APB2EN.CFGCMPEN`
+ *              pin must already be an input with its port clock enabled by
+ *              `enable_port_clock()`. Enables `RCU_APB2EN.CFGCMPEN`
  *              idempotently, selects the port as EXTI source, sets the edge
  *              trigger, clears any pending edge and unmasks the line (Section
  *              2.2).

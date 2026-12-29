@@ -55,7 +55,7 @@ struct Clocks {
     base::types::U32 hxtal_hz;      ///< Selected HXTAL frequency, Hz.
     base::types::U32 pll_prediv;    ///< PLL input divider factor, 1 or 2.
     base::types::U32 pll_mul;       ///< PLL multiplier factor, 2 to 32.
-    base::types::U32 pll_mf;        ///< PLL multiplier field, `pll_mul - 2`.
+    base::types::U32 pll_mf;        ///< Encoded PLL multiplier field.
 
     // Bus prescalers.
     base::types::U32 ahb_div;   ///< AHB prescaler factor, 1.
@@ -146,7 +146,7 @@ consteval Clocks make_clocks(base::types::U32 hxtal_hz,
     plan.hxtal_hz   = hxtal_hz;
     plan.pll_prediv = prediv;
     plan.pll_mul    = mul;
-    plan.pll_mf     = mul - 2;
+    plan.pll_mf     = (mul <= 16) ? (mul - 2) : (mul - 1);
     plan.ahb_div    = 1;
     plan.apb1_div   = apb_div;
     plan.apb2_div   = apb_div;
@@ -184,15 +184,15 @@ consteval base::types::U32 flash_wait_states(base::types::U32 cpu_hz) noexcept
 }
 
 /// Core and bus clock plan for this build.
-inline constexpr Clocks Clk = make_clocks(HXTAL_HZ, CPU_TARGET_HZ);
+inline constexpr Clocks CLK = make_clocks(HXTAL_HZ, CPU_TARGET_HZ);
 /// Core clock frequency, Hz.
-inline constexpr base::types::U32 CPU_HZ = Clk.cpu_hz;
+inline constexpr base::types::U32 CPU_HZ = CLK.cpu_hz;
 /// Flash wait-state count for `CPU_HZ`, counts.
 inline constexpr base::types::U32 FMC_WAIT_STATES = flash_wait_states(CPU_HZ);
 
-static_assert(Clk.cpu_hz == CPU_TARGET_HZ);
-static_assert(Clk.apb1_hz <= 42'000'000);
-static_assert(Clk.apb2_hz <= 42'000'000);
+static_assert(CLK.cpu_hz == CPU_TARGET_HZ);
+static_assert(CLK.apb1_hz <= 42'000'000);
+static_assert(CLK.apb2_hz <= 42'000'000);
 
 /**
  * @brief   Virtual interrupt numbers of the registered sources.
@@ -320,3 +320,5 @@ extern "C" {
 }
 
 } // namespace platform
+
+#include <platform/platform.hpp> // IWYU pragma: export

@@ -14,9 +14,9 @@ namespace one_wire {
 inline constexpr base::types::U32 WIRE_HZ = 1'000'000;
 /// TIMER16 prescaler, timer clocks minus one.
 inline constexpr base::types::U32 TIMER16_PSC
-    = platform::Clk.timer16_hz / WIRE_HZ - 1;
+    = platform::CLK.timer16_hz / WIRE_HZ - 1;
 
-static_assert(platform::Clk.timer16_hz % WIRE_HZ == 0);
+static_assert(platform::CLK.timer16_hz % WIRE_HZ == 0);
 static_assert(TIMER16_PSC <= 0xFFFF);
 
 /**

@@ -10,7 +10,9 @@ namespace base::memory {
  * @note        The firmware heap is budgeted and allocation exhaustion is a
  *              defect, so this function never returns null. The returned block
  *              is aligned for any firmware object. Serializes access
- *              internally.
+ *              internally. The first call lazily initializes the heap arena.
+ *              Must run in boot or task context, never in an ISR or a
+ *              critical section.
  *
  * @param[in]   bytes   Requested block size in bytes.
  *

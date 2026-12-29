@@ -11,11 +11,11 @@ namespace timer {
 inline constexpr base::types::U32 PWM_HZ = 25'000;
 /// Fan PWM auto-reload value, timer counts.
 inline constexpr base::types::U32 PWM_ARR
-    = platform::Clk.timer0_hz / PWM_HZ - 1;
+    = platform::CLK.timer0_hz / PWM_HZ - 1;
 
-static_assert(platform::Clk.timer0_hz % PWM_HZ == 0);
-static_assert(platform::Clk.timer1_hz == platform::Clk.timer0_hz);
-static_assert(platform::Clk.timer15_hz == platform::Clk.timer0_hz);
+static_assert(platform::CLK.timer0_hz % PWM_HZ == 0);
+static_assert(platform::CLK.timer1_hz == platform::CLK.timer0_hz);
+static_assert(platform::CLK.timer15_hz == platform::CLK.timer0_hz);
 static_assert(PWM_ARR <= 0xFFFF);
 
 /**

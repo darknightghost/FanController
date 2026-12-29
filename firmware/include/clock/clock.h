@@ -16,11 +16,11 @@ inline constexpr base::types::U32 SYSTICK_RELOAD
     = platform::CPU_HZ / SYSTICK_HZ - 1;
 /// TIMER14 prescaler value, timer clocks minus one.
 inline constexpr base::types::U32 TIMER14_PSC
-    = platform::Clk.timer14_hz / TIME_US_HZ - 1;
+    = platform::CLK.timer14_hz / TIME_US_HZ - 1;
 
 static_assert(platform::CPU_HZ % SYSTICK_HZ == 0);
 static_assert(SYSTICK_RELOAD <= 0xFFFFFF);
-static_assert(platform::Clk.timer14_hz % TIME_US_HZ == 0);
+static_assert(platform::CLK.timer14_hz % TIME_US_HZ == 0);
 static_assert(TIMER14_PSC <= 0xFFFF);
 
 /**
