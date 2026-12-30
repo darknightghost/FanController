@@ -20,12 +20,28 @@ template<typename T>
 using RemoveCv = __remove_cv(T);
 
 /**
+ * @brief   Whether `T` is an lvalue or rvalue reference type.
+ *
+ * @tparam  T Type to classify.
+ */
+template<typename T>
+concept IsReference = __is_reference(T);
+
+/**
  * @brief   Removes a reference qualifier from a type.
  *
  * @tparam  T Type to transform.
  */
 template<typename T>
 using RemoveReference = __remove_reference(T);
+
+/**
+ * @brief   Whether `T` is an lvalue reference type.
+ *
+ * @tparam  T Type to classify.
+ */
+template<typename T>
+concept IsLValueReference = IsReference<T> && IsSame<T, RemoveReference<T> &>;
 
 /**
  * @brief   Removes top-level cv qualifiers and any reference qualifier.

@@ -30,4 +30,19 @@ void *allocate(base::types::Size bytes) noexcept;
  */
 void deallocate(void *memory) noexcept;
 
+namespace detail {
+
+/**
+ * @brief       Returns the requested payload size of one allocator block.
+ *
+ * @note        `memory` must be a live block returned by `allocate()`.
+ *
+ * @param[in]   memory  Non-null block to inspect.
+ *
+ * @return      Payload size requested when the block was allocated, bytes.
+ */
+base::types::Size allocation_size(const void *memory) noexcept;
+
+} // namespace detail
+
 } // namespace base::memory

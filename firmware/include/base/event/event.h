@@ -6,6 +6,46 @@
 
 namespace base::event {
 
+class Watcher;
+
+class IWatchedImpl;
+
+namespace detail {
+
+struct EventNode;
+
+/**
+ * @brief       Releases one callback block and its stored callable.
+ *
+ * @param[in]   block   Callback block to release; ignored when null.
+ */
+void release_callback_block(void *block) noexcept;
+
+/**
+ * @brief       Invokes one callback block with an optional argument payload.
+ *
+ * @param[in]   block   Callback block to invoke; ignored when null.
+ * @param[in]   payload Argument payload, or null when there are none.
+ */
+void invoke_callback_block(void                    *block,
+                           const base::types::Byte *payload) noexcept;
+
+/**
+ * @brief           Posts one event value to every watcher of a service.
+ *
+ * @note            Takes the watcher lock internally and coalesces repeated
+ *                  posts while the trigger flag is set (Section 1.3.2).
+ *
+ * @param[in, out]  service Service posting the event.
+ * @param[in]       key     Event enumerator value.
+ * @param[in]       payload Latest argument pack, or null when empty.
+ */
+void post_event(IWatchedImpl            &service,
+                base::types::U64         key,
+                const base::types::Byte *payload) noexcept;
+
+} // namespace detail
+
 /**
  * @brief   Whether a callable accepts one argument list.
  *
@@ -110,6 +150,11 @@ class EventCallback {
      * @return  True when the callback is not empty.
      */
     explicit operator bool() const noexcept;
+
+  private:
+    friend class Watcher;
+
+    void *m_block;  ///< Allocator block holding the callable; null when empty.
 };
 
 /**
@@ -168,6 +213,12 @@ class IWatchedImpl {
     IWatchedImpl &operator=(IWatchedImpl &&)      = delete;
 
     friend class Watcher;
+    friend void detail::post_event(IWatchedImpl            &service,
+                                   base::types::U64         key,
+                                   const base::types::Byte *payload) noexcept;
+
+    // Watcher index.
+    detail::EventNode *m_nodes; ///< Watched-event nodes; null when unused.
 };
 
 /**
@@ -200,8 +251,8 @@ class IWatched : public IWatchedImpl {
      *              (Section 1.3.2).
      *
      * @tparam      Value Event enumerator to post.
-     * @tparam      Args Argument pack; either empty or one trivially copyable
-     *              value fitting eight bytes.
+     * @tparam      Args Argument pack of trivially copyable values whose
+     *              combined size fits eight bytes.
      *
      * @param[in]   args    Inline event arguments.
      */
@@ -213,3 +264,5 @@ class IWatched : public IWatchedImpl {
 };
 
 } // namespace base::event
+
+#include <base/event/event.hpp>

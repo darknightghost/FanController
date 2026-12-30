@@ -5,7 +5,7 @@
 #include <base/memory/shared_ptr.h>
 #include <base/memory/unique_ptr.h>
 #include <base/misc/flags.h>
-#include <base/result/result.h>
+#include <base/misc/result.h>
 #include <base/types/types.h>
 
 namespace flashrom {
@@ -62,7 +62,7 @@ class Reader {
      *
      * @return      The mapped bytes, or `Error::OutOfRange`.
      */
-    [[nodiscard]] base::result::
+    [[nodiscard]] base::misc::
         Result<base::collection::Span<const base::types::Byte>, Error>
         read(base::types::U32 address, base::types::Size size) const noexcept;
 };

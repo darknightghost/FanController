@@ -1,7 +1,7 @@
 # Fan Controller Firmware - Design
 
-**Status:** Draft v1.30 for review. This document does not approve implementation.
-**Date:** 2026-12-29
+**Status:** Draft v1.34 for review. This document does not approve implementation.
+**Date:** 2026-12-30
 **Target board:** `BoardController`, GD32F330CBT6
 **Scope:** controller firmware only. Hardware changes are out of scope.
 **Companion documents:** [requirements.md](requirements.md) contains the firmware requirements and system context; [hardware-design.md](hardware-design.md) describes the hardware.
@@ -44,11 +44,12 @@ Section numbers refer to this document. A reference of the form
 | temperature_control: sensor cycles and temperature control       |
 | console IO | led | sensors | fan_control | recorder               |
 +---------------------------- services ------------------------------+
-| schedule: tasks, tick entry, critical sections, CPU/stack stats    |
+| schedule: tasks, tick entry, CPU/stack stats                       |
 | watchdog: per-worker freshness slots, FWDGT start/feed/prereboot   |
 | log: leveled live forwarding to registered output streams          |
 | error_status: active conditions, errors body, FAULT update         |
-| base: streams, buffers, async wait, formatting, memory, RAM stats  |
+| base: streams, buffers, async wait, formatting, memory, sync,      |
+|       RAM stats                                                    |
 +---------------------------- drivers -------------------------------+
 | uart | one_wire | timer | gpio | flashrom | clock                  |
 +---------------------------- platform ------------------------------+
@@ -127,10 +128,10 @@ Dependency rules:
   self-test and releases the terminal tasks, after which each terminal task is
   the sole owner, dispatcher, port submitter/reclaimer and eventual destroyer
   of its `Tty`; ordinary stream calls run there, while a `log` framing view
-  writes the shared ring from the logging caller's task under short scheduler
-  critical sections. Shared executor state is protected
-  by short scheduler critical sections; no other task parses or executes
-  console input. Terminal tasks post requests through per-terminal slots and
+  writes the shared ring from the logging caller's task under short
+  priority-2 `BASEPRI` critical sections. Shared executor state is protected
+  by short priority-2 `BASEPRI` critical sections; no other task parses or
+  executes console input. Terminal tasks post requests through per-terminal slots and
   consume system_task messages; the system_task never formats console output
   or touches UART.
 - `base` owns the unified nonblocking stream interfaces
@@ -146,8 +147,10 @@ Dependency rules:
 - `schedule` keeps the CPU statistics and `base` keeps the RAM statistics;
   the executor reads both live for a console query instead of through a
   published snapshot.
-- `base` has no hardware dependencies; the `WaitPort` implementation in
-  `schedule` is its only path to the scheduler and the hardware.
+- `base` has no peripheral dependencies; its `base::sync` primitives touch only
+  the core interrupt-mask registers (`PRIMASK` and `BASEPRI`), and the
+  `WaitPort` implementation in `schedule` is its only path to the scheduler
+  and the peripherals.
 - `clock` owns SysTick, the 64-bit tick counter and the tick-entry
   registration point, and publishes the time as `clock::SteadyClock`;
   `schedule` registers its entry during its `init` and reads
@@ -251,6 +254,11 @@ from `.data` and `.bss` (Section 1.3.3). The wrapper must guard against the
 known edge cases (zero heap blocks, multiplication overflow in `ta_calloc`)
 and serialize access. Every other module allocates through `base` only, and
 the control path must not allocate.
+
+Because the image links with `-nostdlib` and has no libc, `base` also supplies
+the freestanding C-linkage runtime helpers `memset`, `memcpy`, `memmove`,
+`memcmp` and `__cxa_pure_virtual`; the byte loops compile with loop
+distribution disabled so GCC cannot fold them back into calls to themselves.
 
 #### 1.2.1 Numeric formats and floating-point policy
 
@@ -475,8 +483,12 @@ Floating-point rules: [C]
   consumes no freshness lease while the core is frozen (Sections 2.12 and
   2.16). [C]
 - ISRs acknowledge hardware and post events. Deferred work runs in tasks.
-- Critical sections are short and disable interrupts. They must not call flash,
-  UART, 1-wire or the allocator.
+- Synchronization primitives live in `base::sync`. `SpinLock` (with
+  `SpinLockGuard`) masks every configurable interrupt through `PRIMASK` for the
+  allocator and watcher; `CriticalSection` raises `BASEPRI` to priority 2 and
+  leaves priority-0 EXTI and priority-1 SysTick unmasked for bounded driver
+  sections. Critical sections are short and disable interrupts. They must not
+  call flash, UART, 1-wire or the allocator.
 - Parameter reads use RCU: the system_task builds an immutable snapshot,
   publishes it under a short critical section, and read-side critical sections
   disable preemption. On a single core the old snapshot can be reused
@@ -519,9 +531,9 @@ The wait side has a provider half and a consumer half:
 
 Both halves live in `base`. `Watcher` crosses into the scheduler through the
 `WaitPort` interface, which `schedule` implements: the port supplies the
-interrupt-mask lock, the current millisecond point, and the blocking park and
-wake operations; it is the only route from the wait framework to task
-switching.
+current millisecond point and the blocking park and wake operations; the
+watcher lock itself is `base::sync::SpinLock` inside `base`, and the port is
+the only route from the wait framework to task switching.
 
 The event type is a 16-bit `enum class`, so every service owns a distinct,
 type-checked set of events. Each value maps to a callback type through
@@ -701,8 +713,8 @@ the lock, not an interrupt callback.
 
 `wait()` takes the lock, collects expired deadlines and returns at once when
 the pending list is non-empty; otherwise it marks the task blocked and calls
-`WaitPort::park()` in the same critical section, so a post from an interrupt
-between the check and the park cannot be lost. With a deadline watch armed,
+`WaitPort::park()` with the watcher spinlock held, so a post from an
+interrupt between the check and the park cannot be lost. With a deadline watch armed,
 the park passes the earliest armed deadline to `WaitPort` as its wake limit,
 the same path a bounded wait uses, so the scheduler's sleeper list wakes the
 task when that deadline passes; with no deadline watch armed the park is
@@ -755,9 +767,12 @@ an unbounded `wait()` park does not. An event post wakes a watcher wait
 immediately and unlinks its deadline; expiry is detected in the scheduler's
 switch path, not in the tick ISR. [P]
 
-The watcher lock is a short interrupt-disable critical section supplied by
-`WaitPort`, because providers post from ISRs. The watcher never calls a
-callback under the lock. Registrations are made during startup or from the
+The watcher lock is a module-private `base::sync::SpinLock` shared by every
+watcher and `post_event`, because providers post from ISRs; holding it masks
+configurable interrupts through `PRIMASK`. `WaitPort` supplies no locking,
+and `IWatchedImpl` keeps only its watched-node index, so `post_event` takes
+the spinlock before walking it. The watcher never calls a callback under the
+lock. Registrations are made during startup or from the
 owning task; a handle is replaced or destroyed in the owning task, never
 from inside its own running callback, because the callback block holds the
 captures that callback is using. Each `EventCallback` owns one `base`
@@ -947,6 +962,16 @@ the hold-up (Section 6). [C]
 CPU execution faults are fatal and never return to the interrupted code. They
 do not post an event, and no task can recover them.
 
+- `base::diagnostics::abort()` is the single fatal helper for a caller-defect
+  invariant violation. It is a `[[noreturn]] [[gnu::always_inline]] constexpr`
+  wrapper around `__builtin_trap()`: on the target it emits `udf #255` at the
+  call site, so the precise UsageFault enters the same fault handler as any
+  other execution fault and follows the debugger/reboot branch below; host
+  builds raise `SIGILL`. Inlining keeps the recorded stacked PC at the caller's
+  check. It runs no cleanup, destructor, logging or recovery; consteval checks
+  use it for compile-time violations. `base` never calls platform code or
+  registers a hook: the hardware fault path provides the debugger attachment
+  test and the abnormal reboot without a reverse dependency.
 - The configurable fault handlers are enabled (`SCB->SHCSR` MEMFAULTENA,
   BUSFAULTENA and USGFAULTENA) by `platform::init()` at the start of `main`,
   before the first driver or task starts. Undefined instructions, memory
@@ -1045,7 +1070,7 @@ terminal's work port. The shared executor state — terminal session slots,
 request and message slots, passive/session modes, execute-token class state,
 active command state, the seven-field staging table, factory state and
 per-terminal log handles — is module-static; every cross-task state transition
-runs in a short scheduler critical section that never blocks, allocates or
+runs in a short priority-2 `BASEPRI` critical section that never blocks, allocates or
 calls a recorder or other module service, while all waiting happens in the
 waiting task's watcher.
 Command waiting is lock-like: a terminal task calls
@@ -1073,8 +1098,8 @@ dispatcher, owner and port submitter/reclaimer and explicitly calls its Tty
 destructor once after releasing its log handle; the static storage is not
 freed, `system_task` never destroys a Tty, and no destructor runs for an
 unconstructed slot or on abnormal reset. A `log` framing view may write the
-shared TX ring from a logging caller's task under short scheduler critical
-sections.
+shared TX ring from a logging caller's task under short priority-2 `BASEPRI`
+critical sections.
 A separate console task would add a third stack and task, duplicate the wait
 context and force TX ownership handoff between tasks, so none is registered.
 
@@ -1211,15 +1236,15 @@ control terminal releases the execute token last. [C]
 | `fan_control` | EN/PWM/FG channel driver with its own pin configuration (EN outputs and FG EXTI inputs), the four FG edge handlers (EXTI7/EXTI4/EXTI0/EXTI1) updating per-channel period statistics, F4 `TIMER2` counter sampling, freeze discard, per-fan speed loops, the bottom-layer anti-inrush scheduler for every upward PWM change, asynchronous `Tester`, global channel setters, the per-channel NoFg stop rule, the undervoltage hold/cut interface, runtime parameter copy with RAM-only learned floors, `load_parameters()` called by the system_task at startup, per-loop decision logging, and the channel cut at task retirement; direct test control bypasses the normal command start-floor clamp while keeping every upward step in the scheduler | gpio, timer, clock, error_status, log, base, schedule, watchdog |
 | `temperature_control` | Temperature domain only: minimal synchronous interface (`init`, `load_parameters`, `set_parameters`, `get_parameters`, `get_status`, `enable`, `disable`), build defaults in `init()` and persisted-parameter loading in `load_parameters()` plus runtime copy with learned floors, sensor cycle start/abort/stop, 5 s adaptive outer loop with velocity-form PID and gain adaptation, thermal and sensor-severe `Full` protection, overheat latch, self-publication/clearing of `Overtemperature`, per-decision debug logging and the integer `TemperatureStatus` snapshot; outputs only the three global fan commands; no self-test, factory, console, system or status-source logic | sensors, one_wire, fan_control, recorder, error_status, clock, log, base, schedule, watchdog |
 | `led` | LED pins, READY/FAULT automatic patterns, per-LED fixed test blink and the private 100 ms pattern task; module-static state, no heap, no exposed task entry | gpio, schedule, watchdog |
-| `console` | Taskless two-console I/O: one `Tty` per UART owning its `uart::Port`, RX ring (drop-newest on full), committed TX ring (provisional 1152 B) plus pending whole-line workspace (provisional 1152 B), nonblocking `AsyncInputStream`/console `OutputStream` pair with whole-line `flush()` commit and `discard_line()`, byte echo with enable switch (printable unchanged, control bytes as `^X`, CRLF endings, no line editing), and line CRC-32 controls over the output stream; port segment handles are returned as release credentials. The executor reserves two static aligned storage slots sized for `Tty` and holding no object initially; after startup self-test the system_task constructs and initializes both `Tty` objects in those slots by placement new with the terminal tasks' registered watchers and releases both terminals only after both are initialized; port callbacks and ordinary stream calls then run in the corresponding terminal task, whose watcher owns the port; each terminal explicitly calls its constructed Tty's destructor once at normal shutdown; a `log` framing view writes one line workspace and commits whole lines to the shared ring from the logging caller's task under short scheduler critical sections, while only the terminal task submits/reclaims port segments; no command parsing, line limits, Ctrl-C semantics, formatting, framing decisions or task | uart, base |
+| `console` | Taskless two-console I/O: one `Tty` per UART owning its `uart::Port`, RX ring (drop-newest on full), committed TX ring (provisional 1152 B) plus pending whole-line workspace (provisional 1152 B), nonblocking `AsyncInputStream`/console `OutputStream` pair with whole-line `flush()` commit and `discard_line()`, byte echo with enable switch (printable unchanged, control bytes as `^X`, CRLF endings, no line editing), and line CRC-32 controls over the output stream; port segment handles are returned as release credentials. The executor reserves two static aligned storage slots sized for `Tty` and holding no object initially; after startup self-test the system_task constructs and initializes both `Tty` objects in those slots by placement new with the terminal tasks' registered watchers and releases both terminals only after both are initialized; port callbacks and ordinary stream calls then run in the corresponding terminal task, whose watcher owns the port; each terminal explicitly calls its constructed Tty's destructor once at normal shutdown; a `log` framing view writes one line workspace and commits whole lines to the shared ring from the logging caller's task under short priority-2 `BASEPRI` critical sections, while only the terminal task submits/reclaims port segments; no command parsing, line limits, Ctrl-C semantics, formatting, framing decisions or task | uart, base |
 | `executor` | Three module-owned tasks: `system_task` (priority 7, initial startup, system/business and factory control), `terminal0` and `terminal1` (priority 8, one per console). Initial startup calls module `load_parameters()`, runs startup self-test, constructs/initializes both `console::Tty` objects by placement new into the executor's two static aligned slots using the parked terminal watchers, waits until both are initialized before releasing both terminal tasks; system state, global fault arbitration, self-test and factory sequencing (including the direct raw-input factory UV test and the framed summary handshake), parameter staging and update commands, command-class execute-token blocking arbitration, terminal slots/messages, `SystemStatus`/`FaultState` and its own `Undervoltage`/`FactoryTest` publication; reads `temperature_control::get_status()` on demand and never runs the temperature loop, supplies parameter values or proxies other modules' error entries. Terminal tasks: start parked before Tty release; after release, line assembly from `Tty` input, 96-byte input buffer and discard policy, Ctrl-C, CRLF and optional command-checksum validation, lexical parsing, semantic validation, every command and factory prompt answer execution, response/prompt/log formatting and framing (CRC via the Tty output stream, CRLF, CSV quoting, help, version, error text), framed factory summary emission on the control terminal, shared seven-field staging table, parameter update through the owning modules and the sole `recorder::update` and `recorder::format`, whole-line terminal output commits, self-test result stream, factory prompt routing, `test led`, `reboot` full-frame drain, read-query gathering from live modules and the shared staging table, `log` subscription over the Tty output; per-terminal request/message slots with nullary work ports, shared state in short critical sections; the terminal task owns its constructed `console::Tty` after release and explicitly calls its destructor once at normal shutdown, while `system_task` never destroys a Tty; all three task stacks belong to the module; integer system/command code plus whitelisted terminal formatting sources | temperature_control, sensors, fan_control, recorder, gpio, console, error_status, log, led, schedule, base, clock, watchdog |
 | `recorder` | Normal undervoltage supervisor and task; `POWER_LOW` pin ownership before the startup gate (GPIOA port clock, PA15 floating input, `Irq::Exti15` handler and both-edge EXTI); record/block/cluster/superblock layout captured as a CMake geometry estimate with compile-time derived constants, write and recovery, the persisted seven-field user `Parameters` record with serialized complete-record writes, one immutable `SharedPtr` read snapshot (lazy first-access load) and superblock cache, executor-only validated `update` and `format`, superblock and snapshot invalidation after cluster activation or format, storage fault publication; runtime learned floors are never stored | flashrom, gpio, platform, error_status, log, base, schedule, watchdog |
 | `flashrom` | FMC ownership (`BPEN`, lock), the zero-based `Reader`/`Writer` over the recorder region, synchronous page erase and word programming with error status | platform, base |
-| `schedule` | Scheduler core: task registration and `start_tasks`, current task ID and registered-task queries for `watchdog`, task control blocks and stacks, ready selection, the exit service (`IWatched`), the normal reboot `schedule::reboot()` and task retirement, the idle task and its WFI loop with the shutdown return, tick entry, deadline-ordered sleeper list, `WaitPort` implementation and task sleep, critical sections, stack painting and CPU usage statistics | platform, clock, base |
+| `schedule` | Scheduler core: task registration and `start_tasks`, current task ID and registered-task queries for `watchdog`, task control blocks and stacks, ready selection, the exit service (`IWatched`), the normal reboot `schedule::reboot()` and task retirement, the idle task and its WFI loop with the shutdown return, tick entry, deadline-ordered sleeper list, `WaitPort` implementation and task sleep, stack painting and CPU usage statistics | platform, clock, base |
 | `watchdog` | Taskless FWDGT supervision: one freshness slot per non-idle worker task, permanent failure latch, `init`/`start`/`feed`/`prereboot`; configures `/32` and reload `2499` without starting, starts before tasks with all slots stamped and an initial reload, checks all existing slot timestamps against a 1 s paused-`SteadyClock` window before refreshing the caller and reloading, progress feeds after each `flashrom::Writer` operation, and one-way PreReboot direct reload ignoring slots and latch; no task, stack, allocation or log token | platform, clock, schedule, base |
 | `error_status` | Current active warning, protection and fault `base::LinkedList`, the fixed full-speed bit of every condition (with its query), the `errors` command body (fixed field tokens, fixed messages, ready-rendered rows) and the automatic FAULT LED update applied through the `led` interface: set and clear by the owning modules, move-only snapshot read-out; no GPIO access, history or persistence | led, schedule, base |
 | `log` | Leveled live row forwarding: fixed transient entry and 512 B message workspace, `base::format_to` CSV row, registered `base::OutputStream` devices with RAII handles, nonblocking write and flush, level filtering; no row buffer, staging, cache or persistence | schedule, clock, base |
-| `base` | The fixed-width type aliases (`U8`-`U64`, `S8`-`S64`, `UintPtr`, `IntPtr`, `Size`, `F32`, `F64`) and `Byte`, the freestanding equivalent of `std::byte` (a scoped enumeration over `unsigned char` with the standard bitwise and shift operators and `to_integer`; Section 1.2.1), the minimal freestanding chrono (`Duration`/`TimePoint` templates, the `Seconds`/`Milliseconds`/`Microseconds` aliases, exact `duration_cast`, wrapped-difference comparison), the async wait framework (`IWatched`/`Watcher`/`WaitPort`, `EventCallback` and `EventCallbackRegister`, including one-shot deadline watches), unified nonblocking `InputStream`/`OutputStream` and console-only `AsyncInputStream`/`AsyncOutputStream` interfaces, `LinearBuffer` and `RingBuffer` implementing the matching stream interfaces, containers including the non-intrusive `LinkedList<T>` and its detached `NodeHandle`, the text types (`StringView`, a non-owning `char` view with a string-literal constructor and text equality, and `String`, which owns text over a `LinearBuffer`), stream formatting (`format_to` over an `OutputStream`, inline `Formatter` specializations, the `to_text` hook that formats enumerations and a literal-only `FormatString` checked at compile time), allocator wrapper, smart pointers (`SharedPtr` with atomic counts, `WeakPtr` with atomic `lock` and control blocks kept alive by the weak handles, `UniquePtr` in the move-only array form with a fixed allocator deleter), utility code, the freestanding type-trait subset that classifies template arguments, RAM statistics | 3rdparty/tinyalloc |
+| `base` | The fixed-width type aliases (`U8`-`U64`, `S8`-`S64`, `UintPtr`, `IntPtr`, `Size`, `F32`, `F64`) and `Byte`, the freestanding equivalent of `std::byte` (a scoped enumeration over `unsigned char` with the standard bitwise and shift operators and `to_integer`; Section 1.2.1), the minimal freestanding chrono (`Duration`/`TimePoint` templates, the `Seconds`/`Milliseconds`/`Microseconds` aliases, exact `duration_cast`, wrapped-difference comparison), the async wait framework (`IWatched`/`Watcher`/`WaitPort`, `EventCallback` and `EventCallbackRegister`, including one-shot deadline watches), unified nonblocking `InputStream`/`OutputStream` and console-only `AsyncInputStream`/`AsyncOutputStream` interfaces, `LinearBuffer` and `RingBuffer` implementing the matching stream interfaces, containers including the non-intrusive `LinkedList<T>` and its detached `NodeHandle`, the text types (`StringView`, a non-owning `char` view with a string-literal constructor and text equality, and `String`, which owns text over a `LinearBuffer`), stream formatting (`format_to` over an `OutputStream`, inline `Formatter` specializations, the `to_text` hook that formats enumerations and a literal-only `FormatString` checked at compile time), allocator wrapper, smart pointers (`SharedPtr` with atomic counts, `WeakPtr` with atomic `lock` and control blocks kept alive by the weak handles, `EnableSharedFromThis` binding by `make_shared`, `UniquePtr` in the move-only array form with a fixed allocator deleter), the `base::sync` interrupt-mask primitives (`SpinLock`/`SpinLockGuard` over `PRIMASK` and `CriticalSection` over priority-2 `BASEPRI`), the `base::diagnostics::abort()` fatal caller-defect helper and RAM statistics, the `base::misc` helpers (`Flags`/`DECLARE_FLAGS`, the tri-state `Result<T, E>` and the STL-like `Optional<T>`), utility code, the freestanding type-trait subset that classifies template arguments, and the freestanding C runtime helpers | 3rdparty/tinyalloc |
 | `3rdparty/tinyalloc` | C11 heap allocator, used only inside `base` | none |
 
 The wait framework lives in `base`: a service inherits `IWatched` and posts
@@ -1387,8 +1412,8 @@ peripheral gate. [C]
    task-serviced modules. `temperature_control::init()` has started disabled
    and creates no sensor cycle until the executor enables it after startup
    completes.
-10. Mask interrupts (`PRIMASK`), call `watchdog::start()`, then call
-    `schedule::start_tasks()`. `start()` stamps every non-idle registered
+10. Hold a `base::sync::SpinLock` (masks `PRIMASK`), call
+    `watchdog::start()`, then call `schedule::start_tasks()`. `start()` stamps every non-idle registered
     worker task slot with the current `SteadyClock` time and writes `0xCCCC`
     followed immediately by `0xAAAA` to FWDGT, so the first interval uses the
     configured reload rather than the reset default. `start_tasks()` then
@@ -1983,7 +2008,7 @@ Per-function pin setup:
   run in that task's context. During an active `log` command the framing view
   over `output()` may write from the logging caller's task under the log
   critical section; ring and CRC updates shared with the terminal callback
-  use short scheduler critical sections, and only the owning terminal task
+  use short priority-2 `BASEPRI` critical sections, and only the owning terminal task
   submits or reclaims port segments, so the terminal task is the sole
   submitter and reclaimer of its port after the handoff. `Tty` destructor
   unregisters its `WatchHandle`s before releasing the port and ring buffers;
@@ -5510,7 +5535,7 @@ public:
      *
      * @return The mapped bytes, or `Error::OutOfRange`.
      */
-    base::Result<base::Span<const base::Byte>, Error>
+    base::misc::Result<base::collection::Span<const base::types::Byte>, Error>
     read(U32 address, Size size) const noexcept;
 };
 
@@ -7162,7 +7187,7 @@ shutdown paragraph in Section 1.7. [C]
   512-byte message, one row formatting per matching device and at most four
   prompt device calls, so task switches and the lower-priority interrupts wait
   only for that work. The Tty ring updates reachable from the view and the
-  watcher callbacks use short scheduler critical sections; formatting runs
+  watcher callbacks use short priority-2 `BASEPRI` critical sections; formatting runs
   outside those inner sections. A log call is never made from an ISR, the CPU
   fault routine or the 1 ms paths.
 - Line format: one complete CSV data row `time_ms,level,module,message` with
@@ -7515,7 +7540,7 @@ shutdown paragraph in Section 1.7. [C]
   through two nullary work ports, `SystemTaskPort::Event::Work` and
   `TerminalPort::Event::Work`, registered in the watchers of the target task;
   payloads never travel in callback arguments but stay in fixed shared slots
-  picked up under short scheduler critical sections. Each terminal has a
+  picked up under short priority-2 `BASEPRI` critical sections. Each terminal has a
   `TerminalShared` record:
   `SessionMode mode` (`Disabled`, `Normal`, `ControlFactory`,
   `PassiveFactory`), `CommandKind active`, `bool token_held`, `Request
@@ -8606,7 +8631,7 @@ public:
  * @brief An owning wrap-around byte ring implementing both stream interfaces.
  *
  * @note One writer and one reader context; ring updates shared across task
- * contexts use a short scheduler critical section. `write` accepts up to the
+ * contexts use a short priority-2 `BASEPRI` critical section. `write` accepts up to the
  * free space and returns the count; `flush` is always true. `read_line`
  * follows the `InputStream` contract and leaves an overlong remainder in the
  * ring.
@@ -9337,7 +9362,7 @@ public:
  * abnormal reset runs none. A `log`
  * framing view writes the TX ring from the logging caller's context under the
  * log critical section; ring updates reachable from more than one context use
- * short scheduler critical sections. It owns both the provisionally 1152 B
+ * short priority-2 `BASEPRI` critical sections. It owns both the provisionally 1152 B
  * committed TX ring and the provisionally 1152 B pending line workspace; echo
  * commits bytes directly into the TX ring, bypassing the pending line
  * workspace and dropping bytes when the ring is full. The Tty input stream
@@ -10952,18 +10977,66 @@ without naming any clock. The millisecond specialization is exactly
 `base::Span<T>` is a non-owning pointer-and-`Size` view; `T` carries the
 constness (`Byte` or `const Byte`), so one template serves both.
 
-`base::Result<T, E>` carries one of the two typed alternatives and exposes
-them through `has_value`, `value` and `error`. Copy construction and
-assignment copy the held alternative; move construction and assignment move
-it and leave the source in a moved-from state, as the payload type itself
-defines. A payload may be a reference: the primary template would hold a
-reference member and lose assignment, so an internal partial specialization
-stores a reference payload as a pointer; `Result<T&, E>` and
-`Result<T, E&>` keep the same public interface, stay copyable, movable and
-assignable, and `value()` returns the reference, with a copy of the result
-referring to the same object. Construction from the payloads and the
-behavior of reading the alternative that is not held are settled at the
-implementation review.
+`base::sync::SpinLock` and its RAII `SpinLockGuard` serialize short sections
+against task switching and interrupts by saving `PRIMASK` and executing
+`cpsid i`; `unlock(State)` restores the saved mask, so nested locks share the
+core mask and unwind in order. `base::sync::CriticalSection` saves `BASEPRI`
+and raises it to priority 2, leaving priority-0 EXTI and priority-1 SysTick
+unmasked for bounded driver sections. Neither primitive allocates, blocks or
+waits; a guard cannot be copied or moved and must be released in the context
+that acquired it.
+
+`base::diagnostics::abort()` is the single fatal exit for a caller-defect
+invariant violation: a `[[noreturn]] [[gnu::always_inline]] constexpr` wrapper
+over `__builtin_trap()` that emits `udf #255` at the call site on the target
+and raises `SIGILL` on the host. It runs no cleanup, destructor, logging or
+recovery. On the target the undefined-instruction fault enters the platform
+fault handler (Section 1.4.1), which executes `BKPT #0` when
+`DHCSR.C_DEBUGEN` reports an attached debugger and otherwise restores the safe
+pin states, writes the retained fault marker and requests `SYSRESETREQ`, so a
+later boot reports `ResetCause::Fault`. `base` takes no platform dependency;
+the shared hardware fault vector is the linkage. [C]
+
+`base::misc::Result<T, E>` is a tri-state outcome: `ResultStatus` is
+`NoValue`, `Success` or `Failure`, `status()` reports it, and the explicit
+`operator bool` is true only in `Success`. The default constructor creates
+`NoValue`; `make_success()` and `make_error()` build the two active states,
+with no `has_value`/`is_*` queries and no Rust-style combinators (`map`,
+`unwrap`, `ok`/`err`). Each factory has a no-argument `void` overload, object
+overloads that copy or move, and reference overloads; object payloads live in
+place, `void` payloads hold no storage, and a template parameter that is an
+lvalue or rvalue reference is stored as a pointer to the referent, so
+`Result<T&, E>` and `Result<T&&, E>` remain copyable, movable and assignable
+and the referent must outlive every access. Arrays and functions by value are
+rejected. `success()` and `error()` return const and non-const references to
+the payload or referent, or nothing for `void`, and trap when the status is
+not the matching active state. Copy and move construction and assignment
+destroy any active object payload and rebuild the new payload with its copy
+or move constructor rather than its assignment operator; the operations are
+constrained to copy or move constructible object payloads, while `void` and
+reference payloads copy and move trivially. Move leaves the source status
+active with its moved-from payload. `base::misc::Optional<T>` is the
+STL-like single-value optional for an object type: the default and
+`nullopt` constructors are disengaged, value constructors copy or move,
+`in_place` and `emplace` construct in place, and copy/move construction and
+assignment rebuild the stored value with the matching constructor after
+destroying the old one, with self-assignment guards; `reset`, `has_value`,
+explicit `operator bool`, `value`, `value_or`, `operator*` and `operator->`
+complete the interface, and disengaged access traps. [C]
+
+`base::SharedPtr<T>` owns one object and a reference-counted control block;
+strong and weak counts are atomic, the last strong reference destroys the
+object, and the last weak reference frees the control block and its
+allocation. `WeakPtr<T>` observes without owning, and `lock()` atomically
+promotes it without allocating, returning empty after the object has died;
+converting copies of `SharedPtr<U>` and `WeakPtr<U>` are available when `U*`
+converts to `T*`. `make_shared` allocates the control block and the object
+storage in one `base` allocator block. When the object derives publicly from
+`EnableSharedFromThis<T>`, `make_shared` binds that base's internal weak
+reference after construction, so `shared_from_this()` recovers a strong
+reference and traps when no owner exists, and `weak_from_this()` returns a
+weak observer; copying the base starts unbound and assigning it leaves the
+object's own binding unchanged.
 
 `base::StringView` is the non-owning text view: a `const char*` and a `U32`
 length over text the view does not own, with the element type fixed at
@@ -11080,7 +11153,8 @@ in `namespace base`, not the library header and not reflection. The subset
 follows the project naming instead of the standard spellings: the predicates
 are UpperCamelCase concepts (`IsSame`, `IsIntegral`, `IsPointer`,
 `IsNullPointer`, `IsVoid`, `IsObject`, `IsFunction`, `IsArray`, `IsEnum`,
-`IsFlagType`, `IsConvertible` and `IsTriviallyCopyable`) and the transforms
+`IsReference`, `IsLValueReference`, `IsFlagType`, `IsConvertible` and
+`IsTriviallyCopyable`) and the transforms
 are UpperCamelCase alias templates (`RemoveCv`, `RemoveReference`,
 `RemoveCvref`, `Conditional` and `UnderlyingType`), with no `_v` or `_t`
 suffix, plus the class template `TypeIdentity<T>`, whose nested `Type` names
@@ -11191,7 +11265,7 @@ Interfaces:
   reader and leaves the FMC locked (Section 2.12.2).
   `flashrom::storage_size()`, `reader()` and `writer()` expose the
   region at virtual address 0: `Reader::read(address, size)` returns
-  `base::Result<base::Span<const base::Byte>, Error>` over the flash bytes
+  `base::misc::Result<base::collection::Span<const base::types::Byte>, Error>` over the flash bytes
   without copying, and `writer()` returns the single `Writer`, which holds
   the FMC unlocked for its lifetime, relocks at destruction and reports each
   erase and program in its returned `StatusFlags`. The calls block until the
@@ -11562,7 +11636,7 @@ Interfaces:
   terminal tasks communicate through the nullary work ports
   `SystemTaskPort::Event::Work` and `TerminalPort::Event::Work` with
   payloads in the fixed per-terminal `Request`/`Message` slots; shared state
-  transitions use short scheduler critical sections that never block,
+  transitions use short priority-2 `BASEPRI` critical sections that never block,
   allocate or call a service. `test fan` writes only runtime learned floors
   and has no recorder write, `save_failed` row or persistence threshold; `status` reads
   `recorder_state` live from `recorder::get_state()` with no record count and
@@ -11578,7 +11652,7 @@ Interfaces:
 | --- | --- | --- |
 | Core clock | 84 MHz | C |
 | Arithmetic | Integer and Q16 fixed point outside the `temperature` task and the executor's output-formatting sources; the whitelisted sources of the `temperature` task (sensor reading and filter, temperature algorithm) and the whitelisted executor output-formatting sources (run in `terminal0`/`terminal1`) use single-precision hardware floating point under a hard-float ABI with lazy stacking; the executor parser/command/request-slot sources, the system_task and terminal business sources, the taskless `watchdog` and `console` modules and all other code are integer-only; no `F64` anywhere | C |
-| Executor state | `system_task` priority 7 and two terminal tasks `terminal0`/`terminal1` priority 8, each with its own stack counted in the stack budget; no heap allocation beyond the transient `ErrorList` and command snapshots counted elsewhere; per-terminal parser, line assembly, echo switch, log framing view and handle, open-response bookkeeping, token-wait state and `TerminalShared` slots (session mode, active kind, token-held flag, request/message variants and pending flags, sequence); the executor's two module-static aligned slots sized for `console::Tty` hold no constructed object until the system_task constructs both by placement new and each terminal task then owns and explicitly destroys its constructed Tty once at normal shutdown, with the port, rings and wire buffers owned by the constructed Tty; shared module-static execute-token class state (the classes currently held), factory control terminal/phase, startup release flag set only after both Ttys are initialized, fixed factory summary snapshot and system_task business state guarded by short scheduler critical sections; no FIFO, waiting slot, queue order or summary row buffer beyond the Tty pending-line workspace; `executor` is the system log token | P |
+| Executor state | `system_task` priority 7 and two terminal tasks `terminal0`/`terminal1` priority 8, each with its own stack counted in the stack budget; no heap allocation beyond the transient `ErrorList` and command snapshots counted elsewhere; per-terminal parser, line assembly, echo switch, log framing view and handle, open-response bookkeeping, token-wait state and `TerminalShared` slots (session mode, active kind, token-held flag, request/message variants and pending flags, sequence); the executor's two module-static aligned slots sized for `console::Tty` hold no constructed object until the system_task constructs both by placement new and each terminal task then owns and explicitly destroys its constructed Tty once at normal shutdown, with the port, rings and wire buffers owned by the constructed Tty; shared module-static execute-token class state (the classes currently held), factory control terminal/phase, startup release flag set only after both Ttys are initialized, fixed factory summary snapshot and system_task business state guarded by short priority-2 `BASEPRI` critical sections; no FIFO, waiting slot, queue order or summary row buffer beyond the Tty pending-line workspace; `executor` is the system log token | P |
 | PWM period | 40 us (25 kHz) | C |
 | FG edge time base | TIMER14 free-running at 1 MHz, 1 us per count | C |
 | F4 count resolution | 30 RPM at the 1 s window, one pulse of quantization | C |
@@ -11797,6 +11871,10 @@ dynamic allocation is allowed in the control path.
 | 1.28 | 2026-12-28 | Extend `base::bits::EndianValue` to `base::misc::Flags` sets through the `base::traits::UnderlyingType` specialization (design v1.28, requirements v0.81): accept trivially copyable enumerations and flag sets with a same-size non-bool 1/2/4/8-byte underlying integer, preserve the source type through all four byte-order helpers, reject bool-underlying flag sets, and use the generic `byte_swap` object-representation path; update Sections 1.2.2 and 4, `docs/requirements.md` NFR-018 and compile-time byte-order acceptance |
 | 1.29 | 2026-12-29 | Make the `base` heap arena initialization lazy: the first `base::memory::allocate()` call initializes the linker-defined SRAM arena through `ta_init()`, `main` has no heap initialization step, and `used_bytes()` returns zero while `total_bytes()` reports the configured arena size before that first allocation; update Sections 1.2, 1.3.3 and 1.7 |
 | 1.30 | 2026-12-29 | Correct the clock and GPIO/startup ownership documentation and add the GPIO port-clock helper: record the live 84 MHz plan as HXTAL 8 MHz / 2 x 21, AHB 84 MHz and APB1/APB2 42 MHz (including USART0 on APB2 at 42 MHz), state the safe switch order (AHB/APB prescalers written while the core still runs from reset IRC8M, PLL programmed/enabled and locked, then the core switched to PLL and the switch awaited), and correct the USART0/1 interrupts to IRQ 27/28 (vectors 43/44) and DMA channel pairs IRQ 10/11; add `gpio::enable_port_clock(GPIOPin)` and require each module to enable the port clock and open its own pins while `gpio` owns no pin; move `flashrom::init` and `recorder::init` before the startup gate and give `recorder::init()` ownership of PA15 (GPIOA port clock, floating input, both-edge EXTI, `platform::Irq::Exti15` handler, cache reset and task registration without flash); update Sections 1.4, 1.6, 1.7, 2.1, 2.2, 2.3.1, 2.11, 2.13.8, 3.1 and 4 and correct the historical 0.26 clock and 0.65 IRQ entries |
+| 1.31 | 2026-12-30 | Record the settled `base` implementation interface (design v1.31): `Result<T, E>` exposes only the default, copy and move constructors, copy and move assignment and destructor, with payload construction through static `make_success()` and `make_error()` factories that copy or move an object payload, const and non-const reference accessors, a default constructor only for a non-reference default-constructible `T`, traps on reading the missing alternative, and lvalue-reference payloads stored as pointers in the storage union while rvalue-reference payloads are rejected; add `EnableSharedFromThis<T>` with `make_shared` binding its internal weak reference after construction, `shared_from_this()` trapping without an owner and `weak_from_this()` returning an observer, with base copies unbound and assignment preserving the own binding; cache the watcher lock port on `IWatchedImpl` and update it under the watcher lock so `post_event` never dereferences an unguarded node before taking the lock; add `IsLValueReference` and the `base` freestanding C runtime helpers (`memset`, `memcpy`, `memmove`, `memcmp`, `__cxa_pure_virtual`) with loop-distribution prevention; update Sections 1.2, 1.6 and 4 |
+| 1.32 | 2026-12-30 | Extract the lock primitives into `base::sync`: add `SpinLock`/`SpinLockGuard` (saving `PRIMASK` and masking configurable interrupts through `cpsid i`) and move the priority-2 `BASEPRI` critical section from `schedule` into `base::sync::CriticalSection`; the allocator and watcher take module-private spinlocks instead of local or scheduler-supplied locks, `WaitPort` keeps only time, parking and wakeup, and `IWatchedImpl` drops its cached port; update Sections 1.1, 1.3, 1.3.1, 1.3.2, 1.6, 1.7 and 4 |
+| 1.33 | 2026-12-30 | Redesign the `base` result and add the optional (design v1.33): move `Result` to `base::misc` as a tri-state outcome with `ResultStatus` (`NoValue`, `Success`, `Failure`), `status()`, an explicit `operator bool` true only for `Success`, and no `has_value`/`is_*`, `map`/`unwrap` or `ok`/`err`; add `void` payloads and store lvalue and rvalue reference payloads as pointers when the template parameter is a reference; destroy old payloads and rebuild with copy or move construction on assignment, with self-assignment guards and move leaving the source active; trap on wrong-branch accessors; add `base::misc::Optional<T>` with `nullopt`, `in_place`, value/copy/move constructors, destroy-and-reconstruct assignment, `emplace`, `reset`, `has_value`, explicit `operator bool`, `value`, `value_or`, `operator*` and `operator->`; update the `flashrom` reader return type and Sections 1.6 and 4 |
+| 1.34 | 2026-12-30 | Add `base::diagnostics::abort()` as the single fatal caller-defect helper (design v1.34): a `[[noreturn]] [[gnu::always_inline]] constexpr` wrapper over `__builtin_trap()` that emits `udf #255` at the call site on the target and raises `SIGILL` on the host, preserving the recorded stacked PC at the caller's check; the undefined-instruction fault enters the existing platform fault handler, which stops at `BKPT #0` when `DHCSR.C_DEBUGEN` reports an attached debugger and otherwise restores the safe pin states, records the retained fault marker and requests `SYSRESETREQ` so the next boot reports `ResetCause::Fault`, while `base` keeps no platform dependency; replace every direct `__builtin_trap()` in `base` and `platform` with it and update Sections 1.4.1, 1.6 and 4 |
 
 ---
 

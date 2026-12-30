@@ -1,5 +1,7 @@
 #pragma once
 
+#include <base/bits/endian.h> // NOLINT(misc-header-include-cycle)
+
 namespace base::bits::detail {
 
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__

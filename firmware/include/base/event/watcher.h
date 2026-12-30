@@ -19,32 +19,17 @@ enum class WaitResult : base::types::U8 {
 };
 
 /**
- * @brief   Scheduler-provided blocking and locking primitives for a watcher.
+ * @brief   Scheduler-provided clock and parking primitives for a watcher.
  *
- * @note    Each task owns one port supplied by its scheduler. The lock is a
- *          short interrupt-mask critical section because services post from
- *          ISRs. `park()` and `park_until()` are called with the lock held and
- *          return with the lock still held after the task is woken; `wake()`
- *          makes the owning task ready and is safe from any context.
+ * @note    Each task owns one port supplied by its scheduler. The watcher
+ *          itself serializes state with `base::sync::SpinLock`. `park()` and
+ *          `park_until()` are called with the watcher lock held and return
+ *          with the lock still held after the task is woken; `wake()` makes
+ *          the owning task ready and is safe from any context.
  */
 class WaitPort {
   public:
-    using LockState
-        = base::types::U32; ///< Saved interrupt state returned by `lock()`.
-
-    // Locking and time.
-    /**
-     * @brief   Takes the watcher lock.
-     *
-     * @return  Saved interrupt state for `unlock()`.
-     */
-    virtual LockState lock() noexcept = 0;
-    /**
-     * @brief       Releases the watcher lock.
-     *
-     * @param[in]   state   Saved state returned by the matching `lock()`.
-     */
-    virtual void unlock(LockState state) noexcept = 0;
+    // Time.
     /**
      * @brief   Reads the scheduler's millisecond clock.
      *
@@ -76,6 +61,60 @@ class WaitPort {
      */
     virtual void wake() noexcept = 0;
 };
+
+namespace detail {
+
+inline constexpr base::types::U32 WATCH_ENTRY_CAPACITY
+    = 16U;  ///< Entry pool size.
+inline constexpr base::types::U32 EVENT_NODE_CAPACITY
+    = 12U;  ///< Node pool size.
+
+struct EventNode;
+
+/**
+ * @brief   One watch registration or deadline watch owned by a watcher.
+ */
+struct WatchEntry {
+    static constexpr base::types::U8 ARMED
+        = 0x01U;    ///< Linked in deadline list.
+    static constexpr base::types::U8 PENDING
+        = 0x02U;    ///< Linked in pending list.
+
+    // Links and ownership.
+    void       *callback_block;                         ///< Allocator block;
+                                                        ///< null when slot is
+                                                        ///< free.
+    WatchEntry *next_entry;                             ///< Next entry of the
+                                                        ///< same event node.
+    WatchEntry *next_queue;                             ///< Next entry in its
+                                                        ///< queue list.
+    EventNode  *node;                                   ///< Event node; null
+                                                        ///< for a deadline
+                                                        ///< watch.
+    chrono::TimePoint<chrono::Milliseconds> deadline;   ///< Absolute deadline.
+    base::types::U8                         flags;      ///< `ARMED` and
+                                                        ///< `PENDING` bits.
+};
+
+/**
+ * @brief   One `(service, event)` index node owned by a watcher.
+ */
+struct EventNode {
+    // Service index link.
+    EventNode    *next_node;    ///< Next node of the same service.
+    IWatchedImpl *service;      ///< Watched service; null when slot is free.
+    Watcher      *watcher;      ///< Owning watcher.
+
+    // Registered entries and posted value.
+    WatchEntry       *entries;          ///< Registered watch entries.
+    base::types::U64  key;              ///< Event enumerator value.
+    base::types::Byte payload[8U];      ///< Latest argument pack, zero padded.
+    base::types::U32  pending_count;    ///< Entries currently pending.
+    bool              trigger;          ///< True while an event notification
+                                        ///< pends.
+};
+
+} // namespace detail
 
 class Watcher;
 
@@ -236,7 +275,112 @@ class Watcher {
                      F                                     &&callback) noexcept;
 
   private:
-    WaitPort *m_port;   ///< Scheduler port bound to this watcher.
+    friend class WatchHandle;
+    friend void detail::post_event(IWatchedImpl            &service,
+                                   base::types::U64         key,
+                                   const base::types::Byte *payload) noexcept;
+
+    // Pool management.
+    /**
+     * @brief   Claims one free watch entry.
+     *
+     * @note    Traps when the entry pool is exhausted.
+     *
+     * @return  Claimed entry.
+     */
+    detail::WatchEntry *allocate_entry() noexcept;
+    /**
+     * @brief       Finds or creates the node for one service event.
+     *
+     * @note        Traps when the node pool is exhausted.
+     *
+     * @param[in]   service Service owning the event.
+     * @param[in]   key     Event enumerator value.
+     *
+     * @return      Matching node owned by this watcher.
+     */
+    detail::EventNode *find_or_create_node(IWatchedImpl    &service,
+                                           base::types::U64 key) noexcept;
+    /**
+     * @brief       Registers one event entry with its callback block.
+     *
+     * @param[in]   service Service posting the event.
+     * @param[in]   key     Event enumerator value.
+     * @param[in]   block   Allocated callback block.
+     *
+     * @return      Handle owning the registration.
+     */
+    WatchHandle register_event(IWatchedImpl    &service,
+                               base::types::U64 key,
+                               void            *block) noexcept;
+    /**
+     * @brief       Registers one deadline entry with its callback block.
+     *
+     * @param[in]   deadline Absolute deadline.
+     * @param[in]   block    Allocated callback block.
+     *
+     * @return      Handle owning the deadline watch.
+     */
+    WatchHandle
+        register_deadline(chrono::TimePoint<chrono::Milliseconds> deadline,
+                          void *block) noexcept;
+    /**
+     * @brief       Removes one entry and releases its callback outside the
+     * lock.
+     *
+     * @param[in]   entry Entry to remove; ignored when null.
+     */
+    void remove_entry(detail::WatchEntry *entry) noexcept;
+
+    // Queue and index helpers.
+    /**
+     * @brief       Appends one entry to the pending list.
+     *
+     * @note        The watcher lock must be held.
+     *
+     * @param[in]   entry Entry to append.
+     */
+    void append_pending(detail::WatchEntry &entry) noexcept;
+    /**
+     * @brief       Unlinks one entry from the pending list.
+     *
+     * @note        The watcher lock must be held; the entry must be pending.
+     *
+     * @param[in]   entry Entry to unlink.
+     */
+    void remove_pending(detail::WatchEntry &entry) noexcept;
+    /**
+     * @brief       Unlinks one entry from the deadline list.
+     *
+     * @note        The watcher lock must be held; the entry must be armed.
+     *
+     * @param[in]   entry Entry to unlink.
+     */
+    void unlink_deadline(detail::WatchEntry &entry) noexcept;
+    /**
+     * @brief       Moves expired deadline entries to the pending list.
+     *
+     * @note        The watcher lock must be held.
+     *
+     * @param[in]   now Current millisecond time point.
+     */
+    void collect_expired(chrono::TimePoint<chrono::Milliseconds> now) noexcept;
+
+    // Queue heads.
+    WaitPort           *m_port;             ///< Scheduler port.
+    detail::WatchEntry *m_pending_head;     ///< Pending list head; null if
+                                            ///< empty.
+    detail::WatchEntry *m_pending_tail;     ///< Pending list tail; null if
+                                            ///< empty.
+    detail::WatchEntry *m_deadline_head;    ///< Earliest armed deadline; null
+                                            ///< if none.
+
+    // Fixed storage pools.
+    detail::WatchEntry
+        m_entries[detail::WATCH_ENTRY_CAPACITY];            ///< Watch entries.
+    detail::EventNode m_nodes[detail::EVENT_NODE_CAPACITY]; ///< Event nodes.
 };
 
 } // namespace base::event
+
+#include <base/event/watcher.hpp>

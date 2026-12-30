@@ -471,3 +471,5 @@ class LinkedList {
 };
 
 } // namespace base::collection
+
+#include <base/collection/linked_list.hpp>

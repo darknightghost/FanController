@@ -580,3 +580,5 @@ template<typename To, typename Rep, typename Period>
 constexpr To duration_cast(Duration<Rep, Period> from);
 
 } // namespace base::chrono
+
+#include <base/chrono/chrono.hpp>

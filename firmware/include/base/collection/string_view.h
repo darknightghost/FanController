@@ -13,7 +13,7 @@ class StringView {
     /**
      * @brief   Creates an empty view.
      */
-    constexpr StringView() noexcept = default;
+    constexpr StringView() noexcept : m_data(nullptr), m_size(0) {}
     /**
      * @brief       Views `size` characters starting at `data`.
      *
@@ -103,3 +103,5 @@ class StringView {
 };
 
 } // namespace base::collection
+
+#include <base/collection/string_view.hpp>

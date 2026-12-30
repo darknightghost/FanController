@@ -156,7 +156,7 @@ base::types::U32 cpu_usage_permille() noexcept;
  *
  * @note    Worker task context only; the port belongs to the calling task and
  *          stays valid for its lifetime. The scheduler implements the WaitPort
- *          that `base::event::Watcher` uses for locking, parking and waking.
+ *          that `base::event::Watcher` uses for time, parking and waking.
  *
  * @return  Scheduler wait port of the calling task.
  */
@@ -202,53 +202,5 @@ base::collection::Span<const TaskId> registered_tasks() noexcept;
  * @return  True after a normal shutdown was requested.
  */
 bool shutdown_requested() noexcept;
-
-/**
- * @brief   Short priority-2 BASEPRI save/restore critical section.
- *
- * @note    Leaves priority-0 EXTI and priority-1 SysTick unmasked. Allocates
- *          and blocks nowhere; scoped to one block by construction. The saved
- *          interrupt state is restored on destruction.
- */
-class CriticalSection {
-  public:
-    // Lifetime.
-    /**
-     * @brief   Raises BASEPRI to priority 2 and saves the previous state.
-     */
-    CriticalSection() noexcept;
-    /**
-     * @brief   Restores the saved interrupt state.
-     */
-    ~CriticalSection() noexcept;
-    /** @brief Critical section cannot be copied. */
-    CriticalSection(const CriticalSection &) = delete;
-    /** @brief Critical section cannot be copy-assigned. */
-    CriticalSection &operator=(const CriticalSection &) = delete;
-};
-
-/**
- * @brief   Global interrupt-mask save/restore scope.
- *
- * @note    Uses `PRIMASK` to mask every configurable interrupt; intended for
- *          boot and shutdown entry sections. Allocates and blocks nowhere;
- *          restores the saved state on destruction.
- */
-class InterruptMask {
-  public:
-    // Lifetime.
-    /**
-     * @brief   Masks interrupts and saves the previous state.
-     */
-    InterruptMask() noexcept;
-    /**
-     * @brief   Restores the saved interrupt state.
-     */
-    ~InterruptMask() noexcept;
-    /** @brief Interrupt mask cannot be copied. */
-    InterruptMask(const InterruptMask &) = delete;
-    /** @brief Interrupt mask cannot be copy-assigned. */
-    InterruptMask &operator=(const InterruptMask &) = delete;
-};
 
 } // namespace schedule

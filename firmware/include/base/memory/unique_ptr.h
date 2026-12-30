@@ -219,3 +219,5 @@ template<typename T>
 UniquePtr<T> make_unique(base::types::Size count) noexcept;
 
 } // namespace base::memory
+
+#include <base/memory/unique_ptr.hpp>

@@ -1,12 +1,14 @@
+#include <base/diagnostics/abort.h>
 #include <base/types/types.h>
 
 #include <platform/platform.h>
 
 namespace {
-constexpr base::types::U32 VECTOR_TABLE_SIZE = 84;
+constexpr base::types::U32 VECTOR_TABLE_SIZE = 84; ///< Vector table entries.
 } // namespace
 
-extern "C" platform::Isr platform_vector_table[VECTOR_TABLE_SIZE];
+extern "C" platform::Isr
+    platform_vector_table[VECTOR_TABLE_SIZE]; ///< SRAM-native vector table.
 
 extern "C" {
 /**
@@ -176,7 +178,8 @@ struct FaultMarker {
     base::types::U32 pc;   ///< Captured stacked PC.
 };
 
-__attribute__((section(".noinit"), used)) volatile FaultMarker fault_marker;
+__attribute__((section(".noinit"), used)) volatile FaultMarker
+    fault_marker; ///< Retained fault marker across reset.
 
 /**
  * @brief   Vector, NVIC and EXTI routing of one virtual interrupt.
@@ -269,7 +272,7 @@ constexpr base::types::U32
         case 512:
             return 15;
         default:
-            __builtin_trap();
+            base::diagnostics::abort();
     }
 }
 
@@ -295,7 +298,7 @@ constexpr base::types::U32
         case 16:
             return 7;
         default:
-            __builtin_trap();
+            base::diagnostics::abort();
     }
 }
 
@@ -387,7 +390,7 @@ constexpr IrqParams irq_params(Irq irq) noexcept
                 .exti_line = EXTI_LINE_15,
             };
     }
-    __builtin_trap();
+    base::diagnostics::abort();
 }
 
 /**
@@ -397,6 +400,7 @@ constexpr IrqParams irq_params(Irq irq) noexcept
  */
 consteval bool irq_params_valid() noexcept
 {
+    // Check every virtual IRQ mapping against the hardware ranges.
     for (base::types::U32 raw = 0;
          raw <= static_cast<base::types::U32>(Irq::Exti15); ++raw) {
         IrqParams const params = irq_params(static_cast<Irq>(raw));
@@ -424,8 +428,8 @@ static_assert(irq_params(Irq::Exti4).priority
               == irq_params(Irq::Exti15).priority);
 
 // Registered interrupt state.
-base::types::U32 registered_mask                = 0;
-Isr              exti_handlers[EXTI_LINE_COUNT] = {};
+base::types::U32 registered_mask                = 0;  ///< Registered IRQ bits.
+Isr              exti_handlers[EXTI_LINE_COUNT] = {}; ///< EXTI line handlers.
 
 /**
  * @brief   Dispatches the shared EXTI0 and EXTI1 vector.
@@ -435,9 +439,11 @@ Isr              exti_handlers[EXTI_LINE_COUNT] = {};
  */
 void dispatch_exti_0_1() noexcept
 {
+    // Clear the latched pending flags before invoking handlers.
     base::types::U32 const pending = read_register(EXTI_PD) & EXTI_IRQ0_1_LINES;
     write_register(EXTI_PD, pending);
 
+    // Run pending line handlers in line order.
     if (((pending & (1U << EXTI_LINE_0)) != 0)
         && (exti_handlers[EXTI_LINE_0] != nullptr)) {
         exti_handlers[EXTI_LINE_0]();
@@ -456,10 +462,12 @@ void dispatch_exti_0_1() noexcept
  */
 void dispatch_exti_4_15() noexcept
 {
+    // Clear the latched pending flags before invoking handlers.
     base::types::U32 const pending
         = read_register(EXTI_PD) & EXTI_IRQ4_15_LINES;
     write_register(EXTI_PD, pending);
 
+    // Run pending line handlers in line order.
     if (((pending & (1U << EXTI_LINE_15)) != 0)
         && (exti_handlers[EXTI_LINE_15] != nullptr)) {
         exti_handlers[EXTI_LINE_15]();
@@ -486,11 +494,13 @@ void restore_safe_pin_state() noexcept
 {
     base::types::U32 const enabled_ports = read_register(RCU_AHBEN);
 
+    // Reset each clocked GPIO port to its safe reset configuration.
     for (base::types::U32 index = 0; index < GPIO_PORT_COUNT; ++index) {
         if ((enabled_ports & GPIO_GATE_MASKS[index]) == 0) {
             continue;
         }
 
+        // Latch all outputs high before restoring the control registers.
         base::types::UintPtr const base = GPIO_BASES[index];
         write_register(base + GPIO_BOP_OFFSET, GPIO_BOP_SET_ALL);
         write_register(base + GPIO_OMODE_OFFSET, 0);
@@ -501,6 +511,8 @@ void restore_safe_pin_state() noexcept
         write_register(base + GPIO_PUD_OFFSET,
                        (index == GPIO_PORT_A_INDEX) ? GPIO_A_PUD_RESET : 0);
         write_register(base + GPIO_OSPD1_OFFSET, 0);
+
+        // Clear alternate functions only on ports that provide AFSEL registers.
         if (index < GPIO_AFSEL_PORT_COUNT) {
             write_register(base + GPIO_AFSEL0_OFFSET, 0);
             write_register(base + GPIO_AFSEL1_OFFSET, 0);
@@ -513,10 +525,11 @@ void restore_safe_pin_state() noexcept
 /** @brief Registers one virtual interrupt handler. */
 void register_isr(Irq irq, Isr isr) noexcept
 {
+    // Reject null handlers and duplicate registrations.
     IrqParams const        params = irq_params(irq);
     base::types::U32 const bit    = 1U << static_cast<base::types::U32>(irq);
     if ((isr == nullptr) || ((registered_mask & bit) != 0)) {
-        __builtin_trap();
+        base::diagnostics::abort();
     }
     registered_mask |= bit;
 
@@ -608,11 +621,14 @@ void init() noexcept
     base::types::U32 const cfg1
         = prediv_field | (pll_mf5 << RCU_CFG1_PLLMF5_SHIFT);
 
+    // Enable the PLL and wait for it to lock.
     write_register(RCU_CFG0, cfg0);
     write_register(RCU_CFG1, cfg1);
     write_register(RCU_CTL0, read_register(RCU_CTL0) | RCU_CTL0_PLLEN);
     while ((read_register(RCU_CTL0) & RCU_CTL0_PLLSTB) == 0) {
     }
+
+    // Switch the system clock to the PLL and wait for it to take effect.
     write_register(RCU_CFG0, cfg0 | RCU_CFG0_SCS_PLL);
     while ((read_register(RCU_CFG0) & RCU_CFG0_SCSS_MASK)
            != RCU_CFG0_SCSS_PLL) {
@@ -628,9 +644,12 @@ void init() noexcept
 /** @brief Performs the terminal normal reboot. */
 [[noreturn]] void reboot() noexcept
 {
+    // Mask interrupts and restore every pin before resetting.
     __asm__ volatile("cpsid i" ::: "memory");
     restore_safe_pin_state();
     data_sync_barrier();
+
+    // Request a system reset and wait for it.
     write_register(SCB_AIRCR, SCB_AIRCR_VECTKEY | SCB_AIRCR_SYSRESETREQ);
     for (;;) {
         __asm__ volatile("nop");
@@ -651,6 +670,7 @@ void init() noexcept
         }
     }
 
+    // Restore pins and publish the fault marker before resetting.
     restore_safe_pin_state();
     fault_marker.complement = ~FAULT_MARKER_MAGIC;
     fault_marker.cfsr       = cfsr;
@@ -658,6 +678,8 @@ void init() noexcept
     fault_marker.pc         = stacked_pc;
     fault_marker.magic      = FAULT_MARKER_MAGIC;
     data_sync_barrier();
+
+    // Request a system reset and wait for it.
     write_register(SCB_AIRCR, SCB_AIRCR_VECTKEY | SCB_AIRCR_SYSRESETREQ);
     for (;;) {
         __asm__ volatile("nop");
@@ -671,6 +693,7 @@ ResetInfo reset_info() noexcept
     base::types::U32 const magic      = fault_marker.magic;
     base::types::U32 const complement = fault_marker.complement;
 
+    // Prefer the retained fault marker when both copies agree.
     if ((magic == FAULT_MARKER_MAGIC) && (complement == ~FAULT_MARKER_MAGIC)) {
         info.cause              = ResetCause::Fault;
         info.cfsr               = fault_marker.cfsr;
@@ -680,6 +703,7 @@ ResetInfo reset_info() noexcept
         fault_marker.complement = 0;
         data_sync_barrier();
     } else {
+        // Otherwise decode the hardware reset flags.
         base::types::U32 const status = read_register(RCU_RSTSCK);
         if ((status & RCU_RSTSCK_FWDGTRSTF) != 0) {
             info.cause = ResetCause::Watchdog;
@@ -692,6 +716,7 @@ ResetInfo reset_info() noexcept
         }
     }
 
+    // Clear the latched reset flags for the next reset.
     write_register(RCU_RSTSCK, RCU_RSTSCK_RSTFC);
     return info;
 }

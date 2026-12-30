@@ -153,6 +153,13 @@ class LinearBuffer : public base::io::OutputStream {
      * @return  Span over the first `data_size()` bytes.
      */
     operator Span<const base::types::Byte>() const noexcept;
+
+  private:
+    // Storage and bounds.
+    base::types::Byte *m_data;          ///< Owned storage; null when zero
+                                        ///< capacity.
+    base::types::U32   m_buffer_size;   ///< Capacity in bytes.
+    base::types::U32   m_data_size;     ///< Used bytes.
 };
 
 /**
@@ -290,6 +297,9 @@ class String {
      * @return  Non-owning view of the used characters.
      */
     [[nodiscard]] StringView view() const noexcept;
+
+  private:
+    LinearBuffer m_buffer;  ///< Owned text bytes and capacity.
 };
 
 /**
@@ -413,6 +423,14 @@ class RingBuffer : public base::io::InputStream, public base::io::OutputStream {
      * @return  Always true.
      */
     bool flush() noexcept override;
+
+  private:
+    // Storage and bounds.
+    base::types::Byte *m_data;      ///< Owned storage; null when zero capacity.
+    base::types::U32   m_capacity;  ///< Capacity in bytes.
+    base::types::U32   m_read;      ///< Next read index.
+    base::types::U32   m_write;     ///< Next write index.
+    base::types::U32   m_used;      ///< Stored byte count.
 };
 
 } // namespace base::collection

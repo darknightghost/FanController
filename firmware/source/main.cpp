@@ -1,3 +1,5 @@
+#include <base/sync/spinlock.h>
+
 #include <base/chrono/chrono.h>
 
 #include <board_config.h>
@@ -152,7 +154,8 @@ int main() // NOLINT(misc-use-internal-linkage)
 
     // Start the watchdog and worker tasks, then run idle until shutdown.
     {
-        schedule::InterruptMask const mask;
+        base::sync::SpinLock            boot_lock;
+        base::sync::SpinLockGuard const guard(boot_lock);
         watchdog::start();
         schedule::start_tasks();
     }

@@ -41,6 +41,12 @@ class FormatString {
      * @return  Character count, excluding the terminating null.
      */
     [[nodiscard]] constexpr base::types::U32 size() const noexcept;
+
+  private:
+    // Literal storage.
+    const char      *m_data;    ///< Stored format string literal.
+    base::types::U32 m_size;    ///< Literal character count, excluding the
+                                ///< null.
 };
 
 /**
@@ -54,7 +60,6 @@ class FormatString {
  * @tparam  T Type handled by the formatter.
  */
 template<typename T>
-    requires(! base::traits::IsVoid<base::traits::RemoveCv<T>>)
 struct Formatter;
 
 /**
@@ -82,3 +87,5 @@ bool format_to(
     Args &&...args) noexcept;
 
 } // namespace base::format
+
+#include <base/format/format.hpp>

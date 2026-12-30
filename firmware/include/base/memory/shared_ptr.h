@@ -52,6 +52,16 @@ class WeakPtr {
      */
     WeakPtr(const WeakPtr &other) noexcept;
     /**
+     * @brief       Converts a weak pointer to a compatible type.
+     *
+     * @tparam      U Source object type.
+     *
+     * @param[in]   other   Weak pointer to convert.
+     */
+    template<typename U>
+        requires base::traits::IsConvertible<U *, T *>
+    WeakPtr(const WeakPtr<U> &other) noexcept;
+    /**
      * @brief           Transfers the weak reference and leaves the source
      *                  empty.
      *
@@ -101,6 +111,23 @@ class WeakPtr {
     void reset() noexcept;
 
   private:
+    template<typename U>
+        requires(! base::traits::IsVoid<U>)
+    friend class WeakPtr;
+    template<typename U, typename... Args>
+        requires(
+            ! base::traits::IsVoid<U> && ! base::traits::IsArray<U>
+            && requires(Args &&...args) { U(static_cast<Args &&>(args)...); })
+    friend SharedPtr<U> make_shared(Args &&...args) noexcept;
+
+    /**
+     * @brief       Binds an existing control block and retains one weak
+     *              reference.
+     *
+     * @param[in]   control Control block to observe; may be null.
+     */
+    WeakPtr(detail::ControlBlock *control) noexcept;
+
     detail::ControlBlock *m_control;    ///< Control block; null when empty.
 };
 
@@ -149,8 +176,7 @@ class SharedPtr {
      */
     ~SharedPtr() noexcept;
     /**
-     * @brief       Shares ownership with `other`, releasing this reference
-     *              first.
+     * @brief       Shares ownership with `other`.
      *
      * @param[in]   other   Strong pointer to copy.
      *
@@ -206,6 +232,9 @@ class SharedPtr {
     template<typename U>
         requires(! base::traits::IsVoid<U>)
     friend class WeakPtr;
+    template<typename U>
+        requires(! base::traits::IsVoid<U>)
+    friend class SharedPtr;
     template<typename U, typename... Args>
         requires(
             ! base::traits::IsVoid<U> && ! base::traits::IsArray<U>
@@ -215,6 +244,9 @@ class SharedPtr {
     /**
      * @brief       Binds a new object and control block.
      *
+     * @note        The control block must already carry the strong reference
+     *              transferred to this pointer.
+     *
      * @param[in]   pointer New owned pointer.
      * @param[in]   control New control block.
      */
@@ -222,6 +254,103 @@ class SharedPtr {
 
     T                    *m_pointer;    ///< Owned pointer; null when empty.
     detail::ControlBlock *m_control;    ///< Control block; null when empty.
+};
+
+/**
+ * @brief   Base enabling an object to recover a strong reference to itself.
+ *
+ * @note    `T` must be the object type constructed by `make_shared()`, which
+ *          binds the internal weak reference after construction. Copying the
+ *          base starts with an empty weak reference; assignment leaves the
+ *          object's own binding unchanged. `shared_from_this()` traps when no
+ *          strong owner exists.
+ *
+ * @tparam  T Owned object type deriving from this base.
+ */
+template<typename T>
+    requires(! base::traits::IsVoid<T>)
+class EnableSharedFromThis {
+  protected:
+    // Lifetime.
+    /**
+     * @brief   Creates a base with no owner binding.
+     */
+    EnableSharedFromThis() noexcept;
+    /**
+     * @brief       Copies the base without sharing the source's owner.
+     *
+     * @param[in]   other   Base to copy.
+     */
+    EnableSharedFromThis(const EnableSharedFromThis &other) noexcept;
+    /**
+     * @brief           Moves the base without sharing the source's owner.
+     *
+     * @param[in, out]  other   Base to move from.
+     */
+    EnableSharedFromThis(EnableSharedFromThis &&other) noexcept;
+    /**
+     * @brief       Leaves this object's owner binding unchanged.
+     *
+     * @param[in]   other   Base to assign from.
+     *
+     * @return      A reference to this base.
+     */
+    EnableSharedFromThis &operator=(const EnableSharedFromThis &other) noexcept;
+    /**
+     * @brief           Leaves this object's owner binding unchanged.
+     *
+     * @param[in, out]  other   Base to assign from.
+     *
+     * @return          A reference to this base.
+     */
+    EnableSharedFromThis &operator=(EnableSharedFromThis &&other) noexcept;
+
+  public:
+    /**
+     * @brief   Releases the internal weak reference.
+     */
+    ~EnableSharedFromThis() noexcept;
+
+    // Owner recovery.
+    /**
+     * @brief   Recovers a strong reference to the owned object.
+     *
+     * @note    The object must be alive and owned through `make_shared()`;
+     *          otherwise the call traps.
+     *
+     * @return  Strong reference to the owned object.
+     */
+    SharedPtr<T> shared_from_this() noexcept;
+    /**
+     * @brief   Recovers a strong reference to the owned object as const.
+     *
+     * @note    The object must be alive and owned through `make_shared()`;
+     *          otherwise the call traps.
+     *
+     * @return  Const strong reference to the owned object.
+     */
+    SharedPtr<const T> shared_from_this() const noexcept;
+    /**
+     * @brief   Returns a weak reference to the owned object.
+     *
+     * @return  Weak reference, empty when the object is not owned.
+     */
+    WeakPtr<T> weak_from_this() noexcept;
+    /**
+     * @brief   Returns a const weak reference to the owned object.
+     *
+     * @return  Const weak reference, empty when the object is not owned.
+     */
+    WeakPtr<const T> weak_from_this() const noexcept;
+
+  private:
+    template<typename U, typename... Args>
+        requires(
+            ! base::traits::IsVoid<U> && ! base::traits::IsArray<U>
+            && requires(Args &&...args) { U(static_cast<Args &&>(args)...); })
+    friend SharedPtr<U> make_shared(Args &&...args) noexcept;
+
+    WeakPtr<T> m_weak;  ///< Observer of the owning control block.
 };
 
 /**
@@ -240,3 +369,5 @@ template<typename T, typename... Args>
 SharedPtr<T> make_shared(Args &&...args) noexcept;
 
 } // namespace base::memory
+
+#include <base/memory/shared_ptr.hpp>

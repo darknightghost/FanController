@@ -1,5 +1,7 @@
 #pragma once
 
+#include <base/misc/flags.h> // NOLINT(misc-header-include-cycle)
+
 namespace base::misc {
 
 /** @brief Creates an empty mask with every flag clear. */
@@ -7,6 +9,7 @@ template<typename Enum>
     requires base::traits::IsFlagType<Enum>
 constexpr Flags<Enum>::Flags() noexcept : m_value(0)
 {
+    // Keep the wrapper layout-compatible with its underlying enumeration.
     static_assert(sizeof(Flags) == sizeof(Enum),
                   "Flags layout must match its flag enumeration");
     static_assert(alignof(Flags) == alignof(Enum),

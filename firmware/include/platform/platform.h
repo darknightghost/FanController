@@ -1,6 +1,7 @@
 #pragma once
 
 #include <base/collection/string_view.h>
+#include <base/diagnostics/abort.h>
 #include <base/types/types.h>
 
 #include <board_config.h>
@@ -98,7 +99,7 @@ consteval Clocks make_clocks(base::types::U32 hxtal_hz,
 {
     if ((hxtal_hz == 0) || (target_hz < 16'000'000)
         || (target_hz > 84'000'000)) {
-        __builtin_trap();
+        base::diagnostics::abort();
     }
 
     base::types::U32 prediv = 0;
@@ -122,7 +123,7 @@ consteval Clocks make_clocks(base::types::U32 hxtal_hz,
         }
     }
     if (prediv == 0) {
-        __builtin_trap();
+        base::diagnostics::abort();
     }
 
     base::types::U32 apb_div = 0;
@@ -137,7 +138,7 @@ consteval Clocks make_clocks(base::types::U32 hxtal_hz,
         }
     }
     if (apb_div == 0) {
-        __builtin_trap();
+        base::diagnostics::abort();
     }
 
     base::types::U32 const bus_hz   = target_hz / apb_div;
@@ -178,7 +179,7 @@ consteval Clocks make_clocks(base::types::U32 hxtal_hz,
 consteval base::types::U32 flash_wait_states(base::types::U32 cpu_hz) noexcept
 {
     if ((cpu_hz == 0) || (cpu_hz > 84'000'000)) {
-        __builtin_trap();
+        base::diagnostics::abort();
     }
     return 0;
 }

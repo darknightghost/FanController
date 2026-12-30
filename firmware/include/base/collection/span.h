@@ -61,6 +61,12 @@ class Span {
      * @return      Reference to the selected element.
      */
     constexpr T &operator[](base::types::U32 index) const noexcept;
+
+  private:
+    T                *m_data;   ///< Start of the viewed range.
+    base::types::Size m_size;   ///< Number of viewed elements.
 };
 
 } // namespace base::collection
+
+#include <base/collection/span.hpp>

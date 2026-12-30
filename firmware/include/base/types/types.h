@@ -151,3 +151,5 @@ constexpr To to_integer(Byte value) noexcept;
 using Size = UintPtr;   ///< Bytes or elements; a plain alias like `size_t`.
 
 } // namespace base::types
+
+#include <base/types/types.hpp>
